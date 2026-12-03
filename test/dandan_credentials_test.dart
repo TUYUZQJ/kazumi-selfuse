@@ -1,0 +1,847 @@
+import 'dart:convert';
+import 'dart:io';
+import 'dart:typed_data';
+
+import 'package:dio/dio.dart';
+import 'package:flutter/material.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:hive_ce/hive.dart';
+import 'package:kazumi/modules/danmaku/danmaku_module.dart';
+import 'package:kazumi/pages/collect/collect_controller.dart';
+import 'package:kazumi/pages/download/download_controller.dart';
+import 'package:kazumi/pages/history/history_controller.dart';
+import 'package:kazumi/pages/my/my_controller.dart';
+import 'package:kazumi/pages/player/controller/player_danmaku_controller.dart';
+import 'package:kazumi/pages/player/danmaku_source_sheet.dart';
+import 'package:kazumi/pages/settings/danmaku/danmaku_settings.dart';
+import 'package:kazumi/pages/settings/danmaku/dandan_credentials_settings_page.dart';
+import 'package:kazumi/pages/settings/settings_page.dart';
+import 'package:kazumi/plugins/plugins_controller.dart';
+import 'package:kazumi/repositories/collect_crud_repository.dart';
+import 'package:kazumi/repositories/danmaku_shield_repository.dart';
+import 'package:kazumi/repositories/danmaku_source_memory_repository.dart';
+import 'package:kazumi/repositories/download_repository.dart';
+import 'package:kazumi/repositories/history_repository.dart';
+import 'package:kazumi/request/clients/danmaku_client.dart';
+import 'package:kazumi/services/backup/backup_models.dart';
+import 'package:kazumi/services/backup/backup_service.dart';
+import 'package:kazumi/services/jellyfin/jellyfin_service.dart';
+import 'package:kazumi/services/storage/storage.dart';
+import 'package:kazumi/services/sync/webdav.dart';
+import 'package:kazumi/utils/crypto.dart';
+import 'package:kazumi/utils/dandan_credentials.dart';
+import 'package:logger/logger.dart';
+import 'package:path/path.dart' as p;
+import 'package:path_provider_platform_interface/path_provider_platform_interface.dart';
+
+class _TestPaths extends PathProviderPlatform {
+  _TestPaths(this.path);
+
+  final String path;
+
+  @override
+  Future<String?> getApplicationSupportPath() async => path;
+
+  @override
+  Future<String?> getTemporaryPath() async => path;
+}
+
+class _MockDanmakuAdapter implements HttpClientAdapter {
+  final requests = <RequestOptions>[];
+  Future<ResponseBody> Function(RequestOptions) respond =
+      (_) async => _jsonResponse({'success': true});
+
+  @override
+  Future<ResponseBody> fetch(
+    RequestOptions options,
+    Stream<Uint8List>? requestStream,
+    Future<void>? cancelFuture,
+  ) {
+    requests.add(options);
+    return respond(options);
+  }
+
+  @override
+  void close({bool force = false}) {}
+}
+
+ResponseBody _jsonResponse(
+  Object data, {
+  int status = 200,
+  Map<String, List<String>> extraHeaders = const {},
+}) =>
+    ResponseBody.fromString(
+      jsonEncode(data),
+      status,
+      headers: {
+        Headers.contentTypeHeader: [Headers.jsonContentType],
+        ...extraHeaders,
+      },
+    );
+
+class _StubDownloadController implements DownloadController {
+  @override
+  Future<List<DanmakuEntry>?> getCachedDanmakus(
+    int bangumiId,
+    String pluginName,
+    int episodeNumber,
+  ) async =>
+      null;
+
+  @override
+  dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
+}
+
+/// Taps a button whose handler persists to Hive, and lets that real file IO
+/// finish before returning.
+///
+/// A `testWidgets` body runs inside a `FakeAsync` zone: timers and microtasks
+/// are fake while file IO is real, so a `box.put()`/`box.flush()` chain started
+/// from a plain `tester.tap` never completes. Two things then break:
+/// 1. the page never rebuilds, so the status banner keeps its stale text;
+/// 2. the half-finished write keeps Hive's write queue locked, so every later
+///    Hive call - this file's `tearDown` cleanup, the next test's `setUp`, and
+///    `Hive.close()` in `tearDownAll` - waits forever and `flutter test` never
+///    exits.
+/// Starting the tap from [WidgetTester.runAsync] runs the whole write chain on
+/// the real event loop, so both the UI and the box end up consistent.
+Future<void> _tapWithRealIo(WidgetTester tester, String label) async {
+  await tester.runAsync(() async {
+    await tester.tap(find.text(label));
+    await Future<void>.delayed(const Duration(milliseconds: 100));
+  });
+  await tester.pumpAndSettle();
+}
+
+void main() {
+  TestWidgetsFlutterBinding.ensureInitialized();
+
+  late Directory rootDir;
+  late PathProviderPlatform originalPaths;
+
+  setUpAll(() async {
+    Logger.level = Level.off;
+    rootDir = await Directory.systemTemp.createTemp('kazumi_dandan_cred_test_');
+    originalPaths = PathProviderPlatform.instance;
+    PathProviderPlatform.instance = _TestPaths(rootDir.path);
+    Hive.init(p.join(rootDir.path, 'hive'));
+    await GStorage.init();
+  });
+
+  setUp(() async {
+    resetCompileTimeDandanCredentialsProviderForTesting();
+    await clearRuntimeDandanCredentials();
+  });
+
+  tearDown(() async {
+    resetCompileTimeDandanCredentialsProviderForTesting();
+    await clearRuntimeDandanCredentials();
+  });
+
+  tearDownAll(() async {
+    await Hive.close();
+    PathProviderPlatform.instance = originalPaths;
+    if (await rootDir.exists()) {
+      await rootDir.delete(recursive: true);
+    }
+  });
+
+  group('1. Credentials priority resolution (runtime > dart-define > empty)', () {
+    test('prefers runtime credentials over compile-time dart-define values', () {
+      final resolved = resolveDandanCredentials(
+        runtimeAppId: '  runtime-id  ',
+        runtimeAppSecret: '  runtime-secret  ',
+        compileTimeAppId: 'compile-id',
+        compileTimeAppSecret: 'compile-secret',
+      );
+
+      expect(resolved.isConfigured, isTrue);
+      expect(resolved.isEmpty, isFalse);
+      expect(resolved.source, DandanCredentialsSource.runtime);
+      expect(resolved.appId, 'runtime-id');
+      expect(resolved.appSecret, 'runtime-secret');
+    });
+
+    test('falls back to compile-time dart-define when runtime is empty', () {
+      final resolved = resolveDandanCredentials(
+        runtimeAppId: '',
+        runtimeAppSecret: '   ',
+        compileTimeAppId: ' compile-id ',
+        compileTimeAppSecret: ' compile-secret ',
+      );
+
+      expect(resolved.isConfigured, isTrue);
+      expect(resolved.source, DandanCredentialsSource.compileTime);
+      expect(resolved.appId, 'compile-id');
+      expect(resolved.appSecret, 'compile-secret');
+    });
+
+    test('returns empty when both runtime and compile-time are blank', () {
+      final resolved = resolveDandanCredentials(
+        runtimeAppId: '',
+        runtimeAppSecret: '',
+        compileTimeAppId: '',
+        compileTimeAppSecret: '',
+      );
+
+      expect(resolved.isConfigured, isFalse);
+      expect(resolved.isEmpty, isTrue);
+      expect(resolved.source, DandanCredentialsSource.none);
+      expect(resolved.appId, isEmpty);
+      expect(resolved.appSecret, isEmpty);
+    });
+
+    test('never mixes partial runtime credentials with compile-time values', () {
+      final resolved = resolveDandanCredentials(
+        runtimeAppId: 'partial-runtime-id',
+        runtimeAppSecret: '',
+        compileTimeAppId: 'compile-id',
+        compileTimeAppSecret: 'compile-secret',
+      );
+
+      expect(resolved.source, DandanCredentialsSource.compileTime);
+      expect(resolved.appId, 'compile-id');
+      expect(resolved.appSecret, 'compile-secret');
+
+      final partialWithoutCompile = resolveDandanCredentials(
+        runtimeAppId: 'partial-runtime-id',
+        runtimeAppSecret: '',
+        compileTimeAppId: '',
+        compileTimeAppSecret: '',
+      );
+      expect(partialWithoutCompile.isConfigured, isFalse);
+      expect(partialWithoutCompile.source, DandanCredentialsSource.none);
+    });
+
+    test('live storage priority overrides compile-time provider and reverts on clear',
+        () async {
+      setCompileTimeDandanCredentialsProviderForTesting(
+        () => (appId: 'ct-app', appSecret: 'ct-secret'),
+      );
+
+      expect(resolveDandanCredentials().source, DandanCredentialsSource.compileTime);
+      expect(resolveDandanCredentials().appId, 'ct-app');
+      expect(hasDandanCredentials, isTrue);
+
+      await saveRuntimeDandanCredentials(
+        appId: '  rt-app  ',
+        appSecret: '  rt-secret  ',
+      );
+      final afterSave = resolveDandanCredentials();
+      expect(afterSave.source, DandanCredentialsSource.runtime);
+      expect(afterSave.appId, 'rt-app');
+      expect(afterSave.appSecret, 'rt-secret');
+      expect(dandanCredentials, {'id': 'rt-app', 'value': 'rt-secret'});
+
+      await clearRuntimeDandanCredentials();
+      final afterClear = resolveDandanCredentials();
+      expect(afterClear.source, DandanCredentialsSource.compileTime);
+      expect(afterClear.appId, 'ct-app');
+    });
+
+    test('keys belong to SettingGroup.dandan and survive player/danmaku reset',
+        () async {
+      expect(SettingsKeys.dandanAppId.group, SettingGroup.dandan);
+      expect(SettingsKeys.dandanAppSecret.group, SettingGroup.dandan);
+      expect(SettingsKeys.all, contains(SettingsKeys.dandanAppId));
+      expect(SettingsKeys.all, contains(SettingsKeys.dandanAppSecret));
+
+      await saveRuntimeDandanCredentials(
+        appId: 'keep-me-id',
+        appSecret: 'keep-me-secret',
+      );
+      await GStorage.resetPlayerSettings();
+      await GStorage.resetDanmakuSettings();
+
+      final runtime = readRuntimeDandanCredentials();
+      expect(runtime.appId, 'keep-me-id');
+      expect(runtime.appSecret, 'keep-me-secret');
+    });
+  });
+
+  group('2. DanDanPlay signature generation (known hand-verified vectors)', () {
+    const vectors = <({
+      String appId,
+      String appSecret,
+      int timestamp,
+      String path,
+      String expectedBase64,
+    })>[
+      (
+        appId: 'test_app_id',
+        appSecret: 'test_app_secret',
+        timestamp: 1700000000,
+        path: '/api/v2/bangumi/1',
+        expectedBase64: 'AN+A3GNG88pbPwl96OCX92olFrKbFCvAMWF8MOa8yZo=',
+      ),
+      (
+        appId: 'kazumi_demo',
+        appSecret: 's3cr3t!key#2026',
+        timestamp: 1735689600,
+        path: '/api/v2/search/episodes',
+        expectedBase64: 'XODBRCanF+zYSSp3hd1LBTYuEfJOIwG4okSpigEgEOA=',
+      ),
+      (
+        appId: 'demo123',
+        appSecret: 'abcdef0123456789',
+        timestamp: 1700000123,
+        path: '/api/v2/comment/123450001',
+        expectedBase64: '2RDwqrVow7piw6Zg+3bb8NM5cJPOTCoofSixRV5f7Ko=',
+      ),
+    ];
+
+    for (final vector in vectors) {
+      test('matches known SHA256+Base64 vector for ${vector.path}', () {
+        final actual = generateDandanSignature(
+          vector.path,
+          vector.timestamp,
+          appId: vector.appId,
+          appSecret: vector.appSecret,
+        );
+        expect(actual, vector.expectedBase64);
+      });
+    }
+
+    test('reads live runtime credentials from Hive when no explicit override given',
+        () async {
+      await saveRuntimeDandanCredentials(
+        appId: 'test_app_id',
+        appSecret: 'test_app_secret',
+      );
+      expect(
+        generateDandanSignature('/api/v2/bangumi/1', 1700000000),
+        'AN+A3GNG88pbPwl96OCX92olFrKbFCvAMWF8MOa8yZo=',
+      );
+
+      await saveRuntimeDandanCredentials(
+        appId: 'kazumi_demo',
+        appSecret: 's3cr3t!key#2026',
+      );
+      expect(
+        generateDandanSignature('/api/v2/search/episodes', 1735689600),
+        'XODBRCanF+zYSSp3hd1LBTYuEfJOIwG4okSpigEgEOA=',
+      );
+    });
+  });
+
+  group('3. DanmakuClient short-circuit, hot-reload, and testConnection', () {
+    late _MockDanmakuAdapter adapter;
+    late Dio mockDio;
+    late DanmakuClient client;
+
+    setUp(() {
+      adapter = _MockDanmakuAdapter();
+      mockDio = Dio(
+        BaseOptions(
+          validateStatus: (status) =>
+              status != null && status >= 200 && status < 300,
+        ),
+      )..httpClientAdapter = adapter;
+      client = DanmakuClient.forTesting(dio: mockDio);
+    });
+
+    tearDown(() {
+      mockDio.close(force: true);
+    });
+
+    test(
+      'short-circuits with DandanCredentialsMissingException and sends zero HTTP requests when empty',
+      () async {
+        await expectLater(
+          client.get('https://api.dandanplay.net/api/v2/search/episodes'),
+          throwsA(
+            isA<DandanCredentialsMissingException>().having(
+              (e) => e.message,
+              'message',
+              dandanCredentialsMissingMessage,
+            ),
+          ),
+        );
+        expect(adapter.requests, isEmpty);
+      },
+    );
+
+    test(
+      'short-circuits when only AppId is set without AppSecret (zero HTTP requests)',
+      () async {
+        await GStorage.putSetting(SettingsKeys.dandanAppId, 'only-app-id');
+        await GStorage.putSetting(SettingsKeys.dandanAppSecret, '');
+
+        await expectLater(
+          client.get('https://api.dandanplay.net/api/v2/bangumi/1'),
+          throwsA(isA<DandanCredentialsMissingException>()),
+        );
+        expect(adapter.requests, isEmpty);
+      },
+    );
+
+    test('applies updated runtime credentials immediately without restarting app',
+        () async {
+      // 1. Empty -> short-circuit.
+      await expectLater(
+        client.get('https://api.dandanplay.net/api/v2/bangumi/1'),
+        throwsA(isA<DandanCredentialsMissingException>()),
+      );
+      expect(adapter.requests, isEmpty);
+
+      // 2. Save first pair -> next request immediately succeeds with valid signature.
+      await saveRuntimeDandanCredentials(
+        appId: 'first-app-id',
+        appSecret: 'first-app-secret',
+      );
+      adapter.respond = (_) async => _jsonResponse({'bangumi': {'animeId': 1}});
+      final firstResp =
+          await client.get('https://api.dandanplay.net/api/v2/bangumi/1');
+      expect(firstResp, {'bangumi': {'animeId': 1}});
+      expect(adapter.requests, hasLength(1));
+      final firstReq = adapter.requests.last;
+      final firstTs = firstReq.headers['X-Timestamp'] as int;
+      expect(firstReq.headers['X-Auth'], 1);
+      expect(firstReq.headers['X-AppId'], 'first-app-id');
+      expect(
+        firstReq.headers['X-Signature'],
+        generateDandanSignature(
+          '/api/v2/bangumi/1',
+          firstTs,
+          appId: 'first-app-id',
+          appSecret: 'first-app-secret',
+        ),
+      );
+
+      // 3. Update credentials -> next request uses updated credentials immediately.
+      await saveRuntimeDandanCredentials(
+        appId: 'second-app-id',
+        appSecret: 'second-app-secret',
+      );
+      await client.get('https://api.dandanplay.net/api/v2/search/episodes');
+      expect(adapter.requests, hasLength(2));
+      final secondReq = adapter.requests.last;
+      final secondTs = secondReq.headers['X-Timestamp'] as int;
+      expect(secondReq.headers['X-AppId'], 'second-app-id');
+      expect(
+        secondReq.headers['X-Signature'],
+        generateDandanSignature(
+          '/api/v2/search/episodes',
+          secondTs,
+          appId: 'second-app-id',
+          appSecret: 'second-app-secret',
+        ),
+      );
+
+      // 4. Clear credentials -> next request short-circuits again.
+      await clearRuntimeDandanCredentials();
+      await expectLater(
+        client.get('https://api.dandanplay.net/api/v2/bangumi/1'),
+        throwsA(isA<DandanCredentialsMissingException>()),
+      );
+      expect(adapter.requests, hasLength(2));
+    });
+
+    test('testConnection validates inputs before sending any HTTP request',
+        () async {
+      final result = await client.testConnection(appId: '', appSecret: 'sec');
+      expect(result.success, isFalse);
+      expect(result.statusCode, isNull);
+      expect(adapter.requests, isEmpty);
+    });
+
+    test('testConnection succeeds on HTTP 200 against GET /api/v2/bangumi/1',
+        () async {
+      adapter.respond = (_) async => _jsonResponse({'success': true});
+      final result = await client.testConnection(
+        appId: '  live-app  ',
+        appSecret: '  live-secret  ',
+      );
+
+      expect(result.success, isTrue);
+      expect(result.statusCode, 200);
+      expect(result.summary, contains('200'));
+      expect(adapter.requests, hasLength(1));
+      final req = adapter.requests.single;
+      expect(req.method, 'GET');
+      expect(req.uri.toString(), 'https://api.dandanplay.net/api/v2/bangumi/1');
+      expect(req.headers['X-AppId'], 'live-app');
+      expect(
+        req.headers['X-Signature'],
+        generateDandanSignature(
+          '/api/v2/bangumi/1',
+          req.headers['X-Timestamp'] as int,
+          appId: 'live-app',
+          appSecret: 'live-secret',
+        ),
+      );
+    });
+
+    test('testConnection returns verbatim X-Error-Message header on HTTP 403',
+        () async {
+      adapter.respond = (_) async => _jsonResponse(
+            {'errorCode': 403, 'success': false},
+            status: 403,
+            extraHeaders: {
+              'X-Error-Message': ['Invalid AppId'],
+            },
+          );
+
+      final result = await client.testConnection(
+        appId: 'wrong-app-id',
+        appSecret: 'some-secret',
+      );
+
+      expect(result.success, isFalse);
+      expect(result.statusCode, 403);
+      expect(result.summary, contains('403'));
+      expect(result.serverErrorMessage, 'Invalid AppId');
+    });
+
+    test('testConnection maps network timeout cleanly', () async {
+      adapter.respond = (req) => throw DioException(
+            requestOptions: req,
+            type: DioExceptionType.connectionTimeout,
+          );
+
+      final result = await client.testConnection(
+        appId: 'some-id',
+        appSecret: 'some-secret',
+      );
+
+      expect(result.success, isFalse);
+      expect(result.statusCode, isNull);
+      expect(result.summary, contains('超时'));
+    });
+  });
+
+  group('4. Backup integration (sensitive keys omitted by default, encrypted opt-in)',
+      () {
+    late Directory snapshotsDir;
+    late PluginsController pluginsController;
+    late CollectController collectController;
+    late HistoryController historyController;
+    late MyController myController;
+    late DanmakuShieldRepository shieldRepository;
+    late JellyfinService jellyfinService;
+    late WebDav webDav;
+    late BackupService backupService;
+
+    setUpAll(() async {
+      snapshotsDir = Directory(p.join(rootDir.path, 'backup_snapshots'));
+      await snapshotsDir.create(recursive: true);
+      pluginsController = PluginsController();
+      await pluginsController.init();
+      collectController = CollectController(CollectCrudRepository());
+      final historyRepo = HistoryRepository(
+        progressSyncAppender: ({
+          required history,
+          required episode,
+          required road,
+          required progressMs,
+          required updatedAt,
+        }) async {},
+        deleteSyncAppender: (_) async {},
+        clearSyncAppender: () async {},
+      );
+      historyController = HistoryController(historyRepo);
+      shieldRepository = DanmakuShieldRepository();
+      myController = MyController(
+        historyRepo,
+        DownloadRepository(),
+        shieldRepository,
+      );
+      jellyfinService = JellyfinService();
+      webDav = WebDav();
+      backupService = BackupService(
+        pluginsController: pluginsController,
+        collectController: collectController,
+        historyController: historyController,
+        myController: myController,
+        danmakuShieldRepository: shieldRepository,
+        jellyfinService: jellyfinService,
+        webDav: webDav,
+        snapshotDirectoryProvider: () => snapshotsDir,
+        kdfIterations: 2000,
+        appVersionProvider: () => '2.6.1-test',
+        platformProvider: () => 'windows',
+      );
+    });
+
+    tearDownAll(() async {
+      await shieldRepository.dispose();
+    });
+
+    test('default export omits DanDanPlay credentials; encrypted export round-trips them',
+        () async {
+      expect(
+        BackupSchema.sensitiveSettingKeys,
+        containsAll([
+          SettingsKeys.dandanAppId.name,
+          SettingsKeys.dandanAppSecret.name,
+        ]),
+      );
+
+      const appId = 'dandan_backup_app_id_987';
+      const appSecret = 'dandan_backup_secret_xyz!@#';
+      await saveRuntimeDandanCredentials(appId: appId, appSecret: appSecret);
+
+      // 1. Default export: zero plaintext leakage.
+      final plainJson = await backupService.exportBackupJson(
+        BackupExportOptions(
+          categories: {BackupCategory.settings},
+          includeEncryptedSecrets: false,
+        ),
+      );
+      expect(plainJson, isNot(contains(appId)));
+      expect(plainJson, isNot(contains(appSecret)));
+
+      // 2. Encrypted export: zero plaintext leakage + restores both keys cleanly.
+      final encryptedBytes = await backupService.exportBackupBytes(
+        BackupExportOptions(
+          categories: {BackupCategory.settings},
+          includeEncryptedSecrets: true,
+          passphrase: 'BackupPass!2026',
+        ),
+      );
+      final encryptedRaw = utf8.decode(encryptedBytes);
+      expect(encryptedRaw, isNot(contains(appId)));
+      expect(encryptedRaw, isNot(contains(appSecret)));
+
+      final preview = backupService.previewBackupBytes(encryptedBytes);
+      expect(preview.containsEncryptedSecrets, isTrue);
+      expect(preview.secretKeyCount, greaterThanOrEqualTo(2));
+
+      // Clear local credentials, then restore with secrets enabled.
+      await clearRuntimeDandanCredentials();
+      expect(hasDandanCredentials, isFalse);
+
+      final restoreResult = await backupService.restoreBackupBytes(
+        encryptedBytes,
+        categories: {BackupCategory.settings},
+        mode: BackupRestoreMode.merge,
+        restoreSecrets: true,
+        secretsPassphrase: 'BackupPass!2026',
+        createAutoSnapshot: false,
+      );
+      expect(restoreResult.secretsRestored, isTrue);
+      expect(restoreResult.restoredSecretCount, greaterThanOrEqualTo(2));
+
+      final restored = resolveDandanCredentials();
+      expect(restored.isConfigured, isTrue);
+      expect(restored.source, DandanCredentialsSource.runtime);
+      expect(restored.appId, appId);
+      expect(restored.appSecret, appSecret);
+    });
+  });
+
+  group('5. PlayerDanmakuController missing credentials status', () {
+    test('returns DanmakuLoadStatus.missingCredentials immediately without fallback',
+        () async {
+      var resolveCalls = 0;
+      var fetchEpisodeCalls = 0;
+
+      final memoryRepo = DanmakuSourceMemoryRepository();
+      await memoryRepo.clearAll();
+      await memoryRepo.rememberSelection(
+        bangumiId: 42,
+        seriesTitle: '测试番剧',
+        animeId: 9001,
+        animeTitle: '弹弹源番剧',
+        episodeId: 90010001,
+        episodeTitle: '第1话',
+        sourceEpisodeNumber: 1,
+        playEpisodeNumber: 1,
+      );
+
+      final controller = PlayerDanmakuController(
+        isLocalPlayback: () => false,
+        downloadController: _StubDownloadController(),
+        memoryRepository: memoryRepo,
+        resolveDefaultBangumiId: (_) async {
+          resolveCalls++;
+          throw const DandanCredentialsMissingException();
+        },
+        fetchByAnimeAndEpisode: (_, _) async {
+          throw const DandanCredentialsMissingException();
+        },
+        fetchByEpisodeId: (_) async {
+          fetchEpisodeCalls++;
+          throw const DandanCredentialsMissingException();
+        },
+        isRememberSourceEnabled: () => true,
+      );
+
+      final result = await controller.fetchDanmaku(42, 'pluginA', 1);
+      expect(result.status, DanmakuLoadStatus.missingCredentials);
+      expect(result.isMissingCredentials, isTrue);
+      expect(result.hasDanmakus, isFalse);
+      // Should short-circuit immediately on the first missing-credentials exception.
+      expect(fetchEpisodeCalls, 1);
+      expect(resolveCalls, 0);
+    });
+  });
+
+  group('6. Widget tests (settings page, entries, and danmaku panel guidance)', () {
+    testWidgets(
+      'DandanCredentialsSettingsPage masks AppSecret by default, saves, tests verbatim X-Error-Message, and clears',
+      (tester) async {
+        tester.view.physicalSize = const Size(800, 1200);
+        tester.view.devicePixelRatio = 1.0;
+        addTearDown(tester.view.reset);
+
+        DandanConnectionTestResult nextResult = const DandanConnectionTestResult(
+          success: false,
+          statusCode: 403,
+          summary: '连接失败（HTTP 403）',
+          serverErrorMessage: 'Invalid AppId',
+        );
+        ({String appId, String appSecret})? testedInputs;
+
+        await tester.pumpWidget(
+          MaterialApp(
+            home: DandanCredentialsSettingsPage(
+              testConnectionOverride: ({
+                required String appId,
+                required String appSecret,
+              }) async {
+                testedInputs = (appId: appId, appSecret: appSecret);
+                return nextResult;
+              },
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        expect(find.text('弹幕服务凭据'), findsOneWidget);
+        expect(find.text('当前状态：未配置凭据（弹幕功能不可用）'), findsOneWidget);
+
+        // AppSecret input is obscured by default and toggleable.
+        final secretFieldFinder =
+            find.byKey(const ValueKey<String>('dandan_app_secret_input'));
+        EditableText secretEditable() => tester.widget<EditableText>(
+              find.descendant(
+                of: secretFieldFinder,
+                matching: find.byType(EditableText),
+              ),
+            );
+        expect(secretEditable().obscureText, isTrue);
+
+        await tester.tap(
+          find.byKey(const ValueKey<String>('dandan_secret_visibility_toggle')),
+        );
+        await tester.pumpAndSettle();
+        expect(secretEditable().obscureText, isFalse);
+
+        await tester.tap(
+          find.byKey(const ValueKey<String>('dandan_secret_visibility_toggle')),
+        );
+        await tester.pumpAndSettle();
+        expect(secretEditable().obscureText, isTrue);
+
+        // Enter credentials and run Test Connection -> verbatim X-Error-Message shown.
+        await tester.enterText(
+          find.byKey(const ValueKey<String>('dandan_app_id_input')),
+          'my_draft_app_id',
+        );
+        await tester.enterText(secretFieldFinder, 'my_draft_app_secret');
+        await tester.pumpAndSettle();
+
+        await tester.tap(find.text('测试连接'));
+        await tester.pumpAndSettle();
+
+        expect(
+          testedInputs,
+          (appId: 'my_draft_app_id', appSecret: 'my_draft_app_secret'),
+        );
+        expect(find.text('连接失败（HTTP 403）'), findsOneWidget);
+        expect(find.text('X-Error-Message: Invalid AppId'), findsOneWidget);
+
+        // Switch mock to success and re-test.
+        nextResult = const DandanConnectionTestResult(
+          success: true,
+          statusCode: 200,
+          summary: '连接成功（HTTP 200），弹弹play 凭据有效',
+        );
+        await tester.tap(find.text('测试连接'));
+        await tester.pumpAndSettle();
+        expect(find.text('连接成功（HTTP 200），弹弹play 凭据有效'), findsOneWidget);
+
+        // Save -> persists to Hive and updates status banner.
+        // Needs the runAsync tap helper: saving writes to the real Hive box.
+        await _tapWithRealIo(tester, '保存');
+        expect(find.text('当前生效：运行时配置（已保存在本地）'), findsOneWidget);
+        expect(readRuntimeDandanCredentials().appId, 'my_draft_app_id');
+        expect(readRuntimeDandanCredentials().appSecret, 'my_draft_app_secret');
+
+        // Clear -> removes from Hive and resets status banner.
+        await _tapWithRealIo(tester, '清除');
+        expect(find.text('当前状态：未配置凭据（弹幕功能不可用）'), findsOneWidget);
+        expect(hasDandanCredentials, isFalse);
+      },
+    );
+
+    testWidgets(
+      'DanmakuSourceSheet shows explicit missing-credentials prompt and jump button when unconfigured',
+      (tester) async {
+        tester.view.physicalSize = const Size(480, 900);
+        tester.view.devicePixelRatio = 1.0;
+        addTearDown(tester.view.reset);
+
+        var navigatedToSettings = false;
+        final controller = PlayerDanmakuController(
+          isLocalPlayback: () => false,
+          downloadController: _StubDownloadController(),
+        );
+
+        await tester.pumpWidget(
+          MaterialApp(
+            home: Scaffold(
+              body: Builder(
+                builder: (context) => ElevatedButton(
+                  onPressed: () {
+                    showDanmakuSourceSheet(
+                      context,
+                      bangumiId: 1,
+                      initialKeyword: '测试番剧',
+                      danmakuController: controller,
+                      onBeforeApply: () {},
+                      onOpenCredentialsSettings: () {
+                        navigatedToSettings = true;
+                      },
+                    );
+                  },
+                  child: const Text('open_sheet'),
+                ),
+              ),
+            ),
+          ),
+        );
+
+        await tester.tap(find.text('open_sheet'));
+        await tester.pumpAndSettle();
+
+        expect(find.text('未配置弹弹play凭据'), findsOneWidget);
+        expect(find.text(dandanCredentialsMissingMessage), findsOneWidget);
+        expect(find.text('前往弹幕服务凭据'), findsOneWidget);
+
+        await tester.tap(find.text('前往弹幕服务凭据'));
+        await tester.pumpAndSettle();
+        expect(navigatedToSettings, isTrue);
+      },
+    );
+
+    testWidgets(
+      'SettingsIndexPage and DanmakuSettingsPage expose 弹幕服务凭据 entry',
+      (tester) async {
+        tester.view.physicalSize = const Size(480, 900);
+        tester.view.devicePixelRatio = 1.0;
+        addTearDown(tester.view.reset);
+
+        await tester.pumpWidget(const MaterialApp(home: SettingsIndexPage()));
+        await tester.pumpAndSettle();
+        expect(find.text('弹幕服务凭据'), findsOneWidget);
+
+        await tester.pumpWidget(const MaterialApp(home: DanmakuSettingsPage()));
+        await tester.pumpAndSettle();
+        expect(find.text('弹幕服务凭据'), findsOneWidget);
+        expect(find.text('未配置，弹幕不可用，点击填写'), findsOneWidget);
+      },
+    );
+  });
+}

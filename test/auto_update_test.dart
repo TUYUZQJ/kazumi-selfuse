@@ -1,0 +1,1902 @@
+import 'dart:async';
+import 'dart:convert';
+import 'dart:io';
+
+import 'package:connectivity_plus/connectivity_plus.dart';
+import 'package:crypto/crypto.dart';
+import 'package:dio/dio.dart';
+// ignore: deprecated_member_use
+import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:hive_ce/hive.dart';
+import 'package:kazumi/bean/dialog/update_available_dialog.dart';
+import 'package:kazumi/pages/settings/update_settings.dart';
+import 'package:kazumi/services/storage/storage.dart';
+import 'package:path_provider_platform_interface/path_provider_platform_interface.dart';
+import 'package:kazumi/services/update/android_apk_installer.dart';
+import 'package:kazumi/services/update/auto_updater.dart';
+import 'package:kazumi/services/update/startup_update_check.dart';
+import 'package:kazumi/services/update/update_downloader.dart';
+import 'package:kazumi/services/update/update_http_client.dart';
+import 'package:kazumi/services/update/update_manifest.dart';
+import 'package:kazumi/services/update/update_source_prober.dart';
+import 'package:kazumi/utils/format.dart';
+import 'package:kazumi/utils/version.dart';
+
+/// Restores direct `dart:io` sockets for real loopback [HttpServer] tests even
+/// if `TestWidgetsFlutterBinding` has installed a test [HttpOverrides].
+class _DirectHttpOverrides extends HttpOverrides {}
+
+Future<T> _runWithDirectHttp<T>(Future<T> Function() action) {
+  return HttpOverrides.runWithHttpOverrides(action, _DirectHttpOverrides());
+}
+
+const String _validSha256 =
+    '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef';
+
+Map<String, dynamic> _buildManifestJson({
+  Object? schemaVersion = 1,
+  bool includeSchemaVersion = true,
+  Object? versionName = '2.4.8',
+  Object? buildNumber = 20408,
+  Object? apkUrl = 'kazumi-2.4.8.apk',
+  Object? sha256 = _validSha256,
+  Object? fileSize = 44564480,
+  Object? changelog = '- 修复播放稳定性\n- 支持自建更新源',
+  Object? minSupportedVersion = '2.4.0',
+  Object? publishedAt = '2026-06-01T12:00:00Z',
+  bool includePublishedAt = true,
+  Object? downloadPageUrl = 'https://dl.example.com/releases/2.4.8',
+  bool includeDownloadPageUrl = true,
+}) {
+  return <String, dynamic>{
+    if (includeSchemaVersion) 'schemaVersion': schemaVersion,
+    'versionName': versionName,
+    'buildNumber': buildNumber,
+    'apkUrl': apkUrl,
+    'sha256': sha256,
+    'fileSize': fileSize,
+    'changelog': changelog,
+    'minSupportedVersion': minSupportedVersion,
+    if (includePublishedAt) 'publishedAt': publishedAt,
+    if (includeDownloadPageUrl) 'downloadPageUrl': downloadPageUrl,
+  };
+}
+
+Uint8List _generatePayloadBytes(int length) {
+  final bytes = Uint8List(length);
+  for (var i = 0; i < length; i++) {
+    bytes[i] = (i * 31 + 17) & 0xFF;
+  }
+  return bytes;
+}
+
+void main() {
+  group('1. Version Comparison (AppVersion & needUpdate)', () {
+    test('higher buildNumber wins regardless of versionName', () {
+      // Same versionName, higher buildNumber
+      expect(needUpdate('2.4.7+20407', '2.4.7+20408'), isTrue);
+      expect(
+        AppVersion.parse('2.4.7+20408')
+            .isNewerThan(AppVersion.parse('2.4.7+20407')),
+        isTrue,
+      );
+
+      // Lower versionName, higher buildNumber: buildNumber still wins
+      expect(needUpdate('2.4.8+20407', '2.4.7+20408'), isTrue);
+      expect(
+        AppVersion.parse('2.4.7+20408')
+            .compareTo(AppVersion.parse('2.4.8+20407')),
+        greaterThan(0),
+      );
+    });
+
+    test('same buildNumber falls back to versionName comparison', () {
+      expect(needUpdate('2.4.7+20407', '2.4.8+20407'), isTrue);
+      expect(needUpdate('2.4.8+20407', '2.4.7+20407'), isFalse);
+    });
+
+    test('equal versions and downgrades report no update needed', () {
+      final v1 = AppVersion.parse('2.4.7+20407');
+      final v2 = AppVersion.parse('2.4.7+20407');
+      expect(v1 == v2, isTrue);
+      expect(v1.hashCode, v2.hashCode);
+      expect(v1.compareTo(v2), 0);
+      expect(v1.isNewerThan(v2), isFalse);
+      expect(v1.isOlderThan(v2), isFalse);
+      expect(needUpdate('2.4.7+20407', '2.4.7+20407'), isFalse);
+
+      // Downgrade
+      expect(needUpdate('2.4.7+20408', '2.4.7+20407'), isFalse);
+      expect(
+        AppVersion.parse('2.4.7+20407')
+            .isOlderThan(AppVersion.parse('2.4.7+20408')),
+        isTrue,
+      );
+    });
+
+    test('supports v prefix, differing segment lengths, and prerelease tags',
+        () {
+      final prefixed = AppVersion.parse('v2.4.8+20408');
+      expect(prefixed.versionName, '2.4.8');
+      expect(prefixed.numericParts, const <int>[2, 4, 8]);
+      expect(prefixed.buildNumber, 20408);
+      expect(prefixed.displayString, '2.4.8+20408');
+      expect(needUpdate('2.4.7+20407', 'v2.4.8+20408'), isTrue);
+
+      // Different segment lengths: 2.4 == 2.4.0
+      final shortVer = AppVersion.parse('2.4');
+      final longVer = AppVersion.parse('2.4.0');
+      expect(shortVer.compareTo(longVer), 0);
+      expect(needUpdate('2.4', '2.4.0'), isFalse);
+      expect(needUpdate('2.4.0', '2.4'), isFalse);
+      expect(needUpdate('2.4', '2.4.1'), isTrue);
+
+      // Prerelease tag with build number
+      final pre = AppVersion.parse('2.4.8-beta.1+20408');
+      expect(pre.versionName, '2.4.8-beta.1');
+      expect(pre.preRelease, 'beta.1');
+      expect(pre.buildNumber, 20408);
+      expect(pre.numericParts, const <int>[2, 4, 8]);
+      expect(pre.displayString, '2.4.8-beta.1+20408');
+      expect(needUpdate('2.4.7+20407', '2.4.8-beta.1+20408'), isTrue);
+
+      // AppVersion.fromParts
+      final fromParts = AppVersion.fromParts('v2.4.8', buildNumber: 20408);
+      expect(fromParts, prefixed);
+    });
+
+    test('remains compatible with plain plugin semver strings', () {
+      expect(needUpdate('1.0.2', '1.0.10'), isTrue);
+      expect(needUpdate('1.0.10', '1.0.2'), isFalse);
+      expect(needUpdate('1.0.2', '1.0.2'), isFalse);
+    });
+
+    test('minSupportedVersion comparisons handle optional build numbers', () {
+      // 2.4.7+20407 vs 2.4.7 -> NOT older (only one side has buildNumber)
+      expect(
+        AppVersion.parse('2.4.7+20407').isOlderThan(AppVersion.parse('2.4.7')),
+        isFalse,
+      );
+      // 2.4.6+20406 vs 2.4.7 -> IS older
+      expect(
+        AppVersion.parse('2.4.6+20406').isOlderThan(AppVersion.parse('2.4.7')),
+        isTrue,
+      );
+      // 2.4.7+20406 vs 2.4.7+20407 -> IS older (buildNumber comparison)
+      expect(
+        AppVersion.parse('2.4.7+20406')
+            .isOlderThan(AppVersion.parse('2.4.7+20407')),
+        isTrue,
+      );
+    });
+
+    test('invalid version formats throw FormatException and fail tryParse', () {
+      const invalidInputs = <String>[
+        '',
+        '   ',
+        'v',
+        'abc',
+        '2.4.7+',
+        '2.4.7+abc',
+        '2.4.7+-1',
+        '2.4.7+1+2',
+        '2.4.',
+        '.2.4',
+        '2.4.7-',
+        '2.4.7-beta 1',
+      ];
+
+      for (final raw in invalidInputs) {
+        expect(
+          () => AppVersion.parse(raw),
+          throwsFormatException,
+          reason: 'Expected FormatException for "$raw"',
+        );
+        expect(
+          AppVersion.tryParse(raw),
+          isNull,
+          reason: 'Expected tryParse("$raw") to return null',
+        );
+      }
+    });
+  });
+
+  group('2. Manifest Parsing (UpdateManifest)', () {
+    test('parses valid full JSON and round-trips via toJson()', () {
+      final raw = jsonEncode(_buildManifestJson());
+      final manifest = UpdateManifest.fromJsonString(raw);
+
+      expect(manifest.schemaVersion, 1);
+      expect(manifest.versionName, '2.4.8');
+      expect(manifest.buildNumber, 20408);
+      expect(manifest.appVersion, AppVersion.parse('2.4.8+20408'));
+      expect(manifest.apkUrl, 'kazumi-2.4.8.apk');
+      expect(manifest.sha256, _validSha256);
+      expect(manifest.fileSize, 44564480);
+      expect(manifest.changelog, '- 修复播放稳定性\n- 支持自建更新源');
+      expect(manifest.minSupportedVersionRaw, '2.4.0');
+      expect(manifest.minSupportedVersion, AppVersion.parse('2.4.0'));
+      expect(manifest.publishedAt, '2026-06-01T12:00:00Z');
+      expect(manifest.downloadPageUrl, 'https://dl.example.com/releases/2.4.8');
+
+      final roundTripped = UpdateManifest.fromJson(manifest.toJson());
+      expect(roundTripped, manifest);
+      expect(roundTripped.hashCode, manifest.hashCode);
+      expect(manifest.isNewerThan(AppVersion.parse('2.4.7+20407')), isTrue);
+      expect(
+        manifest.isLocalBelowMinSupported(AppVersion.parse('2.3.9+20309')),
+        isTrue,
+      );
+      expect(
+        manifest.isLocalBelowMinSupported(AppVersion.parse('2.4.0+20400')),
+        isFalse,
+      );
+    });
+
+    test('optional fields default cleanly when omitted', () {
+      final manifest = UpdateManifest.fromJson(
+        _buildManifestJson(
+          includeSchemaVersion: false,
+          includePublishedAt: false,
+          includeDownloadPageUrl: false,
+        ),
+      );
+
+      expect(manifest.schemaVersion, UpdateManifest.currentSchemaVersion);
+      expect(manifest.publishedAt, isEmpty);
+      expect(manifest.downloadPageUrl, isNull);
+    });
+
+    test('resolves relative apkUrl against LAN and Tailscale manifest URIs',
+        () {
+      final manifest = UpdateManifest.fromJson(
+        _buildManifestJson(apkUrl: 'kazumi-2.4.8.apk'),
+      );
+
+      final lanManifestUri = Uri.parse('http://192.168.1.10:8080/update.json');
+      final tsManifestUri =
+          Uri.parse('http://100.64.1.10:8080/apk/update.json');
+
+      expect(
+        manifest.resolveApkUri(lanManifestUri).toString(),
+        'http://192.168.1.10:8080/kazumi-2.4.8.apk',
+      );
+      expect(
+        manifest.resolveApkUri(tsManifestUri).toString(),
+        'http://100.64.1.10:8080/apk/kazumi-2.4.8.apk',
+      );
+
+      final nestedManifest = UpdateManifest.fromJson(
+        _buildManifestJson(apkUrl: './releases/kazumi-2.4.8.apk'),
+      );
+      expect(
+        nestedManifest.resolveApkUri(tsManifestUri).toString(),
+        'http://100.64.1.10:8080/apk/releases/kazumi-2.4.8.apk',
+      );
+    });
+
+    test('preserves absolute apkUrl as-is', () {
+      const absoluteApk = 'https://cdn.example.com/builds/kazumi-2.4.8.apk';
+      final manifest = UpdateManifest.fromJson(
+        _buildManifestJson(apkUrl: absoluteApk),
+      );
+
+      expect(
+        manifest
+            .resolveApkUri(Uri.parse('http://192.168.1.10:8080/update.json'))
+            .toString(),
+        absoluteApk,
+      );
+    });
+
+    test('resolves downloadPageUrl when omitted, relative, or absolute', () {
+      final lanUri = Uri.parse('http://192.168.1.10:8080/update.json');
+      final tsUri = Uri.parse('http://100.64.1.10:8080/apk/update.json');
+
+      // Omitted -> manifest directory (./)
+      final omitted = UpdateManifest.fromJson(
+        _buildManifestJson(includeDownloadPageUrl: false),
+      );
+      expect(
+        omitted.resolveDownloadPageUri(lanUri).toString(),
+        'http://192.168.1.10:8080/',
+      );
+      expect(
+        omitted.resolveDownloadPageUri(tsUri).toString(),
+        'http://100.64.1.10:8080/apk/',
+      );
+
+      // Relative
+      final relative = UpdateManifest.fromJson(
+        _buildManifestJson(downloadPageUrl: 'downloads/index.html'),
+      );
+      expect(
+        relative.resolveDownloadPageUri(tsUri).toString(),
+        'http://100.64.1.10:8080/apk/downloads/index.html',
+      );
+
+      // Absolute
+      final absolute = UpdateManifest.fromJson(
+        _buildManifestJson(
+          downloadPageUrl: 'https://releases.example.com/v2.4.8',
+        ),
+      );
+      expect(
+        absolute.resolveDownloadPageUri(tsUri).toString(),
+        'https://releases.example.com/v2.4.8',
+      );
+    });
+
+    test('normalizes uppercase sha256 and tolerates optional sha256: prefix',
+        () {
+      final uppercase = _validSha256.toUpperCase();
+      final m1 = UpdateManifest.fromJson(_buildManifestJson(sha256: uppercase));
+      expect(m1.sha256, _validSha256);
+
+      final m2 = UpdateManifest.fromJson(
+        _buildManifestJson(sha256: 'SHA256: $uppercase'),
+      );
+      expect(m2.sha256, _validSha256);
+
+      final m3 = UpdateManifest.fromJson(
+        _buildManifestJson(sha256: 'sha256:$_validSha256'),
+      );
+      expect(m3.sha256, _validSha256);
+    });
+
+    test('throws UpdateManifestException on invalid JSON or non-object root',
+        () {
+      expect(
+        () => UpdateManifest.fromJsonString(''),
+        throwsA(isA<UpdateManifestException>()),
+      );
+      expect(
+        () => UpdateManifest.fromJsonString('{not valid json'),
+        throwsA(isA<UpdateManifestException>()),
+      );
+      expect(
+        () => UpdateManifest.fromJsonString('[1, 2, 3]'),
+        throwsA(isA<UpdateManifestException>()),
+      );
+      expect(
+        () => UpdateManifest.fromJsonString('"just a string"'),
+        throwsA(isA<UpdateManifestException>()),
+      );
+    });
+
+    test('throws UpdateManifestException on invalid manifest fields', () {
+      final invalidCases = <String, Map<String, dynamic>>{
+        'schemaVersion=0': _buildManifestJson(schemaVersion: 0),
+        'schemaVersion=2': _buildManifestJson(schemaVersion: 2),
+        'schemaVersion non-int': _buildManifestJson(schemaVersion: '1'),
+        'missing versionName': _buildManifestJson(versionName: null),
+        'empty versionName': _buildManifestJson(versionName: '   '),
+        'versionName with +': _buildManifestJson(versionName: '2.4.8+20408'),
+        'buildNumber=0': _buildManifestJson(buildNumber: 0),
+        'buildNumber=-5': _buildManifestJson(buildNumber: -5),
+        'buildNumber string': _buildManifestJson(buildNumber: '20408'),
+        'buildNumber double': _buildManifestJson(buildNumber: 20408.5),
+        'missing sha256': _buildManifestJson(sha256: null),
+        'short sha256': _buildManifestJson(sha256: 'abcd1234'),
+        'non-hex sha256': _buildManifestJson(sha256: 'g' * 64),
+        'fileSize=0': _buildManifestJson(fileSize: 0),
+        'fileSize=-1': _buildManifestJson(fileSize: -1),
+        'fileSize non-int': _buildManifestJson(fileSize: '44564480'),
+        'missing changelog': _buildManifestJson(changelog: null),
+        'non-string changelog': _buildManifestJson(changelog: <String>['a']),
+        'missing minSupportedVersion':
+            _buildManifestJson(minSupportedVersion: null),
+        'empty minSupportedVersion':
+            _buildManifestJson(minSupportedVersion: ''),
+        'invalid minSupportedVersion':
+            _buildManifestJson(minSupportedVersion: 'not-a-version'),
+        'disallowed apkUrl file scheme':
+            _buildManifestJson(apkUrl: 'file:///etc/passwd'),
+        'disallowed apkUrl javascript scheme':
+            _buildManifestJson(apkUrl: 'javascript:alert(1)'),
+        'disallowed apkUrl scheme-relative':
+            _buildManifestJson(apkUrl: '//host/a.apk'),
+        'missing apkUrl': _buildManifestJson(apkUrl: null),
+        'empty apkUrl': _buildManifestJson(apkUrl: ''),
+      };
+
+      invalidCases.forEach((label, jsonMap) {
+        expect(
+          () => UpdateManifest.fromJson(jsonMap),
+          throwsA(isA<UpdateManifestException>()),
+          reason: 'Expected UpdateManifestException for case: $label',
+        );
+      });
+    });
+  });
+
+  group('3. Multi-Source Probing & URL Normalization', () {
+    test('normalizes update source URLs and resolves manifest URIs', () {
+      expect(
+        normalizeUpdateSourceUrl('http://192.168.1.10:8080'),
+        'http://192.168.1.10:8080',
+      );
+      expect(
+        normalizeUpdateSourceUrl('http://192.168.1.10:8080///'),
+        'http://192.168.1.10:8080',
+      );
+      expect(
+        resolveManifestUri('http://192.168.1.10:8080').toString(),
+        'http://192.168.1.10:8080/update.json',
+      );
+
+      // Subdirectory base URL
+      expect(
+        normalizeUpdateSourceUrl('http://100.64.1.10:8080/apk/'),
+        'http://100.64.1.10:8080/apk',
+      );
+      expect(
+        resolveManifestUri('http://100.64.1.10:8080/apk/').toString(),
+        'http://100.64.1.10:8080/apk/update.json',
+      );
+
+      // Direct .json URL preserved as-is
+      expect(
+        normalizeUpdateSourceUrl('https://nas.example.com/custom/latest.json'),
+        'https://nas.example.com/custom/latest.json',
+      );
+      expect(
+        resolveManifestUri('https://nas.example.com/custom/latest.json')
+            .toString(),
+        'https://nas.example.com/custom/latest.json',
+      );
+
+      // Invalid URLs rejected
+      const invalidUrls = <String>[
+        '',
+        '   ',
+        'not-a-url',
+        'ftp://192.168.1.10/update.json',
+        'file:///tmp/update.json',
+        'http://192.168.1.10:8080/#fragment',
+        'http://192.168.1.10:8080/has space',
+        'http:///no-host',
+      ];
+      for (final raw in invalidUrls) {
+        expect(
+          normalizeUpdateSourceUrl(raw),
+          isNull,
+          reason: 'Expected null for "$raw"',
+        );
+        expect(
+          () => resolveManifestUri(raw),
+          throwsFormatException,
+          reason: 'Expected FormatException for "$raw"',
+        );
+      }
+    });
+
+    test('encodeUpdateSourceUrls and parseStoredUpdateSourceUrls deduplicate '
+        'while preserving priority order', () {
+      final encoded = encodeUpdateSourceUrls(const <String>[
+        'http://192.168.1.10:8080/',
+        'http://100.64.1.10:8080/apk/',
+        'http://192.168.1.10:8080',
+        'https://nas.example.com/update.json',
+        '   ',
+        'ftp://invalid.example.com',
+      ]);
+
+      final decoded = parseStoredUpdateSourceUrls(encoded);
+      expect(decoded, const <String>[
+        'http://192.168.1.10:8080',
+        'http://100.64.1.10:8080/apk',
+        'https://nas.example.com/update.json',
+      ]);
+
+      expect(encodeUpdateSourceUrls(const <String>[]), isEmpty);
+      expect(parseStoredUpdateSourceUrls(''), isEmpty);
+
+      // Newline / comma fallback parsing
+      final fallback = parseStoredUpdateSourceUrls(
+        'http://192.168.1.10:8080/\nhttp://100.64.1.10:8080/apk/,http://192.168.1.10:8080',
+      );
+      expect(fallback, const <String>[
+        'http://192.168.1.10:8080',
+        'http://100.64.1.10:8080/apk',
+      ]);
+    });
+
+    test('isUpdatePrivateOrLoopbackHost bypasses LAN, Tailscale, and loopback '
+        'but not public hosts', () {
+      // RFC1918 LAN
+      expect(isUpdatePrivateOrLoopbackHost('192.168.0.1'), isTrue);
+      expect(isUpdatePrivateOrLoopbackHost('192.168.255.254'), isTrue);
+      expect(isUpdatePrivateOrLoopbackHost('192.167.0.1'), isFalse);
+      expect(isUpdatePrivateOrLoopbackHost('10.0.0.1'), isTrue);
+      expect(isUpdatePrivateOrLoopbackHost('10.255.255.254'), isTrue);
+      expect(isUpdatePrivateOrLoopbackHost('11.0.0.1'), isFalse);
+      expect(isUpdatePrivateOrLoopbackHost('172.16.0.1'), isTrue);
+      expect(isUpdatePrivateOrLoopbackHost('172.31.255.254'), isTrue);
+      expect(isUpdatePrivateOrLoopbackHost('172.15.255.255'), isFalse);
+      expect(isUpdatePrivateOrLoopbackHost('172.32.0.1'), isFalse);
+
+      // Tailscale CGNAT (100.64.0.0/10)
+      expect(isUpdatePrivateOrLoopbackHost('100.64.0.0'), isTrue);
+      expect(isUpdatePrivateOrLoopbackHost('100.64.1.10'), isTrue);
+      expect(isUpdatePrivateOrLoopbackHost('100.100.100.100'), isTrue);
+      expect(isUpdatePrivateOrLoopbackHost('100.127.255.255'), isTrue);
+      expect(isUpdatePrivateOrLoopbackHost('100.63.255.255'), isFalse);
+      expect(isUpdatePrivateOrLoopbackHost('100.128.0.0'), isFalse);
+
+      // Tailscale IPv6 ULA & *.ts.net
+      expect(isUpdatePrivateOrLoopbackHost('fd7a:115c:a1e0::1'), isTrue);
+      expect(isUpdatePrivateOrLoopbackHost('[fd7a:115c:a1e0::1]'), isTrue);
+      expect(isUpdatePrivateOrLoopbackHost('nas.tail1234.ts.net'), isTrue);
+      expect(isUpdatePrivateOrLoopbackHost('ts.net'), isFalse);
+
+      // Loopback & local
+      expect(isUpdatePrivateOrLoopbackHost('localhost'), isTrue);
+      expect(isUpdatePrivateOrLoopbackHost('127.0.0.1'), isTrue);
+      expect(isUpdatePrivateOrLoopbackHost('::1'), isTrue);
+      expect(isUpdatePrivateOrLoopbackHost('[::1]'), isTrue);
+      expect(isUpdatePrivateOrLoopbackHost('server.local'), isTrue);
+      expect(isUpdatePrivateOrLoopbackHost('server.lan'), isTrue);
+
+      // Public IPs and domains do not bypass
+      expect(isUpdatePrivateOrLoopbackHost('8.8.8.8'), isFalse);
+      expect(isUpdatePrivateOrLoopbackHost('1.1.1.1'), isFalse);
+      expect(isUpdatePrivateOrLoopbackHost('203.0.113.10'), isFalse);
+      expect(isUpdatePrivateOrLoopbackHost('updates.example.com'), isFalse);
+
+      expect(
+        shouldBypassUpdateProxy(Uri.parse('http://100.64.1.10:8080/apk')),
+        isTrue,
+      );
+      expect(
+        shouldBypassUpdateProxy(Uri.parse('https://updates.example.com')),
+        isFalse,
+      );
+    });
+
+    test('sequential probing stops at Source #1 without calling Source #2',
+        () async {
+      const lanUrl = 'http://192.168.1.10:8080';
+      const tsUrl = 'http://100.64.1.10:8080/apk';
+      final manifest = UpdateManifest.fromJson(_buildManifestJson());
+      final probedUrls = <String>[];
+
+      final prober = UpdateSourceProber(
+        probeOverride: (sourceUrl, {required timeout, cancelToken}) async {
+          probedUrls.add(sourceUrl);
+          return UpdateSourceProbeResult(
+            sourceUrl: sourceUrl,
+            manifestUrl: resolveManifestUri(sourceUrl).toString(),
+            status: UpdateSourceProbeStatus.reachable,
+            statusCode: 200,
+            latency: const Duration(milliseconds: 12),
+            reason: '可连接',
+            manifest: manifest,
+          );
+        },
+      );
+
+      final report = await prober.probeSources(
+        const <String>[lanUrl, tsUrl],
+        probeAll: false,
+      );
+
+      expect(report.hasMatch, isTrue);
+      expect(report.selectedResult!.sourceUrl, lanUrl);
+      expect(probedUrls, const <String>[lanUrl]);
+      expect(report.results.length, 1);
+    });
+
+    test('sequential probing falls back to Source #2 on HTTP 500, invalid '
+        'manifest, or timeout', () async {
+      const source1 = 'http://192.168.1.10:8080';
+      const source2 = 'http://100.64.1.10:8080/apk';
+      final manifest = UpdateManifest.fromJson(_buildManifestJson());
+
+      final failureModes = <UpdateSourceProbeResult>[
+        const UpdateSourceProbeResult(
+          sourceUrl: source1,
+          manifestUrl: '$source1/update.json',
+          status: UpdateSourceProbeStatus.httpError,
+          statusCode: 500,
+          reason: 'HTTP 500',
+        ),
+        const UpdateSourceProbeResult(
+          sourceUrl: source1,
+          manifestUrl: '$source1/update.json',
+          status: UpdateSourceProbeStatus.invalidManifest,
+          statusCode: 200,
+          reason: '更新清单 JSON 解析失败',
+        ),
+        const UpdateSourceProbeResult(
+          sourceUrl: source1,
+          manifestUrl: '$source1/update.json',
+          status: UpdateSourceProbeStatus.timeout,
+          reason: '超时',
+        ),
+      ];
+
+      for (final failure in failureModes) {
+        final called = <String>[];
+        final prober = UpdateSourceProber(
+          probeOverride: (sourceUrl, {required timeout, cancelToken}) async {
+            called.add(sourceUrl);
+            if (sourceUrl == source1) {
+              return failure;
+            }
+            return UpdateSourceProbeResult(
+              sourceUrl: sourceUrl,
+              manifestUrl: resolveManifestUri(sourceUrl).toString(),
+              status: UpdateSourceProbeStatus.reachable,
+              statusCode: 200,
+              latency: const Duration(milliseconds: 25),
+              reason: '可连接',
+              manifest: manifest,
+            );
+          },
+        );
+
+        final report = await prober.probeSources(
+          const <String>[source1, source2],
+          probeAll: false,
+        );
+
+        expect(report.hasMatch, isTrue);
+        expect(report.selectedResult!.sourceUrl, source2);
+        expect(called, const <String>[source1, source2]);
+        expect(report.results.first.status, failure.status);
+      }
+    });
+
+    test('when all sources fail, formatFailureMessage lists every source and '
+        'reason', () async {
+      const source1 = 'http://192.168.1.10:8080';
+      const source2 = 'http://100.64.1.10:8080/apk';
+      const source3 = 'https://nas.example.com';
+
+      final prober = UpdateSourceProber(
+        probeOverride: (sourceUrl, {required timeout, cancelToken}) async {
+          if (sourceUrl == source1) {
+            return const UpdateSourceProbeResult(
+              sourceUrl: source1,
+              manifestUrl: '$source1/update.json',
+              status: UpdateSourceProbeStatus.timeout,
+              reason: '超时',
+            );
+          }
+          if (sourceUrl == source2) {
+            return const UpdateSourceProbeResult(
+              sourceUrl: source2,
+              manifestUrl: '$source2/update.json',
+              status: UpdateSourceProbeStatus.httpError,
+              statusCode: 500,
+              reason: 'HTTP 500',
+            );
+          }
+          return const UpdateSourceProbeResult(
+            sourceUrl: source3,
+            manifestUrl: '$source3/update.json',
+            status: UpdateSourceProbeStatus.invalidManifest,
+            statusCode: 200,
+            reason: '更新清单字段 sha256 无效',
+          );
+        },
+      );
+
+      final report = await prober.probeSources(
+        const <String>[source1, source2, source3],
+        probeAll: false,
+      );
+
+      expect(report.hasMatch, isFalse);
+      expect(report.selectedResult, isNull);
+      final message = report.formatFailureMessage();
+      expect(message, contains(source1));
+      expect(message, contains('超时'));
+      expect(message, contains(source2));
+      expect(message, contains('HTTP 500'));
+      expect(message, contains(source3));
+      expect(message, contains('sha256'));
+    });
+
+    test('real loopback HttpServer multi-source probing classifies all statuses '
+        'in sequential and probeAll modes', () async {
+      await _runWithDirectHttp(() async {
+        final manifestJson = jsonEncode(_buildManifestJson());
+
+        // 1. HTTP 500 server
+        final errServer = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+        errServer.listen((request) {
+          request.response.statusCode = HttpStatus.internalServerError;
+          unawaited(request.response.close());
+        });
+
+        // 2. Invalid manifest JSON server
+        final badJsonServer =
+            await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+        badJsonServer.listen((request) {
+          request.response
+            ..statusCode = HttpStatus.ok
+            ..headers.contentType = ContentType.json
+            ..write('{"versionName": "2.4.8", "broken": true}');
+          unawaited(request.response.close());
+        });
+
+        // 3. Slow timeout server
+        final slowServer =
+            await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+        final slowGate = Completer<void>();
+        var slowHits = 0;
+        slowServer.listen((request) async {
+          slowHits++;
+          await slowGate.future;
+          try {
+            request.response.statusCode = HttpStatus.ok;
+            await request.response.close();
+          } catch (_) {}
+        });
+
+        // 4. Valid manifest server
+        final okServer = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+        okServer.listen((request) {
+          if (request.uri.path == '/apk/update.json' ||
+              request.uri.path == '/update.json') {
+            request.response
+              ..statusCode = HttpStatus.ok
+              ..headers.contentType = ContentType.json
+              ..write(manifestJson);
+          } else {
+            request.response.statusCode = HttpStatus.notFound;
+          }
+          unawaited(request.response.close());
+        });
+
+        try {
+          final errUrl = 'http://127.0.0.1:${errServer.port}';
+          final badJsonUrl = 'http://127.0.0.1:${badJsonServer.port}';
+          final slowUrl = 'http://127.0.0.1:${slowServer.port}';
+          final okUrl = 'http://127.0.0.1:${okServer.port}/apk';
+          final prober = UpdateSourceProber();
+
+          // Sequential short-circuit: okUrl first -> slowServer is never touched
+          final shortCircuitReport = await prober.probeSources(
+            <String>[okUrl, slowUrl],
+            probeAll: false,
+            timeout: const Duration(milliseconds: 350),
+          );
+          expect(shortCircuitReport.hasMatch, isTrue);
+          expect(shortCircuitReport.selectedResult!.sourceUrl, okUrl);
+          expect(slowHits, 0);
+
+          // Sequential fallback across 500 -> invalid JSON -> timeout -> valid
+          final seqReport = await prober.probeSources(
+            <String>[errUrl, badJsonUrl, slowUrl, okUrl],
+            probeAll: false,
+            timeout: const Duration(milliseconds: 350),
+          );
+          expect(seqReport.hasMatch, isTrue);
+          expect(seqReport.selectedResult!.sourceUrl, okUrl);
+          expect(seqReport.results.length, 4);
+          expect(
+            seqReport.resultFor(errUrl)!.status,
+            UpdateSourceProbeStatus.httpError,
+          );
+          expect(seqReport.resultFor(errUrl)!.statusCode, 500);
+          expect(
+            seqReport.resultFor(badJsonUrl)!.status,
+            UpdateSourceProbeStatus.invalidManifest,
+          );
+          expect(
+            seqReport.resultFor(slowUrl)!.status,
+            UpdateSourceProbeStatus.timeout,
+          );
+          expect(
+            seqReport.resultFor(okUrl)!.status,
+            UpdateSourceProbeStatus.reachable,
+          );
+          expect(
+            seqReport.resultFor(okUrl)!.manifest!.appVersion,
+            AppVersion.parse('2.4.8+20408'),
+          );
+
+          // Concurrent probeAll: true classifies every source accurately
+          final allReport = await prober.probeSources(
+            <String>[errUrl, badJsonUrl, slowUrl, okUrl],
+            probeAll: true,
+            timeout: const Duration(milliseconds: 350),
+          );
+          expect(allReport.hasMatch, isTrue);
+          expect(allReport.selectedResult!.sourceUrl, okUrl);
+          expect(allReport.results.length, 4);
+          expect(
+            allReport.resultFor(errUrl)!.status,
+            UpdateSourceProbeStatus.httpError,
+          );
+          expect(
+            allReport.resultFor(badJsonUrl)!.status,
+            UpdateSourceProbeStatus.invalidManifest,
+          );
+          expect(
+            allReport.resultFor(slowUrl)!.status,
+            UpdateSourceProbeStatus.timeout,
+          );
+          expect(
+            allReport.resultFor(okUrl)!.status,
+            UpdateSourceProbeStatus.reachable,
+          );
+        } finally {
+          slowGate.complete();
+          await errServer.close(force: true);
+          await badJsonServer.close(force: true);
+          await slowServer.close(force: true);
+          await okServer.close(force: true);
+        }
+      });
+    });
+  });
+
+  group('4. Resumable Downloader, Cancellation & Mandatory SHA256 Verification',
+      () {
+    late Directory tempDir;
+
+    setUp(() async {
+      tempDir = await Directory.systemTemp.createTemp('kazumi_update_dl_test_');
+    });
+
+    tearDown(() async {
+      if (await tempDir.exists()) {
+        await tempDir.delete(recursive: true);
+      }
+    });
+
+    test('full download verifies SHA256, promotes .part, and reports stages',
+        () async {
+      await _runWithDirectHttp(() async {
+        final payload = _generatePayloadBytes(64 * 1024);
+        final expectedHash = sha256.convert(payload).toString();
+        var requestCount = 0;
+
+        final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+        server.listen((request) {
+          requestCount++;
+          request.response
+            ..statusCode = HttpStatus.ok
+            ..headers.contentLength = payload.length
+            ..add(payload);
+          unawaited(request.response.close());
+        });
+
+        try {
+          final filePath = '${tempDir.path}/kazumi-2.4.8.apk';
+          final progressEvents = <UpdateDownloadProgress>[];
+          final receiveEvents = <(int, int)>[];
+
+          final resultPath = await downloadUpdateFile(
+            url: 'http://127.0.0.1:${server.port}/kazumi-2.4.8.apk',
+            filePath: filePath,
+            expectedHash: expectedHash,
+            expectedFileSize: payload.length,
+            cancelToken: CancelToken(),
+            onProgress: progressEvents.add,
+            onReceiveProgress: (received, total) =>
+                receiveEvents.add((received, total)),
+          );
+
+          expect(resultPath, filePath);
+          expect(requestCount, 1);
+          expect(await File(filePath).exists(), isTrue);
+          expect(await File('$filePath.part').exists(), isFalse);
+          expect(await File(filePath).readAsBytes(), payload);
+
+          // Stage ordering: downloading -> verifying -> completed
+          final stages = progressEvents.map((e) => e.stage).toList();
+          expect(stages, contains(UpdateDownloadStage.downloading));
+          expect(stages, contains(UpdateDownloadStage.verifying));
+          expect(stages.last, UpdateDownloadStage.completed);
+          expect(
+            stages.indexOf(UpdateDownloadStage.downloading),
+            lessThan(stages.indexOf(UpdateDownloadStage.verifying)),
+          );
+          expect(
+            stages.indexOf(UpdateDownloadStage.verifying),
+            lessThan(stages.indexOf(UpdateDownloadStage.completed)),
+          );
+          expect(
+            progressEvents.every((e) => e.bytesPerSecond >= 0),
+            isTrue,
+          );
+          expect(progressEvents.last.receivedBytes, payload.length);
+          expect(progressEvents.last.totalBytes, payload.length);
+          expect(progressEvents.last.fraction, 1.0);
+          expect(receiveEvents.last, (payload.length, payload.length));
+
+          // Verified cache reuse: second call performs zero HTTP requests
+          final cacheStages = <UpdateDownloadStage>[];
+          final cachedPath = await downloadUpdateFile(
+            url: 'http://127.0.0.1:${server.port}/kazumi-2.4.8.apk',
+            filePath: filePath,
+            expectedHash: expectedHash,
+            expectedFileSize: payload.length,
+            cancelToken: CancelToken(),
+            onProgress: (p) => cacheStages.add(p.stage),
+          );
+          expect(cachedPath, filePath);
+          expect(requestCount, 1);
+          expect(cacheStages, const <UpdateDownloadStage>[
+            UpdateDownloadStage.verifying,
+            UpdateDownloadStage.completed,
+          ]);
+        } finally {
+          await server.close(force: true);
+        }
+      });
+    });
+
+    test('SHA256 mismatch throws UpdateIntegrityException and deletes BOTH '
+        'target and .part files', () async {
+      await _runWithDirectHttp(() async {
+        final originalPayload = _generatePayloadBytes(32 * 1024);
+        final expectedHash = sha256.convert(originalPayload).toString();
+        final tamperedPayload = Uint8List.fromList(originalPayload);
+        tamperedPayload[1024] ^= 0xFF;
+        final tamperedHash = sha256.convert(tamperedPayload).toString();
+
+        final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+        server.listen((request) {
+          request.response
+            ..statusCode = HttpStatus.ok
+            ..headers.contentLength = tamperedPayload.length
+            ..add(tamperedPayload);
+          unawaited(request.response.close());
+        });
+
+        try {
+          final filePath = '${tempDir.path}/tampered.apk';
+          await expectLater(
+            downloadUpdateFile(
+              url: 'http://127.0.0.1:${server.port}/tampered.apk',
+              filePath: filePath,
+              expectedHash: expectedHash,
+              expectedFileSize: originalPayload.length,
+              cancelToken: CancelToken(),
+            ),
+            throwsA(
+              isA<UpdateIntegrityException>()
+                  .having((e) => e.expected, 'expected', expectedHash)
+                  .having((e) => e.actual, 'actual', tamperedHash),
+            ),
+          );
+
+          // Strict integrity invariant: neither final APK nor .part remains
+          expect(await File(filePath).exists(), isFalse);
+          expect(await File('$filePath.part').exists(), isFalse);
+        } finally {
+          await server.close(force: true);
+        }
+      });
+    });
+
+    test('HTTP Range 206 Partial Content resumes from .part and passes SHA256',
+        () async {
+      await _runWithDirectHttp(() async {
+        final payload = _generatePayloadBytes(64 * 1024);
+        final expectedHash = sha256.convert(payload).toString();
+        const resumeOffset = 20 * 1024;
+        final recordedRanges = <String?>[];
+
+        final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+        server.listen((request) {
+          final rangeHeader = request.headers.value(HttpHeaders.rangeHeader);
+          recordedRanges.add(rangeHeader);
+          if (rangeHeader == 'bytes=$resumeOffset-') {
+            final remaining = payload.sublist(resumeOffset);
+            request.response
+              ..statusCode = HttpStatus.partialContent
+              ..headers.set(
+                HttpHeaders.contentRangeHeader,
+                'bytes $resumeOffset-${payload.length - 1}/${payload.length}',
+              )
+              ..headers.contentLength = remaining.length
+              ..add(remaining);
+          } else {
+            request.response.statusCode = HttpStatus.badRequest;
+          }
+          unawaited(request.response.close());
+        });
+
+        try {
+          final filePath = '${tempDir.path}/resumed.apk';
+          final partFile = File('$filePath.part');
+          await partFile.writeAsBytes(payload.sublist(0, resumeOffset));
+
+          final events = <UpdateDownloadProgress>[];
+          final resultPath = await downloadUpdateFile(
+            url: 'http://127.0.0.1:${server.port}/resumed.apk',
+            filePath: filePath,
+            expectedHash: expectedHash,
+            expectedFileSize: payload.length,
+            cancelToken: CancelToken(),
+            onProgress: events.add,
+          );
+
+          expect(resultPath, filePath);
+          expect(recordedRanges, const <String?>['bytes=$resumeOffset-']);
+          expect(events.any((e) => e.resumed), isTrue);
+          expect(events.last.resumed, isTrue);
+          expect(events.last.stage, UpdateDownloadStage.completed);
+          expect(await partFile.exists(), isFalse);
+          expect(await File(filePath).readAsBytes(), payload);
+        } finally {
+          await server.close(force: true);
+        }
+      });
+    });
+
+    test('server ignoring Range with 200 OK cleanly overwrites from byte 0',
+        () async {
+      await _runWithDirectHttp(() async {
+        final payload = _generatePayloadBytes(32 * 1024);
+        final expectedHash = sha256.convert(payload).toString();
+        final recordedRanges = <String?>[];
+
+        final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+        server.listen((request) {
+          recordedRanges.add(request.headers.value(HttpHeaders.rangeHeader));
+          // Deliberately ignore Range and respond with full 200 OK
+          request.response
+            ..statusCode = HttpStatus.ok
+            ..headers.contentLength = payload.length
+            ..add(payload);
+          unawaited(request.response.close());
+        });
+
+        try {
+          final filePath = '${tempDir.path}/overwrite-200.apk';
+          final partFile = File('$filePath.part');
+          // Pre-seed stale bytes that would fail SHA256 if mistakenly appended
+          await partFile.writeAsBytes(Uint8List(4096));
+
+          final events = <UpdateDownloadProgress>[];
+          await downloadUpdateFile(
+            url: 'http://127.0.0.1:${server.port}/overwrite-200.apk',
+            filePath: filePath,
+            expectedHash: expectedHash,
+            expectedFileSize: payload.length,
+            cancelToken: CancelToken(),
+            onProgress: events.add,
+          );
+
+          expect(recordedRanges, const <String?>['bytes=4096-']);
+          expect(events.every((e) => !e.resumed), isTrue);
+          expect(await partFile.exists(), isFalse);
+          expect(await File(filePath).readAsBytes(), payload);
+        } finally {
+          await server.close(force: true);
+        }
+      });
+    });
+
+    test('server replying 416 deletes stale .part and retries from byte 0',
+        () async {
+      await _runWithDirectHttp(() async {
+        final payload = _generatePayloadBytes(32 * 1024);
+        final expectedHash = sha256.convert(payload).toString();
+        final recordedRanges = <String?>[];
+
+        final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+        server.listen((request) {
+          final rangeHeader = request.headers.value(HttpHeaders.rangeHeader);
+          recordedRanges.add(rangeHeader);
+          if (rangeHeader != null) {
+            request.response.statusCode =
+                HttpStatus.requestedRangeNotSatisfiable;
+          } else {
+            request.response
+              ..statusCode = HttpStatus.ok
+              ..headers.contentLength = payload.length
+              ..add(payload);
+          }
+          unawaited(request.response.close());
+        });
+
+        try {
+          final filePath = '${tempDir.path}/retry-416.apk';
+          final partFile = File('$filePath.part');
+          await partFile.writeAsBytes(Uint8List(8192));
+
+          await downloadUpdateFile(
+            url: 'http://127.0.0.1:${server.port}/retry-416.apk',
+            filePath: filePath,
+            expectedHash: expectedHash,
+            expectedFileSize: payload.length,
+            cancelToken: CancelToken(),
+          );
+
+          expect(recordedRanges, const <String?>['bytes=8192-', null]);
+          expect(await partFile.exists(), isFalse);
+          expect(await File(filePath).readAsBytes(), payload);
+        } finally {
+          await server.close(force: true);
+        }
+      });
+    });
+
+    test('cancellation throws UpdateDownloadCancelledException and preserves '
+        '.part for subsequent resume', () async {
+      await _runWithDirectHttp(() async {
+        final payload = _generatePayloadBytes(64 * 1024);
+        final expectedHash = sha256.convert(payload).toString();
+        const firstChunkSize = 16 * 1024;
+        final holdGate = Completer<void>();
+
+        final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+        server.listen((request) async {
+          final rangeHeader = request.headers.value(HttpHeaders.rangeHeader);
+          if (rangeHeader == null) {
+            request.response
+              ..statusCode = HttpStatus.ok
+              ..headers.contentLength = payload.length
+              ..add(payload.sublist(0, firstChunkSize));
+            await request.response.flush();
+            await holdGate.future;
+            try {
+              request.response.add(payload.sublist(firstChunkSize));
+              await request.response.close();
+            } catch (_) {}
+          } else {
+            final match = RegExp(r'^bytes=(\d+)-$').firstMatch(rangeHeader)!;
+            final offset = int.parse(match.group(1)!);
+            final remaining = payload.sublist(offset);
+            request.response
+              ..statusCode = HttpStatus.partialContent
+              ..headers.set(
+                HttpHeaders.contentRangeHeader,
+                'bytes $offset-${payload.length - 1}/${payload.length}',
+              )
+              ..headers.contentLength = remaining.length
+              ..add(remaining);
+            await request.response.close();
+          }
+        });
+
+        try {
+          final filePath = '${tempDir.path}/cancel-resume.apk';
+          final partFile = File('$filePath.part');
+          final cancelToken = CancelToken();
+
+          await expectLater(
+            downloadUpdateFile(
+              url: 'http://127.0.0.1:${server.port}/cancel-resume.apk',
+              filePath: filePath,
+              expectedHash: expectedHash,
+              expectedFileSize: payload.length,
+              cancelToken: cancelToken,
+              onProgress: (progress) {
+                if (progress.receivedBytes > 0 && !cancelToken.isCancelled) {
+                  cancelToken.cancel('user_cancelled');
+                }
+              },
+            ),
+            throwsA(isA<UpdateDownloadCancelledException>()),
+          );
+
+          // Final APK must not exist, while partial bytes are preserved on disk
+          expect(await File(filePath).exists(), isFalse);
+          expect(await partFile.exists(), isTrue);
+          expect(await partFile.length(), greaterThan(0));
+          expect(await partFile.length(), lessThan(payload.length));
+
+          // Resuming with a fresh CancelToken completes using HTTP Range 206
+          final resumeEvents = <UpdateDownloadProgress>[];
+          await downloadUpdateFile(
+            url: 'http://127.0.0.1:${server.port}/cancel-resume.apk',
+            filePath: filePath,
+            expectedHash: expectedHash,
+            expectedFileSize: payload.length,
+            cancelToken: CancelToken(),
+            onProgress: resumeEvents.add,
+          );
+          expect(resumeEvents.any((e) => e.resumed), isTrue);
+          expect(await partFile.exists(), isFalse);
+          expect(await File(filePath).readAsBytes(), payload);
+        } finally {
+          if (!holdGate.isCompleted) {
+            holdGate.complete();
+          }
+          await server.close(force: true);
+        }
+      });
+    });
+
+    test('cleanupStaleUpdateFiles removes old .apk/.part while keeping active '
+        'target and unrelated files', () async {
+      final oldApk = File('${tempDir.path}/kazumi-2.4.6.apk');
+      final oldPart = File('${tempDir.path}/kazumi-2.4.6.apk.part');
+      final activeApk = File('${tempDir.path}/kazumi-2.4.8.apk');
+      final activePart = File('${tempDir.path}/kazumi-2.4.8.apk.part');
+      final unrelated = File('${tempDir.path}/readme.txt');
+
+      await oldApk.writeAsString('old');
+      await oldPart.writeAsString('old-part');
+      await activeApk.writeAsString('active');
+      await activePart.writeAsString('active-part');
+      await unrelated.writeAsString('keep');
+
+      await cleanupStaleUpdateFiles(tempDir, keepFileName: 'kazumi-2.4.8.apk');
+
+      expect(await oldApk.exists(), isFalse);
+      expect(await oldPart.exists(), isFalse);
+      expect(await activeApk.exists(), isTrue);
+      expect(await activePart.exists(), isTrue);
+      expect(await unrelated.exists(), isTrue);
+    });
+  });
+
+  group('5. Wi-Fi Startup Check Gate & Independent Storage Keys', () {
+    test('isWifiAllowedForAutoUpdate evaluates connectivity combinations '
+        'correctly', () {
+      // Allowed transports
+      expect(
+        isWifiAllowedForAutoUpdate(
+          const <ConnectivityResult>[ConnectivityResult.wifi],
+          isDesktopOverride: false,
+        ),
+        isTrue,
+      );
+      expect(
+        isWifiAllowedForAutoUpdate(
+          const <ConnectivityResult>[
+            ConnectivityResult.wifi,
+            ConnectivityResult.vpn,
+          ],
+          isDesktopOverride: false,
+        ),
+        isTrue,
+      );
+      expect(
+        isWifiAllowedForAutoUpdate(
+          const <ConnectivityResult>[ConnectivityResult.ethernet],
+          isDesktopOverride: false,
+        ),
+        isTrue,
+      );
+
+      // Blocked cellular and offline states
+      expect(
+        isWifiAllowedForAutoUpdate(
+          const <ConnectivityResult>[ConnectivityResult.mobile],
+          isDesktopOverride: false,
+        ),
+        isFalse,
+      );
+      expect(
+        isWifiAllowedForAutoUpdate(
+          const <ConnectivityResult>[
+            ConnectivityResult.mobile,
+            ConnectivityResult.vpn,
+          ],
+          isDesktopOverride: false,
+        ),
+        isFalse,
+      );
+      expect(
+        isWifiAllowedForAutoUpdate(
+          const <ConnectivityResult>[ConnectivityResult.none],
+          isDesktopOverride: false,
+        ),
+        isFalse,
+      );
+      expect(
+        isWifiAllowedForAutoUpdate(
+          const <ConnectivityResult>[],
+          isDesktopOverride: false,
+        ),
+        isFalse,
+      );
+    });
+
+    test('checkWifiAllowedForAutoUpdate respects custom checker and fallback',
+        () async {
+      expect(
+        await checkWifiAllowedForAutoUpdate(
+          connectivityChecker: () async => const <ConnectivityResult>[
+            ConnectivityResult.mobile,
+            ConnectivityResult.vpn,
+          ],
+          isDesktopOverride: false,
+        ),
+        isFalse,
+      );
+      expect(
+        await checkWifiAllowedForAutoUpdate(
+          connectivityChecker: () async => throw StateError('plugin error'),
+          isDesktopOverride: false,
+        ),
+        isFalse,
+      );
+      expect(
+        await checkWifiAllowedForAutoUpdate(
+          connectivityChecker: () async => throw StateError('plugin error'),
+          isDesktopOverride: true,
+        ),
+        isTrue,
+      );
+    });
+
+    test('SettingsKeys registers all 6 update keys in SettingGroup.update with '
+        'expected defaults', () {
+      const updateKeys = <SettingKey<Object?>>[
+        SettingsKeys.updateManifestUrls,
+        SettingsKeys.updateActiveSourceUrl,
+        SettingsKeys.autoUpdateWifiOnly,
+        SettingsKeys.lastUpdateCheckAt,
+        SettingsKeys.lastUpdateCheckStatus,
+        SettingsKeys.lastUpdateCheckResult,
+      ];
+
+      final groupKeys = SettingsKeys.byGroup(SettingGroup.update);
+      final seenNames = <String>{};
+
+      for (final key in updateKeys) {
+        expect(key.group, SettingGroup.update);
+        expect(SettingsKeys.all, contains(key));
+        expect(groupKeys, contains(key));
+        expect(seenNames.add(key.name), isTrue);
+      }
+
+      expect(SettingsKeys.autoUpdate.group, SettingGroup.update);
+      expect(SettingsKeys.autoUpdate.defaultValue, isTrue);
+      expect(SettingsKeys.autoUpdateWifiOnly.defaultValue, isTrue);
+    });
+  });
+
+  group('6. AutoUpdater.forTest, AndroidApkInstaller & UpdateAvailableDialog',
+      () {
+    group('AutoUpdater.forTest', () {
+      test('returns unconfigured when no update sources are configured',
+          () async {
+        final fixedNow = DateTime.utc(2026, 6, 1, 8, 0, 0);
+        final updater = AutoUpdater.forTest(
+          sourceUrlsLoader: () => const <String>[],
+          currentVersionProvider: () => AppVersion.parse('2.4.7+20407'),
+          nowProvider: () => fixedNow,
+        );
+
+        final outcome = await updater.checkForUpdatesDetailed();
+
+        expect(outcome.status, UpdateCheckStatus.unconfigured);
+        expect(outcome.hasUpdate, isFalse);
+        expect(outcome.updateInfo, isNull);
+        expect(outcome.checkedAt, fixedNow);
+        expect(updater.status.status, UpdateCheckStatus.unconfigured);
+      });
+
+      test('returns updateAvailable with resolved apkDownloadUrl and '
+          'downloadPageUrl when remote is newer', () async {
+        const sourceUrl = 'http://100.64.1.10:8080/apk';
+        const manifestUrl = 'http://100.64.1.10:8080/apk/update.json';
+        final manifest = UpdateManifest.fromJson(
+          _buildManifestJson(
+            versionName: '2.4.8',
+            buildNumber: 20408,
+            apkUrl: 'kazumi-2.4.8.apk',
+            includeDownloadPageUrl: false,
+          ),
+        );
+
+        final prober = UpdateSourceProber(
+          probeOverride: (url, {required timeout, cancelToken}) async {
+            return UpdateSourceProbeResult(
+              sourceUrl: url,
+              manifestUrl: manifestUrl,
+              status: UpdateSourceProbeStatus.reachable,
+              statusCode: 200,
+              latency: const Duration(milliseconds: 18),
+              reason: '可连接',
+              manifest: manifest,
+            );
+          },
+        );
+
+        final updater = AutoUpdater.forTest(
+          prober: prober,
+          sourceUrlsLoader: () => const <String>[sourceUrl],
+          currentVersionProvider: () => AppVersion.parse('2.4.7+20407'),
+        );
+
+        final outcome = await updater.checkForUpdatesDetailed();
+
+        expect(outcome.status, UpdateCheckStatus.updateAvailable);
+        expect(outcome.hasUpdate, isTrue);
+        final info = outcome.updateInfo!;
+        expect(info.versionDisplay, '2.4.8+20408');
+        expect(
+          info.apkDownloadUrl,
+          'http://100.64.1.10:8080/apk/kazumi-2.4.8.apk',
+        );
+        expect(info.downloadPageUrl, 'http://100.64.1.10:8080/apk/');
+        expect(info.sourceUrl, sourceUrl);
+        expect(updater.status.activeSourceUrl, sourceUrl);
+        expect(updater.status.availableUpdate, info);
+      });
+
+      test('returns upToDate when remote version is equal or older', () async {
+        const sourceUrl = 'http://192.168.1.10:8080';
+
+        for (final remote in const <(String, int)>[
+          ('2.4.7', 20407),
+          ('2.4.6', 20406),
+          ('2.4.7', 20406),
+        ]) {
+          final manifest = UpdateManifest.fromJson(
+            _buildManifestJson(
+              versionName: remote.$1,
+              buildNumber: remote.$2,
+            ),
+          );
+          final prober = UpdateSourceProber(
+            probeOverride: (url, {required timeout, cancelToken}) async {
+              return UpdateSourceProbeResult(
+                sourceUrl: url,
+                manifestUrl: '$url/update.json',
+                status: UpdateSourceProbeStatus.reachable,
+                statusCode: 200,
+                reason: '可连接',
+                manifest: manifest,
+              );
+            },
+          );
+
+          final updater = AutoUpdater.forTest(
+            prober: prober,
+            sourceUrlsLoader: () => const <String>[sourceUrl],
+            currentVersionProvider: () => AppVersion.parse('2.4.7+20407'),
+          );
+
+          final outcome = await updater.checkForUpdatesDetailed();
+          expect(
+            outcome.status,
+            UpdateCheckStatus.upToDate,
+            reason: 'Expected upToDate for remote ${remote.$1}+${remote.$2}',
+          );
+          expect(outcome.hasUpdate, isFalse);
+          expect(outcome.updateInfo, isNull);
+        }
+      });
+
+      test('autoCheckForUpdates skips network call when wifiOnly is enabled '
+          'and device is on mobile + VPN', () async {
+        var probeCallCount = 0;
+        final prober = UpdateSourceProber(
+          probeOverride: (url, {required timeout, cancelToken}) async {
+            probeCallCount++;
+            return UpdateSourceProbeResult(
+              sourceUrl: url,
+              manifestUrl: '$url/update.json',
+              status: UpdateSourceProbeStatus.reachable,
+              statusCode: 200,
+              reason: '可连接',
+              manifest: UpdateManifest.fromJson(_buildManifestJson()),
+            );
+          },
+        );
+
+        final updater = AutoUpdater.forTest(
+          prober: prober,
+          sourceUrlsLoader: () => const <String>['http://100.64.1.10:8080'],
+          autoUpdateEnabledProvider: () => true,
+          wifiOnlyEnabledProvider: () => true,
+          isAndroidOverride: () => true,
+          isWindowsOverride: () => false,
+          connectivityChecker: () async => const <ConnectivityResult>[
+            ConnectivityResult.mobile,
+            ConnectivityResult.vpn,
+          ],
+        );
+
+        await updater.autoCheckForUpdates();
+
+        expect(probeCallCount, 0);
+        expect(updater.status.status, UpdateCheckStatus.skippedNotWifi);
+      });
+
+      test('openDownloadPage invokes URL launcher with resolved downloadPageUrl'
+          ' (Windows desktop flow)', () async {
+        final launchedUris = <Uri>[];
+        final updater = AutoUpdater.forTest(
+          isAndroidOverride: () => false,
+          isWindowsOverride: () => true,
+          urlLauncherOverride: (uri) async {
+            launchedUris.add(uri);
+            return true;
+          },
+        );
+
+        final manifest = UpdateManifest.fromJson(
+          _buildManifestJson(downloadPageUrl: 'downloads/index.html'),
+        );
+        final manifestUri =
+            Uri.parse('http://192.168.1.10:8080/kazumi/update.json');
+        final info = UpdateInfo(
+          manifest: manifest,
+          currentVersion: AppVersion.parse('2.4.7+20407'),
+          sourceUrl: 'http://192.168.1.10:8080/kazumi',
+          manifestUrl: manifestUri.toString(),
+          apkDownloadUrl: manifest.resolveApkUri(manifestUri).toString(),
+          downloadPageUrl:
+              manifest.resolveDownloadPageUri(manifestUri).toString(),
+        );
+
+        await updater.openDownloadPage(info);
+
+        expect(launchedUris, <Uri>[
+          Uri.parse('http://192.168.1.10:8080/kazumi/downloads/index.html'),
+        ]);
+      });
+    });
+
+    group('AndroidApkInstaller (mocked MethodChannel)', () {
+      const testChannel = MethodChannel(AndroidApkInstaller.channelName);
+
+      setUp(() {
+        TestWidgetsFlutterBinding.ensureInitialized();
+      });
+
+      tearDown(() {
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+            .setMockMethodCallHandler(testChannel, null);
+      });
+
+      test('canRequestPackageInstalls returns channel result on Android and '
+          'false on non-Android', () async {
+        var channelValue = true;
+        var calls = 0;
+
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+            .setMockMethodCallHandler(testChannel, (call) async {
+          calls++;
+          if (call.method == 'canRequestPackageInstalls') {
+            return channelValue;
+          }
+          return null;
+        });
+
+        final androidInstaller = AndroidApkInstaller(
+          channel: testChannel,
+          isAndroidOverride: () => true,
+        );
+        expect(await androidInstaller.canRequestPackageInstalls(), isTrue);
+        channelValue = false;
+        expect(await androidInstaller.canRequestPackageInstalls(), isFalse);
+        expect(calls, 2);
+
+        final desktopInstaller = AndroidApkInstaller(
+          channel: testChannel,
+          isAndroidOverride: () => false,
+        );
+        expect(await desktopInstaller.canRequestPackageInstalls(), isFalse);
+        expect(calls, 2);
+      });
+
+      test('openUnknownSourcesSettings invokes channel and returns updated '
+          'permission state', () async {
+        var granted = false;
+        final invokedMethods = <String>[];
+
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+            .setMockMethodCallHandler(testChannel, (call) async {
+          invokedMethods.add(call.method);
+          if (call.method == 'openUnknownSourcesSettings') {
+            return granted;
+          }
+          return null;
+        });
+
+        final installer = AndroidApkInstaller(
+          channel: testChannel,
+          isAndroidOverride: () => true,
+        );
+
+        expect(await installer.openUnknownSourcesSettings(), isFalse);
+        granted = true;
+        expect(await installer.openUnknownSourcesSettings(), isTrue);
+        expect(invokedMethods, const <String>[
+          'openUnknownSourcesSettings',
+          'openUnknownSourcesSettings',
+        ]);
+      });
+
+      test('installApk maps success, platform errors, and non-Android platform',
+          () async {
+        Object? mockBehavior = true;
+        Map<Object?, Object?>? lastArgs;
+
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+            .setMockMethodCallHandler(testChannel, (call) async {
+          if (call.method == 'installApk') {
+            lastArgs = call.arguments as Map<Object?, Object?>?;
+            if (mockBehavior is PlatformException) {
+              throw mockBehavior;
+            }
+            return mockBehavior;
+          }
+          return null;
+        });
+
+        final androidInstaller = AndroidApkInstaller(
+          channel: testChannel,
+          isAndroidOverride: () => true,
+        );
+
+        // Success -> launched
+        final launched =
+            await androidInstaller.installApk('/data/local/tmp/kazumi.apk');
+        expect(launched.status, ApkInstallStatus.launched);
+        expect(launched.isSuccess, isTrue);
+        expect(lastArgs, const <String, dynamic>{
+          'filePath': '/data/local/tmp/kazumi.apk',
+        });
+
+        // PERMISSION_REQUIRED -> permissionRequired
+        mockBehavior = PlatformException(code: 'PERMISSION_REQUIRED');
+        final permRequired =
+            await androidInstaller.installApk('/data/local/tmp/kazumi.apk');
+        expect(permRequired.status, ApkInstallStatus.permissionRequired);
+        expect(permRequired.isSuccess, isFalse);
+
+        // FILE_NOT_FOUND -> fileNotFound
+        mockBehavior = PlatformException(code: 'FILE_NOT_FOUND');
+        final notFound =
+            await androidInstaller.installApk('/data/local/tmp/missing.apk');
+        expect(notFound.status, ApkInstallStatus.fileNotFound);
+
+        // NO_INSTALLER -> noInstaller
+        mockBehavior = PlatformException(code: 'NO_INSTALLER');
+        final noInstaller =
+            await androidInstaller.installApk('/data/local/tmp/kazumi.apk');
+        expect(noInstaller.status, ApkInstallStatus.noInstaller);
+
+        // Non-Android -> unsupportedPlatform
+        final nonAndroidInstaller = AndroidApkInstaller(
+          channel: testChannel,
+          isAndroidOverride: () => false,
+        );
+        final unsupported =
+            await nonAndroidInstaller.installApk('/tmp/kazumi.apk');
+        expect(unsupported.status, ApkInstallStatus.unsupportedPlatform);
+      });
+    });
+
+    group('UpdateAvailableDialog widget tests', () {
+      UpdateInfo buildSampleUpdateInfo({
+        String minSupportedVersion = '2.4.8',
+      }) {
+        final manifest = UpdateManifest.fromJson(
+          _buildManifestJson(
+            versionName: '2.4.8',
+            buildNumber: 20408,
+            fileSize: 44564480, // 42.5 MB
+            changelog: '- 修复已知问题\n- 优化局域网下载速度',
+            minSupportedVersion: minSupportedVersion,
+            publishedAt: '2026-06-01T12:00:00Z',
+          ),
+        );
+        return UpdateInfo(
+          manifest: manifest,
+          currentVersion: AppVersion.parse('2.4.7+20407'),
+          sourceUrl: 'http://192.168.1.10:8080',
+          manifestUrl: 'http://192.168.1.10:8080/update.json',
+          apkDownloadUrl: 'http://192.168.1.10:8080/kazumi-2.4.8.apk',
+          downloadPageUrl: 'http://192.168.1.10:8080/',
+          sourceLatency: const Duration(milliseconds: 24),
+        );
+      }
+
+      testWidgets('Android renders metadata, minSupportedVersion warning, and '
+          'pops true when tapping 下载更新', (tester) async {
+        final info = buildSampleUpdateInfo(minSupportedVersion: '2.4.8');
+        bool? dialogResult;
+        bool? disableAutoUpdateValue;
+
+        await tester.pumpWidget(
+          MaterialApp(
+            home: Scaffold(
+              body: Builder(
+                builder: (context) => ElevatedButton(
+                  onPressed: () async {
+                    dialogResult = await showDialog<bool>(
+                      context: context,
+                      builder: (_) => UpdateAvailableDialog(
+                        updateInfo: info,
+                        isAndroidOverride: true,
+                        onDisableAutoUpdateChanged: (value) {
+                          disableAutoUpdateValue = value;
+                        },
+                      ),
+                    );
+                  },
+                  child: const Text('open'),
+                ),
+              ),
+            ),
+          ),
+        );
+
+        await tester.tap(find.text('open'));
+        await tester.pumpAndSettle();
+
+        expect(find.text('发现新版本'), findsOneWidget);
+        expect(find.text('2.4.8+20408'), findsOneWidget);
+        expect(find.text('当前 2.4.7+20407'), findsOneWidget);
+        expect(find.text(formatBytes(info.fileSize)), findsOneWidget);
+        expect(find.text('- 修复已知问题\n- 优化局域网下载速度'), findsOneWidget);
+        expect(find.text('更新源：192.168.1.10:8080 (24 ms)'), findsOneWidget);
+        expect(
+          find.text('当前版本低于最低支持版本 2.4.8，建议尽快更新'),
+          findsOneWidget,
+        );
+        expect(find.text('下载更新'), findsOneWidget);
+        expect(find.text('打开下载页'), findsNothing);
+        expect(find.text('桌面端将打开浏览器下载页面，请手动下载并更新'), findsNothing);
+
+        // Toggle auto-update opt-out checkbox
+        await tester.tap(find.text('不再自动检查'));
+        await tester.pumpAndSettle();
+        expect(disableAutoUpdateValue, isTrue);
+
+        // Tap primary action -> pops true
+        await tester.tap(find.text('下载更新'));
+        await tester.pumpAndSettle();
+        expect(dialogResult, isTrue);
+      });
+
+      testWidgets('Windows renders 打开下载页 button and desktop hint instead of '
+          '下载更新', (tester) async {
+        final info = buildSampleUpdateInfo(minSupportedVersion: '2.4.0');
+        bool? dialogResult;
+
+        await tester.pumpWidget(
+          MaterialApp(
+            home: Scaffold(
+              body: Builder(
+                builder: (context) => ElevatedButton(
+                  onPressed: () async {
+                    dialogResult = await showDialog<bool>(
+                      context: context,
+                      builder: (_) => UpdateAvailableDialog(
+                        updateInfo: info,
+                        isAndroidOverride: false,
+                      ),
+                    );
+                  },
+                  child: const Text('open'),
+                ),
+              ),
+            ),
+          ),
+        );
+
+        await tester.tap(find.text('open'));
+        await tester.pumpAndSettle();
+
+        expect(find.text('2.4.8+20408'), findsOneWidget);
+        expect(find.text('当前 2.4.7+20407'), findsOneWidget);
+        expect(find.text('打开下载页'), findsOneWidget);
+        expect(find.text('下载更新'), findsNothing);
+        expect(find.text('桌面端将打开浏览器下载页面，请手动下载并更新'), findsOneWidget);
+        // Local version meets minSupportedVersion -> warning banner hidden
+        expect(
+          find.textContaining('当前版本低于最低支持版本'),
+          findsNothing,
+        );
+
+        await tester.tap(find.text('打开下载页'));
+        await tester.pumpAndSettle();
+        expect(dialogResult, isTrue);
+
+        // Re-open and tap 稍后 -> pops false
+        await tester.tap(find.text('open'));
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('稍后'));
+        await tester.pumpAndSettle();
+        expect(dialogResult, isFalse);
+      });
+    });
+
+    group('UpdateSettingsPage widget test', () {
+      late Directory hiveDir;
+      late PathProviderPlatform originalPaths;
+
+      setUp(() async {
+        hiveDir = await Directory.systemTemp.createTemp('kazumi_update_ui_');
+        originalPaths = PathProviderPlatform.instance;
+        PathProviderPlatform.instance = _TestUpdatePaths(hiveDir.path);
+        Hive.init(hiveDir.path);
+        await GStorage.init();
+      });
+
+      tearDown(() async {
+        await Hive.close();
+        PathProviderPlatform.instance = originalPaths;
+        if (await hiveDir.exists()) {
+          await hiveDir.delete(recursive: true);
+        }
+      });
+
+      testWidgets('renders 软件更新 section, version, source list, and auto-check toggles',
+          (tester) async {
+        tester.view.physicalSize = const Size(900, 1400);
+        tester.view.devicePixelRatio = 1.0;
+        addTearDown(tester.view.reset);
+
+        var savedUrls = <String>[
+          'http://192.168.1.10:8080/update.json',
+          'http://100.64.1.10:8080/update.json',
+        ];
+        final updater = AutoUpdater.forTest(
+          currentVersionProvider: () => AppVersion.parse('2.4.7+20407'),
+          sourceUrlsLoader: () => savedUrls,
+          sourceUrlsSaver: (urls) async {
+            savedUrls = urls;
+          },
+          prober: UpdateSourceProber(
+            probeOverride: (url, {required timeout, cancelToken}) async {
+              return UpdateSourceProbeResult(
+                sourceUrl: url,
+                manifestUrl: url,
+                status: UpdateSourceProbeStatus.reachable,
+                statusCode: 200,
+                latency: const Duration(milliseconds: 12),
+                reason: '可连接',
+                manifest: UpdateManifest.fromJson(
+                  _buildManifestJson(versionName: '2.4.7', buildNumber: 20407),
+                ),
+              );
+            },
+          ),
+        );
+
+        await tester.pumpWidget(
+          MaterialApp(home: UpdateSettingsPage(updater: updater)),
+        );
+        await tester.pumpAndSettle();
+
+        expect(find.text('软件更新'), findsOneWidget);
+        expect(find.text('当前版本'), findsOneWidget);
+        expect(find.textContaining('2.4.7+20407'), findsOneWidget);
+        expect(find.text('上次检查时间'), findsOneWidget);
+        expect(find.text('从未检查'), findsOneWidget);
+        expect(find.text('检查结果'), findsOneWidget);
+        expect(find.text('检查更新'), findsOneWidget);
+        expect(find.text('更新源配置'), findsOneWidget);
+        expect(find.text('探测更新源'), findsOneWidget);
+
+        await tester.scrollUntilVisible(
+          find.text('启动时自动检查应用更新'),
+          300,
+          scrollable: find.byType(Scrollable).first,
+        );
+        expect(find.text('启动时自动检查应用更新'), findsOneWidget);
+        expect(find.text('仅在 Wi-Fi 下自动检查'), findsOneWidget);
+        expect(find.text('启动时检查规则更新'), findsOneWidget);
+        expect(GStorage.getSetting(SettingsKeys.autoUpdate), isTrue);
+        expect(GStorage.getSetting(SettingsKeys.autoUpdateWifiOnly), isTrue);
+        expect(tester.takeException(), isNull);
+      });
+    });
+  });
+}
+
+class _TestUpdatePaths extends PathProviderPlatform {
+  _TestUpdatePaths(this.path);
+
+  final String path;
+
+  @override
+  Future<String?> getApplicationSupportPath() async => path;
+
+  @override
+  Future<String?> getTemporaryPath() async => path;
+}

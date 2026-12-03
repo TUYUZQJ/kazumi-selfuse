@@ -1,0 +1,800 @@
+import 'dart:io';
+
+import 'package:flutter/gestures.dart';
+import 'package:flutter/material.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:hive_ce/hive.dart';
+import 'package:kazumi/bean/settings/settings_dropdown_tile.dart';
+import 'package:kazumi/bean/settings/settings_list.dart';
+import 'package:kazumi/pages/player/player_adjustment_hud.dart';
+import 'package:kazumi/pages/player/player_gesture_detector.dart';
+import 'package:kazumi/pages/player/player_gesture_policy.dart';
+import 'package:kazumi/pages/settings/player_settings.dart';
+import 'package:kazumi/services/storage/storage.dart';
+import 'package:path_provider_platform_interface/path_provider_platform_interface.dart';
+
+class _TestPathProvider extends PathProviderPlatform {
+  _TestPathProvider(this.path);
+
+  final String path;
+
+  @override
+  Future<String?> getApplicationSupportPath() async => path;
+}
+
+void main() {
+  TestWidgetsFlutterBinding.ensureInitialized();
+
+  group('1. Setting keys & defaults', () {
+    test('new gesture keys belong to SettingGroup.player and default safely',
+        () {
+      expect(SettingsKeys.doubleTapSeek.defaultValue, isFalse);
+      expect(SettingsKeys.doubleTapSeek.group, SettingGroup.player);
+      expect(SettingsKeys.doubleTapSeekSeconds.defaultValue, 10);
+      expect(SettingsKeys.doubleTapSeekSeconds.group, SettingGroup.player);
+      expect(SettingsKeys.twoFingerTapScreenshot.defaultValue, isFalse);
+      expect(SettingsKeys.twoFingerTapScreenshot.group, SettingGroup.player);
+
+      expect(SettingsKeys.all, contains(SettingsKeys.doubleTapSeek));
+      expect(SettingsKeys.all, contains(SettingsKeys.doubleTapSeekSeconds));
+      expect(SettingsKeys.all, contains(SettingsKeys.twoFingerTapScreenshot));
+      expect(doubleTapSeekStepOptions, const [5, 10, 15, 30]);
+    });
+  });
+
+  group('2. Double-tap seek zone & action resolution', () {
+    test('classifies left 40%, center 20%, and right 40% zones accurately', () {
+      const width = 1000.0;
+      expect(
+        resolveDoubleTapSeekZone(localDx: 0, viewportWidth: width),
+        DoubleTapSeekZone.left,
+      );
+      expect(
+        resolveDoubleTapSeekZone(localDx: 399.9, viewportWidth: width),
+        DoubleTapSeekZone.left,
+      );
+      expect(
+        resolveDoubleTapSeekZone(localDx: 400.0, viewportWidth: width),
+        DoubleTapSeekZone.center,
+      );
+      expect(
+        resolveDoubleTapSeekZone(localDx: 500.0, viewportWidth: width),
+        DoubleTapSeekZone.center,
+      );
+      expect(
+        resolveDoubleTapSeekZone(localDx: 600.0, viewportWidth: width),
+        DoubleTapSeekZone.center,
+      );
+      expect(
+        resolveDoubleTapSeekZone(localDx: 600.1, viewportWidth: width),
+        DoubleTapSeekZone.right,
+      );
+      expect(
+        resolveDoubleTapSeekZone(localDx: 1000.0, viewportWidth: width),
+        DoubleTapSeekZone.right,
+      );
+      expect(
+        resolveDoubleTapSeekZone(localDx: 100.0, viewportWidth: 0),
+        DoubleTapSeekZone.center,
+      );
+      expect(
+        resolveDoubleTapSeekZone(localDx: double.nan, viewportWidth: width),
+        DoubleTapSeekZone.center,
+      );
+    });
+
+    test('switch OFF never triggers seek and preserves original behavior', () {
+      final mobileTouchLeft = resolveDoubleTapAction(
+        isDesktop: false,
+        isPip: false,
+        isPanelLocked: false,
+        pointerKind: PointerDeviceKind.touch,
+        doubleTapSeekEnabled: false,
+        doubleTapSeekSeconds: 10,
+        localDx: 100,
+        viewportWidth: 1000,
+      );
+      expect(mobileTouchLeft, DoubleTapAction.playOrPause);
+
+      final desktopMouse = resolveDoubleTapAction(
+        isDesktop: true,
+        isPip: false,
+        isPanelLocked: false,
+        pointerKind: PointerDeviceKind.mouse,
+        doubleTapSeekEnabled: false,
+        doubleTapSeekSeconds: 10,
+        localDx: 100,
+        viewportWidth: 1000,
+      );
+      expect(desktopMouse, DoubleTapAction.toggleFullscreen);
+    });
+
+    test('switch ON seeks by configured step on left/right and ignores center',
+        () {
+      for (final step in doubleTapSeekStepOptions) {
+        final left = resolveDoubleTapAction(
+          isDesktop: false,
+          isPip: false,
+          isPanelLocked: false,
+          pointerKind: PointerDeviceKind.touch,
+          doubleTapSeekEnabled: true,
+          doubleTapSeekSeconds: step,
+          localDx: 120,
+          viewportWidth: 1000,
+        );
+        expect(left, DoubleTapAction.seekBackward(step));
+        expect(left.seekSeconds, -step);
+
+        final right = resolveDoubleTapAction(
+          isDesktop: false,
+          isPip: false,
+          isPanelLocked: false,
+          pointerKind: PointerDeviceKind.touch,
+          doubleTapSeekEnabled: true,
+          doubleTapSeekSeconds: step,
+          localDx: 880,
+          viewportWidth: 1000,
+        );
+        expect(right, DoubleTapAction.seekForward(step));
+        expect(right.seekSeconds, step);
+
+        final center = resolveDoubleTapAction(
+          isDesktop: false,
+          isPip: false,
+          isPanelLocked: false,
+          pointerKind: PointerDeviceKind.touch,
+          doubleTapSeekEnabled: true,
+          doubleTapSeekSeconds: step,
+          localDx: 500,
+          viewportWidth: 1000,
+        );
+        expect(center, DoubleTapAction.none);
+      }
+
+      // Invalid step value falls back to default 10s.
+      final fallback = resolveDoubleTapAction(
+        isDesktop: false,
+        isPip: false,
+        isPanelLocked: false,
+        pointerKind: PointerDeviceKind.touch,
+        doubleTapSeekEnabled: true,
+        doubleTapSeekSeconds: 99,
+        localDx: 900,
+        viewportWidth: 1000,
+      );
+      expect(fallback, DoubleTapAction.seekForward(10));
+    });
+
+    test('preserves desktop mouse fullscreen and locked panel semantics', () {
+      // Desktop mouse double-tap still toggles fullscreen even when switch is ON.
+      final desktopMouse = resolveDoubleTapAction(
+        isDesktop: true,
+        isPip: false,
+        isPanelLocked: false,
+        pointerKind: PointerDeviceKind.mouse,
+        doubleTapSeekEnabled: true,
+        doubleTapSeekSeconds: 15,
+        localDx: 100,
+        viewportWidth: 1000,
+      );
+      expect(desktopMouse, DoubleTapAction.toggleFullscreen);
+
+      // Desktop touchscreen double-tap uses touch seek when enabled.
+      final desktopTouch = resolveDoubleTapAction(
+        isDesktop: true,
+        isPip: false,
+        isPanelLocked: false,
+        pointerKind: PointerDeviceKind.touch,
+        doubleTapSeekEnabled: true,
+        doubleTapSeekSeconds: 15,
+        localDx: 100,
+        viewportWidth: 1000,
+      );
+      expect(desktopTouch, DoubleTapAction.seekBackward(15));
+
+      // Locked panel blocks seek and fullscreen.
+      final locked = resolveDoubleTapAction(
+        isDesktop: false,
+        isPip: false,
+        isPanelLocked: true,
+        pointerKind: PointerDeviceKind.touch,
+        doubleTapSeekEnabled: true,
+        doubleTapSeekSeconds: 10,
+        localDx: 900,
+        viewportWidth: 1000,
+      );
+      expect(locked, DoubleTapAction.none);
+    });
+
+    test('DoubleTapSeekFeedback formats labels, accumulates, and clamps', () {
+      final first = DoubleTapSeekFeedback.next(
+        deltaSeconds: 10,
+        currentPosition: const Duration(seconds: 30),
+        duration: const Duration(minutes: 5),
+      );
+      expect(first.offsetLabel, '+10s');
+      expect(first.direction, 1);
+      expect(first.targetPosition, const Duration(seconds: 40));
+
+      final second = DoubleTapSeekFeedback.next(
+        previous: first,
+        deltaSeconds: 10,
+        currentPosition: const Duration(seconds: 40),
+        duration: const Duration(minutes: 5),
+      );
+      expect(second.offsetLabel, '+20s');
+      expect(second.targetPosition, const Duration(seconds: 50));
+
+      final reversed = DoubleTapSeekFeedback.next(
+        previous: second,
+        deltaSeconds: -15,
+        currentPosition: const Duration(seconds: 10),
+        duration: const Duration(minutes: 5),
+      );
+      expect(reversed.offsetLabel, '-15s');
+      expect(reversed.direction, -1);
+      expect(reversed.targetPosition, Duration.zero);
+    });
+  });
+
+  group('3. Two-finger tap tracker thresholds & conflicts', () {
+    test('triggers on simultaneous 2-finger tap within <300ms and <20dp', () {
+      final tracker = TwoFingerTapTracker();
+      expect(
+        tracker.handlePointerEvent(
+          const PointerDownEvent(
+            pointer: 1,
+            position: Offset(100, 100),
+            timeStamp: Duration(milliseconds: 1000),
+          ),
+          enabled: true,
+        ),
+        isFalse,
+      );
+      expect(
+        tracker.handlePointerEvent(
+          const PointerDownEvent(
+            pointer: 2,
+            position: Offset(260, 140),
+            timeStamp: Duration(milliseconds: 1030),
+          ),
+          enabled: true,
+        ),
+        isFalse,
+      );
+      expect(tracker.hadMultiTouchInSession, isTrue);
+      expect(
+        tracker.handlePointerEvent(
+          const PointerMoveEvent(
+            pointer: 1,
+            position: Offset(110, 105), // ~11.2dp < 20dp
+            timeStamp: Duration(milliseconds: 1120),
+          ),
+          enabled: true,
+        ),
+        isFalse,
+      );
+      expect(
+        tracker.handlePointerEvent(
+          const PointerUpEvent(
+            pointer: 1,
+            position: Offset(110, 105),
+            timeStamp: Duration(milliseconds: 1200),
+          ),
+          enabled: true,
+        ),
+        isFalse,
+      );
+      expect(
+        tracker.handlePointerEvent(
+          const PointerUpEvent(
+            pointer: 2,
+            position: Offset(265, 142),
+            timeStamp: Duration(milliseconds: 1299), // 299ms < 300ms
+          ),
+          enabled: true,
+        ),
+        isTrue,
+      );
+      expect(tracker.hadMultiTouchInSession, isTrue);
+    });
+
+    test('does not trigger when switch is OFF', () {
+      final tracker = TwoFingerTapTracker();
+      tracker.handlePointerEvent(
+        const PointerDownEvent(
+          pointer: 1,
+          position: Offset(100, 100),
+          timeStamp: Duration(milliseconds: 100),
+        ),
+        enabled: false,
+      );
+      tracker.handlePointerEvent(
+        const PointerDownEvent(
+          pointer: 2,
+          position: Offset(220, 120),
+          timeStamp: Duration(milliseconds: 120),
+        ),
+        enabled: false,
+      );
+      tracker.handlePointerEvent(
+        const PointerUpEvent(
+          pointer: 1,
+          position: Offset(100, 100),
+          timeStamp: Duration(milliseconds: 180),
+        ),
+        enabled: false,
+      );
+      final fired = tracker.handlePointerEvent(
+        const PointerUpEvent(
+          pointer: 2,
+          position: Offset(220, 120),
+          timeStamp: Duration(milliseconds: 190),
+        ),
+        enabled: false,
+      );
+      expect(fired, isFalse);
+    });
+
+    test('rejects taps >= 300ms, movement >= 20dp, 3 fingers, and sequential',
+        () {
+      // Duration >= 300ms
+      final slow = TwoFingerTapTracker();
+      slow.handlePointerEvent(
+        const PointerDownEvent(
+          pointer: 1,
+          position: Offset(50, 50),
+          timeStamp: Duration(milliseconds: 1000),
+        ),
+        enabled: true,
+      );
+      slow.handlePointerEvent(
+        const PointerDownEvent(
+          pointer: 2,
+          position: Offset(150, 50),
+          timeStamp: Duration(milliseconds: 1010),
+        ),
+        enabled: true,
+      );
+      slow.handlePointerEvent(
+        const PointerUpEvent(
+          pointer: 1,
+          position: Offset(50, 50),
+          timeStamp: Duration(milliseconds: 1250),
+        ),
+        enabled: true,
+      );
+      expect(
+        slow.handlePointerEvent(
+          const PointerUpEvent(
+            pointer: 2,
+            position: Offset(150, 50),
+            timeStamp: Duration(milliseconds: 1300), // exactly 300ms -> reject
+          ),
+          enabled: true,
+        ),
+        isFalse,
+      );
+
+      // Movement >= 20dp (even if pointer moves back near origin before lift)
+      final moved = TwoFingerTapTracker();
+      moved.handlePointerEvent(
+        const PointerDownEvent(
+          pointer: 1,
+          position: Offset(100, 100),
+          timeStamp: Duration(milliseconds: 100),
+        ),
+        enabled: true,
+      );
+      moved.handlePointerEvent(
+        const PointerDownEvent(
+          pointer: 2,
+          position: Offset(200, 100),
+          timeStamp: Duration(milliseconds: 110),
+        ),
+        enabled: true,
+      );
+      moved.handlePointerEvent(
+        const PointerMoveEvent(
+          pointer: 1,
+          position: Offset(120, 100), // exactly 20dp -> reject
+          timeStamp: Duration(milliseconds: 140),
+        ),
+        enabled: true,
+      );
+      moved.handlePointerEvent(
+        const PointerUpEvent(
+          pointer: 1,
+          position: Offset(101, 100),
+          timeStamp: Duration(milliseconds: 180),
+        ),
+        enabled: true,
+      );
+      expect(
+        moved.handlePointerEvent(
+          const PointerUpEvent(
+            pointer: 2,
+            position: Offset(200, 100),
+            timeStamp: Duration(milliseconds: 190),
+          ),
+          enabled: true,
+        ),
+        isFalse,
+      );
+
+      // 3 fingers (reserved for system gestures)
+      final threeFingers = TwoFingerTapTracker();
+      threeFingers.handlePointerEvent(
+        const PointerDownEvent(
+          pointer: 1,
+          position: Offset(50, 50),
+          timeStamp: Duration(milliseconds: 100),
+        ),
+        enabled: true,
+      );
+      threeFingers.handlePointerEvent(
+        const PointerDownEvent(
+          pointer: 2,
+          position: Offset(150, 50),
+          timeStamp: Duration(milliseconds: 110),
+        ),
+        enabled: true,
+      );
+      threeFingers.handlePointerEvent(
+        const PointerDownEvent(
+          pointer: 3,
+          position: Offset(250, 50),
+          timeStamp: Duration(milliseconds: 120),
+        ),
+        enabled: true,
+      );
+      threeFingers.handlePointerEvent(
+        const PointerUpEvent(
+          pointer: 1,
+          position: Offset(50, 50),
+          timeStamp: Duration(milliseconds: 160),
+        ),
+        enabled: true,
+      );
+      threeFingers.handlePointerEvent(
+        const PointerUpEvent(
+          pointer: 2,
+          position: Offset(150, 50),
+          timeStamp: Duration(milliseconds: 170),
+        ),
+        enabled: true,
+      );
+      expect(
+        threeFingers.handlePointerEvent(
+          const PointerUpEvent(
+            pointer: 3,
+            position: Offset(250, 50),
+            timeStamp: Duration(milliseconds: 180),
+          ),
+          enabled: true,
+        ),
+        isFalse,
+      );
+
+      // Two sequential single taps (not simultaneous)
+      final seq = TwoFingerTapTracker();
+      seq.handlePointerEvent(
+        const PointerDownEvent(
+          pointer: 1,
+          position: Offset(50, 50),
+          timeStamp: Duration(milliseconds: 100),
+        ),
+        enabled: true,
+      );
+      expect(
+        seq.handlePointerEvent(
+          const PointerUpEvent(
+            pointer: 1,
+            position: Offset(50, 50),
+            timeStamp: Duration(milliseconds: 140),
+          ),
+          enabled: true,
+        ),
+        isFalse,
+      );
+      seq.handlePointerEvent(
+        const PointerDownEvent(
+          pointer: 2,
+          position: Offset(150, 50),
+          timeStamp: Duration(milliseconds: 160),
+        ),
+        enabled: true,
+      );
+      expect(
+        seq.handlePointerEvent(
+          const PointerUpEvent(
+            pointer: 2,
+            position: Offset(150, 50),
+            timeStamp: Duration(milliseconds: 200),
+          ),
+          enabled: true,
+        ),
+        isFalse,
+      );
+    });
+  });
+
+  group('4. Widget integration (PlayerSeekHud & PlayerGestureDetector)', () {
+    testWidgets('PlayerSeekHud displays +10s / -15s feedback override cleanly',
+        (tester) async {
+      await tester.pumpWidget(
+        const MaterialApp(
+          home: Scaffold(
+            body: Center(
+              child: PlayerSeekHud(
+                visible: true,
+                currentPosition: Duration(seconds: 70),
+                playerPosition: Duration.zero,
+                duration: Duration(minutes: 5),
+                direction: 1,
+                offsetTextOverride: '+10s',
+                disableAnimations: true,
+              ),
+            ),
+          ),
+        ),
+      );
+      expect(find.text('+10s'), findsOneWidget);
+      expect(find.byIcon(Icons.fast_forward_rounded), findsOneWidget);
+
+      await tester.pumpWidget(
+        const MaterialApp(
+          home: Scaffold(
+            body: Center(
+              child: PlayerSeekHud(
+                visible: true,
+                currentPosition: Duration(seconds: 45),
+                playerPosition: Duration.zero,
+                duration: Duration(minutes: 5),
+                direction: -1,
+                offsetTextOverride: '-15s',
+                disableAnimations: true,
+              ),
+            ),
+          ),
+        ),
+      );
+      expect(find.text('-15s'), findsOneWidget);
+      expect(find.byIcon(Icons.fast_rewind_rounded), findsOneWidget);
+    });
+
+    testWidgets(
+        'PlayerGestureDetector blocks single-finger drag on 2-finger gesture and keeps isAtEdge cancel',
+        (tester) async {
+      var seekStartCount = 0;
+      var seekUpdateCount = 0;
+      var lastCancelled = false;
+      var sawCancelPending = false;
+      var verticalDragCount = 0;
+      var twoFingerTapCount = 0;
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: SizedBox(
+              width: 400,
+              height: 300,
+              child: PlayerGestureDetector(
+                onSeekStart: () => seekStartCount++,
+                onSeekUpdate: (delta, cancelPending) {
+                  seekUpdateCount++;
+                  if (cancelPending) sawCancelPending = true;
+                },
+                onSeekEnd: (cancelled) => lastCancelled = cancelled,
+                onVerticalDragUpdate: (_) => verticalDragCount++,
+                twoFingerTapEnabled: true,
+                onTwoFingerTap: () => twoFingerTapCount++,
+              ),
+            ),
+          ),
+        ),
+      );
+
+      // 1. Two-finger simultaneous tap triggers screenshot callback and never
+      // starts horizontal/vertical single-finger drag.
+      final g1 = await tester.startGesture(const Offset(120, 150), pointer: 10);
+      await tester.pump(const Duration(milliseconds: 20));
+      final g2 = await tester.startGesture(const Offset(260, 150), pointer: 11);
+      await tester.pump(const Duration(milliseconds: 40));
+      await g1.moveBy(const Offset(6, 0));
+      await g2.moveBy(const Offset(-6, 0));
+      await tester.pump(const Duration(milliseconds: 40));
+      await g1.up();
+      await tester.pump(const Duration(milliseconds: 10));
+      await g2.up();
+      await tester.pump();
+
+      expect(twoFingerTapCount, 1);
+      expect(seekStartCount, 0);
+      expect(seekUpdateCount, 0);
+      expect(verticalDragCount, 0);
+
+      // 2. Two-finger drag (>20dp) neither triggers two-finger tap nor
+      // single-finger horizontal/vertical drag.
+      final d1 = await tester.startGesture(const Offset(120, 150), pointer: 20);
+      final d2 = await tester.startGesture(const Offset(240, 150), pointer: 21);
+      await tester.pump(const Duration(milliseconds: 20));
+      await d1.moveBy(const Offset(60, 0));
+      await d2.moveBy(const Offset(60, 0));
+      await tester.pump(const Duration(milliseconds: 40));
+      await d1.up();
+      await d2.up();
+      await tester.pump();
+
+      expect(twoFingerTapCount, 1);
+      expect(seekStartCount, 0);
+      expect(verticalDragCount, 0);
+
+      // 3. Subsequent single-finger horizontal drag to edge still works and
+      // preserves isAtEdge cancelPending/cancelled semantics.
+      final drag =
+          await tester.startGesture(const Offset(200, 150), pointer: 30);
+      await tester.pump(const Duration(milliseconds: 16));
+      await drag.moveBy(const Offset(50, 0));
+      await tester.pump(const Duration(milliseconds: 16));
+      await drag.moveTo(const Offset(405, 150)); // past right edge (400)
+      await tester.pump(const Duration(milliseconds: 16));
+      await drag.up();
+      await tester.pump();
+
+      expect(seekStartCount, 1);
+      expect(seekUpdateCount, greaterThan(0));
+      expect(sawCancelPending, isTrue);
+      expect(lastCancelled, isTrue);
+
+      // 4. Three-finger tap triggers neither two-finger screenshot nor drag.
+      final f1 = await tester.startGesture(const Offset(80, 150), pointer: 40);
+      final f2 = await tester.startGesture(const Offset(180, 150), pointer: 41);
+      final f3 = await tester.startGesture(const Offset(280, 150), pointer: 42);
+      await tester.pump(const Duration(milliseconds: 40));
+      await f1.up();
+      await f2.up();
+      await f3.up();
+      await tester.pump();
+      expect(twoFingerTapCount, 1);
+      expect(seekStartCount, 1);
+      expect(verticalDragCount, 0);
+    });
+
+    testWidgets(
+        'PlayerGestureDetector does not trigger onTwoFingerTap when disabled',
+        (tester) async {
+      var twoFingerTapCount = 0;
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: SizedBox(
+              width: 400,
+              height: 300,
+              child: PlayerGestureDetector(
+                onSeekStart: () {},
+                onSeekUpdate: (_, _) {},
+                onSeekEnd: (_) {},
+                twoFingerTapEnabled: false,
+                onTwoFingerTap: () => twoFingerTapCount++,
+              ),
+            ),
+          ),
+        ),
+      );
+
+      final g1 = await tester.startGesture(const Offset(120, 150), pointer: 50);
+      final g2 = await tester.startGesture(const Offset(260, 150), pointer: 51);
+      await tester.pump(const Duration(milliseconds: 50));
+      await g1.up();
+      await g2.up();
+      await tester.pump();
+
+      expect(twoFingerTapCount, 0);
+    });
+  });
+
+  group('5. PlayerSettingsPage gesture settings persistence', () {
+    late Directory tempDir;
+    late PathProviderPlatform originalPaths;
+
+    setUpAll(() async {
+      tempDir = await Directory.systemTemp.createTemp('kazumi_gestures_test_');
+      originalPaths = PathProviderPlatform.instance;
+      PathProviderPlatform.instance = _TestPathProvider(tempDir.path);
+      Hive.init(tempDir.path);
+      await GStorage.init();
+    });
+
+    tearDownAll(() async {
+      await Hive.close();
+      PathProviderPlatform.instance = originalPaths;
+      await tempDir.delete(recursive: true);
+    });
+
+    testWidgets(
+        'renders gesture toggles OFF by default, step 10s, and persists changes',
+        (tester) async {
+      tester.view.physicalSize = const Size(800, 1400);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.reset);
+
+      await tester.pumpWidget(const MaterialApp(home: PlayerSettingsPage()));
+      await tester.pumpAndSettle();
+
+      await tester.scrollUntilVisible(
+        find.text('双指点击截图'),
+        200,
+        scrollable: find.byType(Scrollable).first,
+      );
+      await tester.pumpAndSettle();
+
+      expect(find.text('双击左右快进快退'), findsOneWidget);
+      expect(find.text('双击快进步长'), findsOneWidget);
+      expect(find.text('双指点击截图'), findsOneWidget);
+
+      // Step dropdown starts disabled at 10 秒 while doubleTapSeek is OFF.
+      final stepDropdownFinder = find.ancestor(
+        of: find.text('双击快进步长'),
+        matching: find.byType(SettingsDropdownTile<int>),
+      );
+      expect(
+        find.descendant(of: stepDropdownFinder, matching: find.text('10 秒')),
+        findsOneWidget,
+      );
+      final stepDropdownBefore =
+          tester.widget<SettingsDropdownTile<int>>(stepDropdownFinder);
+      expect(stepDropdownBefore.enabled, isFalse);
+
+      // Enable doubleTapSeek switch.
+      final doubleTapTile = find.ancestor(
+        of: find.text('双击左右快进快退'),
+        matching: find.byType(SettingsTile<dynamic>),
+      );
+      final doubleTapSwitch = tester.widget<Switch>(
+        find.descendant(of: doubleTapTile, matching: find.byType(Switch)),
+      );
+      expect(doubleTapSwitch.value, isFalse);
+
+      await tester.runAsync(() async {
+        doubleTapSwitch.onChanged!(true);
+        await Future<void>.delayed(const Duration(milliseconds: 20));
+      });
+      await tester.pumpAndSettle();
+      expect(GStorage.getSetting(SettingsKeys.doubleTapSeek), isTrue);
+
+      // Step dropdown is now enabled and updates to 15s.
+      final stepDropdownAfter = tester.widget<SettingsDropdownTile<int>>(
+        find.ancestor(
+          of: find.text('双击快进步长'),
+          matching: find.byType(SettingsDropdownTile<int>),
+        ),
+      );
+      expect(stepDropdownAfter.enabled, isTrue);
+      await tester.runAsync(() async {
+        stepDropdownAfter.onChanged(15);
+        await Future<void>.delayed(const Duration(milliseconds: 20));
+      });
+      await tester.pumpAndSettle();
+      expect(GStorage.getSetting(SettingsKeys.doubleTapSeekSeconds), 15);
+      expect(find.text('15 秒'), findsOneWidget);
+
+      // Toggle twoFingerTapScreenshot ON then back OFF.
+      final twoFingerTile = find.ancestor(
+        of: find.text('双指点击截图'),
+        matching: find.byType(SettingsTile<dynamic>),
+      );
+      final twoFingerSwitch = tester.widget<Switch>(
+        find.descendant(of: twoFingerTile, matching: find.byType(Switch)),
+      );
+      expect(twoFingerSwitch.value, isFalse);
+      await tester.runAsync(() async {
+        twoFingerSwitch.onChanged!(true);
+        await Future<void>.delayed(const Duration(milliseconds: 20));
+      });
+      await tester.pumpAndSettle();
+      expect(GStorage.getSetting(SettingsKeys.twoFingerTapScreenshot), isTrue);
+    });
+  });
+}

@@ -1,0 +1,914 @@
+import 'dart:async';
+import 'dart:convert';
+import 'dart:io';
+import 'dart:typed_data';
+
+import 'package:dio/dio.dart';
+import 'package:kazumi/services/update/update_http_client.dart';
+import 'package:kazumi/services/update/update_manifest.dart';
+
+const String defaultUpdateManifestFileName = 'update.json';
+const Duration defaultUpdateProbeTimeout = Duration(seconds: 3);
+const int _maxManifestResponseBytes = 512 * 1024;
+
+final RegExp _invalidSourceUrlChars = RegExp(r'[\s\x00-\x1F\x7F]');
+
+/// Normalizes a user-configured self-hosted update source URL.
+///
+/// Accepts `http` / `https` URLs with a valid authority and host, without
+/// embedded whitespace or fragments. Paths ending in `.json` (case-insensitive)
+/// are preserved as-is; all other paths have trailing `/` characters stripped.
+String? normalizeUpdateSourceUrl(String rawUrl) {
+  final trimmed = rawUrl.trim();
+  if (trimmed.isEmpty || _invalidSourceUrlChars.hasMatch(trimmed)) {
+    return null;
+  }
+
+  final uri = Uri.tryParse(trimmed);
+  if (uri == null ||
+      !uri.hasScheme ||
+      !uri.hasAuthority ||
+      uri.host.trim().isEmpty ||
+      uri.hasFragment) {
+    return null;
+  }
+
+  final scheme = uri.scheme.toLowerCase();
+  if (scheme != 'http' && scheme != 'https') {
+    return null;
+  }
+
+  if (uri.hasPort && (uri.port <= 0 || uri.port > 65535)) {
+    return null;
+  }
+
+  var path = uri.path;
+  if (!path.toLowerCase().endsWith('.json')) {
+    while (path.endsWith('/')) {
+      path = path.substring(0, path.length - 1);
+    }
+  }
+
+  final normalized = uri.replace(path: path).toString();
+  return normalized.isEmpty ? null : normalized;
+}
+
+/// Resolves the concrete `update.json` manifest URI from a source URL.
+///
+/// If [normalizedSourceUrl] already points to a `.json` path (case-insensitive),
+/// it is returned directly; otherwise `/update.json` is appended cleanly onto
+/// the base path.
+Uri resolveManifestUri(String normalizedSourceUrl) {
+  final normalized = normalizeUpdateSourceUrl(normalizedSourceUrl);
+  if (normalized == null) {
+    throw FormatException('无效的更新源地址', normalizedSourceUrl);
+  }
+  final uri = Uri.parse(normalized);
+  if (uri.path.toLowerCase().endsWith('.json')) {
+    return uri;
+  }
+  final basePath = uri.path;
+  final manifestPath = basePath.isEmpty
+      ? '/$defaultUpdateManifestFileName'
+      : '$basePath/$defaultUpdateManifestFileName';
+  return uri.replace(path: manifestPath);
+}
+
+/// Normalizes and deduplicates update source URLs while preserving priority
+/// order.
+List<String> normalizeUpdateSourceUrls(
+  Iterable<String> rawUrls, {
+  bool keepInvalid = false,
+}) {
+  final result = <String>[];
+  final seen = <String>{};
+  for (final raw in rawUrls) {
+    final trimmed = raw.trim();
+    if (trimmed.isEmpty) {
+      continue;
+    }
+    final normalized = normalizeUpdateSourceUrl(trimmed);
+    final candidate = normalized ?? (keepInvalid ? trimmed : null);
+    if (candidate == null || candidate.isEmpty) {
+      continue;
+    }
+    if (seen.add(candidate)) {
+      result.add(candidate);
+    }
+  }
+  return List<String>.unmodifiable(result);
+}
+
+/// Decodes a persisted update source URL list from JSON (falling back to
+/// newline/comma splitting) while deduplicating in priority order.
+List<String> parseStoredUpdateSourceUrls(String rawStored) {
+  final trimmed = rawStored.trim();
+  if (trimmed.isEmpty) {
+    return const <String>[];
+  }
+
+  try {
+    final decoded = jsonDecode(trimmed);
+    if (decoded is List) {
+      return normalizeUpdateSourceUrls(
+        decoded.whereType<String>(),
+        keepInvalid: true,
+      );
+    }
+    if (decoded is String && decoded.trim().isNotEmpty) {
+      return normalizeUpdateSourceUrls(<String>[decoded], keepInvalid: true);
+    }
+    return const <String>[];
+  } catch (_) {
+    final split = trimmed.split(RegExp(r'[\r\n,]+'));
+    return normalizeUpdateSourceUrls(split, keepInvalid: true);
+  }
+}
+
+/// JSON-encodes normalized non-empty update source URLs (returns `''` when
+/// empty).
+String encodeUpdateSourceUrls(Iterable<String> urls) {
+  final normalized = normalizeUpdateSourceUrls(urls);
+  if (normalized.isEmpty) {
+    return '';
+  }
+  return jsonEncode(normalized);
+}
+
+enum UpdateSourceProbeStatus {
+  reachable,
+  timeout,
+  connectionRefused,
+  dnsError,
+  networkError,
+  certificateError,
+  httpError,
+  invalidManifest,
+  invalidUrl,
+  unknownError,
+}
+
+class UpdateSourceProbeResult {
+  const UpdateSourceProbeResult({
+    required this.sourceUrl,
+    required this.manifestUrl,
+    required this.status,
+    required this.reason,
+    this.statusCode,
+    this.latency,
+    this.manifest,
+  });
+
+  final String sourceUrl;
+  final String manifestUrl;
+  final UpdateSourceProbeStatus status;
+  final String reason;
+  final int? statusCode;
+  final Duration? latency;
+  final UpdateManifest? manifest;
+
+  bool get isReachable =>
+      status == UpdateSourceProbeStatus.reachable && manifest != null;
+
+  String get statusLabel {
+    switch (status) {
+      case UpdateSourceProbeStatus.reachable:
+        return '可连接';
+      case UpdateSourceProbeStatus.timeout:
+        return '超时';
+      case UpdateSourceProbeStatus.connectionRefused:
+        return '拒绝连接';
+      case UpdateSourceProbeStatus.dnsError:
+        return '无法解析地址';
+      case UpdateSourceProbeStatus.networkError:
+        return '网络不可达';
+      case UpdateSourceProbeStatus.certificateError:
+        return '证书错误';
+      case UpdateSourceProbeStatus.httpError:
+        return statusCode != null ? 'HTTP $statusCode' : '服务异常';
+      case UpdateSourceProbeStatus.invalidManifest:
+        return '清单无效';
+      case UpdateSourceProbeStatus.invalidUrl:
+        return '地址无效';
+      case UpdateSourceProbeStatus.unknownError:
+        return '连接失败';
+    }
+  }
+
+  @override
+  bool operator ==(Object other) {
+    if (identical(this, other)) return true;
+    return other is UpdateSourceProbeResult &&
+        other.sourceUrl == sourceUrl &&
+        other.manifestUrl == manifestUrl &&
+        other.status == status &&
+        other.reason == reason &&
+        other.statusCode == statusCode &&
+        other.latency == latency &&
+        other.manifest == manifest;
+  }
+
+  @override
+  int get hashCode => Object.hash(
+        sourceUrl,
+        manifestUrl,
+        status,
+        reason,
+        statusCode,
+        latency,
+        manifest,
+      );
+
+  @override
+  String toString() {
+    return 'UpdateSourceProbeResult(sourceUrl: $sourceUrl, '
+        'manifestUrl: $manifestUrl, status: ${status.name}, '
+        'reason: $reason, statusCode: $statusCode, '
+        'latencyMs: ${latency?.inMilliseconds})';
+  }
+}
+
+class UpdateSourceProbeReport {
+  const UpdateSourceProbeReport({
+    required this.results,
+    required this.selectedResult,
+  });
+
+  final List<UpdateSourceProbeResult> results;
+  final UpdateSourceProbeResult? selectedResult;
+
+  bool get hasMatch => selectedResult != null;
+
+  UpdateSourceProbeResult? resultFor(String rawUrl) {
+    final trimmed = rawUrl.trim();
+    if (trimmed.isEmpty) {
+      return null;
+    }
+    final normalized = normalizeUpdateSourceUrl(trimmed);
+    for (final result in results) {
+      if (result.sourceUrl == trimmed ||
+          (normalized != null && result.sourceUrl == normalized)) {
+        return result;
+      }
+    }
+    return null;
+  }
+
+  String formatFailureMessage() {
+    if (results.isEmpty) {
+      return '尚未配置有效的更新源地址';
+    }
+    final header =
+        results.length > 1 ? '所有更新源均无法连接：' : '无法连接到更新源：';
+    final buffer = StringBuffer(header);
+    for (final result in results) {
+      final detail = result.reason.trim().isNotEmpty
+          ? result.reason.trim()
+          : result.statusLabel;
+      buffer.write('\n• ${result.sourceUrl}：$detail');
+    }
+    return buffer.toString();
+  }
+}
+
+typedef UpdateSingleSourceProbeCallback = Future<UpdateSourceProbeResult>
+    Function(
+  String sourceUrl, {
+  required Duration timeout,
+  CancelToken? cancelToken,
+});
+
+class UpdateSourceProber {
+  UpdateSourceProber({
+    UpdateSingleSourceProbeCallback? probeOverride,
+    HttpClient Function(Uri uri)? httpClientFactory,
+  })  : _probeOverride = probeOverride,
+        _httpClientFactory = httpClientFactory;
+
+  final UpdateSingleSourceProbeCallback? _probeOverride;
+  final HttpClient Function(Uri uri)? _httpClientFactory;
+
+  Future<UpdateSourceProbeResult> probeUrl(
+    String rawUrl, {
+    Duration timeout = defaultUpdateProbeTimeout,
+    CancelToken? cancelToken,
+  }) async {
+    final trimmed = rawUrl.trim();
+    final normalized = normalizeUpdateSourceUrl(trimmed);
+    if (normalized == null) {
+      return UpdateSourceProbeResult(
+        sourceUrl: trimmed,
+        manifestUrl: '',
+        status: UpdateSourceProbeStatus.invalidUrl,
+        reason: '地址格式无效',
+      );
+    }
+
+    if (_probeOverride != null) {
+      return _probeOverride(
+        normalized,
+        timeout: timeout,
+        cancelToken: cancelToken,
+      );
+    }
+
+    return _probeHttpManifest(
+      normalized,
+      timeout: timeout,
+      cancelToken: cancelToken,
+    );
+  }
+
+  /// Probes candidate update sources.
+  ///
+  /// When [probeAll] is `false` (default), probes strictly in priority order
+  /// (`0, 1, 2, ...`) and stops immediately on the first reachable source
+  /// without contacting subsequent sources.
+  ///
+  /// When [probeAll] is `true`, probes all candidates concurrently and selects
+  /// the first reachable result according to priority order.
+  Future<UpdateSourceProbeReport> probeSources(
+    Iterable<String> rawSources, {
+    Duration timeout = defaultUpdateProbeTimeout,
+    bool probeAll = false,
+    CancelToken? cancelToken,
+  }) async {
+    final candidates = normalizeUpdateSourceUrls(rawSources, keepInvalid: true);
+    if (candidates.isEmpty) {
+      return const UpdateSourceProbeReport(
+        results: <UpdateSourceProbeResult>[],
+        selectedResult: null,
+      );
+    }
+
+    if (probeAll) {
+      final results = await Future.wait<UpdateSourceProbeResult>(
+        candidates.map(
+          (candidate) => _probeSingleSafe(
+            candidate,
+            timeout: timeout,
+            cancelToken: cancelToken,
+          ),
+        ),
+      );
+      UpdateSourceProbeResult? selected;
+      for (final result in results) {
+        if (result.isReachable) {
+          selected = result;
+          break;
+        }
+      }
+      return UpdateSourceProbeReport(
+        results: List<UpdateSourceProbeResult>.unmodifiable(results),
+        selectedResult: selected,
+      );
+    }
+
+    final results = <UpdateSourceProbeResult>[];
+    for (final candidate in candidates) {
+      if (cancelToken?.isCancelled == true) {
+        break;
+      }
+      final result = await _probeSingleSafe(
+        candidate,
+        timeout: timeout,
+        cancelToken: cancelToken,
+      );
+      results.add(result);
+      if (result.isReachable) {
+        return UpdateSourceProbeReport(
+          results: List<UpdateSourceProbeResult>.unmodifiable(results),
+          selectedResult: result,
+        );
+      }
+    }
+
+    return UpdateSourceProbeReport(
+      results: List<UpdateSourceProbeResult>.unmodifiable(results),
+      selectedResult: null,
+    );
+  }
+
+  Future<UpdateSourceProbeResult> _probeSingleSafe(
+    String candidate, {
+    required Duration timeout,
+    CancelToken? cancelToken,
+  }) async {
+    try {
+      return await probeUrl(
+        candidate,
+        timeout: timeout,
+        cancelToken: cancelToken,
+      );
+    } catch (e) {
+      final normalized = normalizeUpdateSourceUrl(candidate);
+      final manifestUrl =
+          normalized != null ? resolveManifestUri(normalized).toString() : '';
+      return UpdateSourceProbeResult(
+        sourceUrl: normalized ?? candidate.trim(),
+        manifestUrl: manifestUrl,
+        status: UpdateSourceProbeStatus.unknownError,
+        reason: '连接失败',
+      );
+    }
+  }
+
+  Future<UpdateSourceProbeResult> _probeHttpManifest(
+    String normalizedSourceUrl, {
+    required Duration timeout,
+    CancelToken? cancelToken,
+  }) async {
+    final manifestUri = resolveManifestUri(normalizedSourceUrl);
+    final manifestUrl = manifestUri.toString();
+
+    if (cancelToken?.isCancelled == true) {
+      return UpdateSourceProbeResult(
+        sourceUrl: normalizedSourceUrl,
+        manifestUrl: manifestUrl,
+        status: UpdateSourceProbeStatus.unknownError,
+        reason: '已取消',
+      );
+    }
+
+    final clientFactory = _httpClientFactory ??
+        (Uri uri) => createUpdateHttpClient(uri, connectionTimeout: timeout);
+    final client = clientFactory(manifestUri);
+
+    var timedOut = false;
+    var cancelled = false;
+    var closed = false;
+    var finished = false;
+    var forceClose = false;
+    HttpClientRequest? activeRequest;
+    final abortCompleter = Completer<void>();
+
+    void abort({required bool isTimeout, required bool isCancel}) {
+      if (finished) return;
+      if (isTimeout) timedOut = true;
+      if (isCancel) cancelled = true;
+      forceClose = true;
+      try {
+        activeRequest?.abort();
+      } catch (_) {}
+      if (!closed) {
+        closed = true;
+        try {
+          client.close(force: true);
+        } catch (_) {}
+      }
+      if (!abortCompleter.isCompleted) {
+        abortCompleter.complete();
+      }
+    }
+
+    if (cancelToken != null) {
+      unawaited(
+        cancelToken.whenCancel.then<void>(
+          (_) => abort(isTimeout: false, isCancel: true),
+          onError: (Object _) => abort(isTimeout: false, isCancel: true),
+        ),
+      );
+    }
+
+    final stopwatch = Stopwatch()..start();
+    final hardTimer = Timer(timeout, () {
+      abort(isTimeout: true, isCancel: false);
+    });
+
+    Duration remainingTimeout() {
+      final remaining = timeout - stopwatch.elapsed;
+      return remaining.isNegative ? Duration.zero : remaining;
+    }
+
+    try {
+      final request = await _raceAbort<HttpClientRequest>(
+        client.getUrl(manifestUri).timeout(timeout),
+        abortCompleter.future,
+        onLateValue: (req) {
+          try {
+            req.abort();
+          } catch (_) {}
+        },
+      );
+      activeRequest = request;
+      request.headers.set(HttpHeaders.acceptHeader, 'application/json');
+      request.headers.set(HttpHeaders.cacheControlHeader, 'no-cache');
+
+      final response = await _raceAbort<HttpClientResponse>(
+        request.close().timeout(remainingTimeout()),
+        abortCompleter.future,
+        onLateValue: (res) {
+          unawaited(_discardResponse(res));
+        },
+      );
+      activeRequest = null;
+
+      final statusCode = response.statusCode;
+      if (statusCode != HttpStatus.ok) {
+        unawaited(_discardResponse(response));
+        stopwatch.stop();
+        return UpdateSourceProbeResult(
+          sourceUrl: normalizedSourceUrl,
+          manifestUrl: manifestUrl,
+          status: UpdateSourceProbeStatus.httpError,
+          statusCode: statusCode,
+          latency: stopwatch.elapsed,
+          reason: 'HTTP $statusCode',
+        );
+      }
+
+      if (response.contentLength > _maxManifestResponseBytes) {
+        unawaited(_discardResponse(response));
+        stopwatch.stop();
+        return UpdateSourceProbeResult(
+          sourceUrl: normalizedSourceUrl,
+          manifestUrl: manifestUrl,
+          status: UpdateSourceProbeStatus.invalidManifest,
+          statusCode: statusCode,
+          latency: stopwatch.elapsed,
+          reason: '更新清单文件过大（超过 512 KB）',
+        );
+      }
+
+      final bodyBytes = await _readResponseBytesLimited(
+        response,
+        maxBytes: _maxManifestResponseBytes,
+        timeout: remainingTimeout(),
+        abortSignal: abortCompleter.future,
+      );
+      stopwatch.stop();
+
+      final String bodyText;
+      try {
+        bodyText = utf8.decode(bodyBytes);
+      } on FormatException {
+        return UpdateSourceProbeResult(
+          sourceUrl: normalizedSourceUrl,
+          manifestUrl: manifestUrl,
+          status: UpdateSourceProbeStatus.invalidManifest,
+          statusCode: statusCode,
+          latency: stopwatch.elapsed,
+          reason: '更新清单编码无效',
+        );
+      }
+
+      final UpdateManifest manifest;
+      try {
+        manifest = UpdateManifest.fromJsonString(bodyText);
+      } on UpdateManifestException catch (e) {
+        return UpdateSourceProbeResult(
+          sourceUrl: normalizedSourceUrl,
+          manifestUrl: manifestUrl,
+          status: UpdateSourceProbeStatus.invalidManifest,
+          statusCode: statusCode,
+          latency: stopwatch.elapsed,
+          reason: e.message,
+        );
+      }
+
+      return UpdateSourceProbeResult(
+        sourceUrl: normalizedSourceUrl,
+        manifestUrl: manifestUrl,
+        status: UpdateSourceProbeStatus.reachable,
+        statusCode: statusCode,
+        latency: stopwatch.elapsed,
+        reason: '可连接',
+        manifest: manifest,
+      );
+    } on _ProbeAbortedException {
+      stopwatch.stop();
+      forceClose = true;
+      if (timedOut) {
+        return UpdateSourceProbeResult(
+          sourceUrl: normalizedSourceUrl,
+          manifestUrl: manifestUrl,
+          status: UpdateSourceProbeStatus.timeout,
+          latency: stopwatch.elapsed,
+          reason: '超时',
+        );
+      }
+      return UpdateSourceProbeResult(
+        sourceUrl: normalizedSourceUrl,
+        manifestUrl: manifestUrl,
+        status: UpdateSourceProbeStatus.unknownError,
+        latency: stopwatch.elapsed,
+        reason: '已取消',
+      );
+    } on _ManifestTooLargeException {
+      stopwatch.stop();
+      forceClose = true;
+      return UpdateSourceProbeResult(
+        sourceUrl: normalizedSourceUrl,
+        manifestUrl: manifestUrl,
+        status: UpdateSourceProbeStatus.invalidManifest,
+        statusCode: HttpStatus.ok,
+        latency: stopwatch.elapsed,
+        reason: '更新清单文件过大（超过 512 KB）',
+      );
+    } on TimeoutException {
+      stopwatch.stop();
+      forceClose = true;
+      return UpdateSourceProbeResult(
+        sourceUrl: normalizedSourceUrl,
+        manifestUrl: manifestUrl,
+        status: UpdateSourceProbeStatus.timeout,
+        latency: stopwatch.elapsed,
+        reason: '超时',
+      );
+    } catch (e) {
+      stopwatch.stop();
+      forceClose = true;
+      if (timedOut) {
+        return UpdateSourceProbeResult(
+          sourceUrl: normalizedSourceUrl,
+          manifestUrl: manifestUrl,
+          status: UpdateSourceProbeStatus.timeout,
+          latency: stopwatch.elapsed,
+          reason: '超时',
+        );
+      }
+      if (cancelled) {
+        return UpdateSourceProbeResult(
+          sourceUrl: normalizedSourceUrl,
+          manifestUrl: manifestUrl,
+          status: UpdateSourceProbeStatus.unknownError,
+          latency: stopwatch.elapsed,
+          reason: '已取消',
+        );
+      }
+      return _classifyError(
+        normalizedSourceUrl,
+        manifestUrl,
+        e,
+        latency: stopwatch.elapsed,
+      );
+    } finally {
+      finished = true;
+      hardTimer.cancel();
+      activeRequest = null;
+      if (!closed) {
+        closed = true;
+        try {
+          client.close(force: forceClose);
+        } catch (_) {}
+      }
+    }
+  }
+
+  static Future<T> _raceAbort<T>(
+    Future<T> future,
+    Future<void> abortSignal, {
+    void Function(T value)? onLateValue,
+  }) {
+    final completer = Completer<T>();
+    future.then(
+      (value) {
+        if (!completer.isCompleted) {
+          completer.complete(value);
+        } else {
+          onLateValue?.call(value);
+        }
+      },
+      onError: (Object error, StackTrace stackTrace) {
+        if (!completer.isCompleted) {
+          completer.completeError(error, stackTrace);
+        }
+      },
+    );
+    unawaited(
+      abortSignal.then((_) {
+        if (!completer.isCompleted) {
+          completer.completeError(const _ProbeAbortedException());
+        }
+      }),
+    );
+    return completer.future;
+  }
+
+  static Future<Uint8List> _readResponseBytesLimited(
+    HttpClientResponse response, {
+    required int maxBytes,
+    required Duration timeout,
+    required Future<void> abortSignal,
+  }) async {
+    final completer = Completer<Uint8List>();
+    final builder = BytesBuilder(copy: false);
+    StreamSubscription<List<int>>? subscription;
+    var totalBytes = 0;
+
+    void cancelSub() {
+      final sub = subscription;
+      if (sub != null) {
+        unawaited(sub.cancel().catchError((Object _) {}));
+      }
+    }
+
+    final timer = Timer(timeout, () {
+      if (!completer.isCompleted) {
+        completer.completeError(TimeoutException('更新清单读取超时', timeout));
+        cancelSub();
+      }
+    });
+
+    unawaited(
+      abortSignal.then((_) {
+        if (!completer.isCompleted) {
+          completer.completeError(const _ProbeAbortedException());
+          cancelSub();
+        }
+      }),
+    );
+
+    subscription = response.listen(
+      (chunk) {
+        if (completer.isCompleted) return;
+        totalBytes += chunk.length;
+        if (totalBytes > maxBytes) {
+          completer.completeError(const _ManifestTooLargeException());
+          cancelSub();
+          return;
+        }
+        builder.add(chunk);
+      },
+      onError: (Object error, StackTrace stackTrace) {
+        if (!completer.isCompleted) {
+          completer.completeError(error, stackTrace);
+        }
+      },
+      onDone: () {
+        if (!completer.isCompleted) {
+          completer.complete(builder.takeBytes());
+        }
+      },
+      cancelOnError: true,
+    );
+
+    try {
+      return await completer.future;
+    } finally {
+      timer.cancel();
+    }
+  }
+
+  static Future<void> _discardResponse(HttpClientResponse response) async {
+    try {
+      await response.drain<void>();
+    } catch (_) {}
+  }
+
+  static UpdateSourceProbeResult _classifyError(
+    String sourceUrl,
+    String manifestUrl,
+    Object error, {
+    required Duration latency,
+  }) {
+    if (error is TimeoutException) {
+      return UpdateSourceProbeResult(
+        sourceUrl: sourceUrl,
+        manifestUrl: manifestUrl,
+        status: UpdateSourceProbeStatus.timeout,
+        latency: latency,
+        reason: '超时',
+      );
+    }
+    if (error is HandshakeException ||
+        error is TlsException ||
+        error is CertificateException) {
+      return UpdateSourceProbeResult(
+        sourceUrl: sourceUrl,
+        manifestUrl: manifestUrl,
+        status: UpdateSourceProbeStatus.certificateError,
+        latency: latency,
+        reason: '证书错误',
+      );
+    }
+    if (error is SocketException) {
+      final code = error.osError?.errorCode;
+      final combined =
+          '${error.message} ${error.osError?.message ?? ''}'.toLowerCase();
+
+      if (code == 111 ||
+          code == 10061 ||
+          code == 61 ||
+          combined.contains('refused') ||
+          combined.contains('拒绝')) {
+        return UpdateSourceProbeResult(
+          sourceUrl: sourceUrl,
+          manifestUrl: manifestUrl,
+          status: UpdateSourceProbeStatus.connectionRefused,
+          latency: latency,
+          reason: '拒绝连接',
+        );
+      }
+
+      if (code == 110 ||
+          code == 10060 ||
+          code == 60 ||
+          combined.contains('timed out') ||
+          combined.contains('timeout') ||
+          combined.contains('超时')) {
+        return UpdateSourceProbeResult(
+          sourceUrl: sourceUrl,
+          manifestUrl: manifestUrl,
+          status: UpdateSourceProbeStatus.timeout,
+          latency: latency,
+          reason: '超时',
+        );
+      }
+
+      if (code == 11001 ||
+          code == 11004 ||
+          code == 7 ||
+          combined.contains('failed host lookup') ||
+          combined.contains('no address associated') ||
+          combined.contains('name or service not known') ||
+          combined.contains('不知道这样的主机')) {
+        return UpdateSourceProbeResult(
+          sourceUrl: sourceUrl,
+          manifestUrl: manifestUrl,
+          status: UpdateSourceProbeStatus.dnsError,
+          latency: latency,
+          reason: '无法解析地址',
+        );
+      }
+
+      return UpdateSourceProbeResult(
+        sourceUrl: sourceUrl,
+        manifestUrl: manifestUrl,
+        status: UpdateSourceProbeStatus.networkError,
+        latency: latency,
+        reason: '网络不可达',
+      );
+    }
+    if (error is HttpException) {
+      return UpdateSourceProbeResult(
+        sourceUrl: sourceUrl,
+        manifestUrl: manifestUrl,
+        status: UpdateSourceProbeStatus.networkError,
+        latency: latency,
+        reason: '网络传输异常',
+      );
+    }
+
+    final lower = error.toString().toLowerCase();
+    if (lower.contains('certificate') ||
+        lower.contains('handshake') ||
+        lower.contains('tls') ||
+        lower.contains('ssl') ||
+        lower.contains('证书')) {
+      return UpdateSourceProbeResult(
+        sourceUrl: sourceUrl,
+        manifestUrl: manifestUrl,
+        status: UpdateSourceProbeStatus.certificateError,
+        latency: latency,
+        reason: '证书错误',
+      );
+    }
+    if (lower.contains('refused') || lower.contains('拒绝')) {
+      return UpdateSourceProbeResult(
+        sourceUrl: sourceUrl,
+        manifestUrl: manifestUrl,
+        status: UpdateSourceProbeStatus.connectionRefused,
+        latency: latency,
+        reason: '拒绝连接',
+      );
+    }
+    if (lower.contains('timed out') ||
+        lower.contains('timeout') ||
+        lower.contains('超时')) {
+      return UpdateSourceProbeResult(
+        sourceUrl: sourceUrl,
+        manifestUrl: manifestUrl,
+        status: UpdateSourceProbeStatus.timeout,
+        latency: latency,
+        reason: '超时',
+      );
+    }
+    if (lower.contains('failed host lookup') ||
+        lower.contains('no address associated') ||
+        lower.contains('name or service not known')) {
+      return UpdateSourceProbeResult(
+        sourceUrl: sourceUrl,
+        manifestUrl: manifestUrl,
+        status: UpdateSourceProbeStatus.dnsError,
+        latency: latency,
+        reason: '无法解析地址',
+      );
+    }
+    return UpdateSourceProbeResult(
+      sourceUrl: sourceUrl,
+      manifestUrl: manifestUrl,
+      status: UpdateSourceProbeStatus.unknownError,
+      latency: latency,
+      reason: '连接失败',
+    );
+  }
+}
+
+class _ProbeAbortedException implements Exception {
+  const _ProbeAbortedException();
+}
+
+class _ManifestTooLargeException implements Exception {
+  const _ManifestTooLargeException();
+}
