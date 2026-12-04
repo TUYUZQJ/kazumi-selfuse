@@ -1,12 +1,12 @@
 {
     "schemaVersion":  1,
-    "versionName":  "2.9.1",
-    "buildNumber":  20901,
+    "versionName":  "2.9.2",
+    "buildNumber":  20902,
     "minSupportedVersion":  "2.4.0+20400",
-    "apkUrl":  "https://github.com/TUYUZQJ/kazumi-selfuse/releases/download/v2.9.1/Kazumi-2.9.1.20901-arm64.apk",
-    "fileSize":  34032627,
-    "sha256":  "8f88569b1a460974a6109aefa09d872b5e6730d77d22c9e56bb221fc82704537",
+    "apkUrl":  "https://github.com/TUYUZQJ/kazumi-selfuse/releases/download/v2.9.2/Kazumi-2.9.2.20902-arm64.apk",
+    "fileSize":  34034111,
+    "sha256":  "288262b07f6301978714193ae1779340bc4ef245573f56e8ad59d7b898b6464e",
     "publishedAt":  "2026-12-04",
-    "changelog":  "1. 修复：配置自建弹幕服务后仍提示「缺少弹弹play 凭据」——设置页选中预设/测试成功都会自动保存\n2. 修复：评论加载失败——评论接口改为按 next.bgm.tv → api.bgm.tv → 免签名镜像 依次尝试，且只认真正带评论数据的响应\n3. 修复：设置页底部说明被浮动胶囊底栏遮挡",
+    "changelog":  "1. 修复：开启全局代理后，自建弹幕服务（局域网/Tailscale 地址）连不上——这些地址现在一律直连，不走代理\n2. 改进：弹幕服务「测试连接」失败时给出可操作原因（不通/超时/401 缺 token/404 路径错/证书问题）\n3. 修复：设置页底部说明被浮动胶囊底栏遮挡（延续 2.9.0）",
     "downloadPageUrl":  "./"
 }
