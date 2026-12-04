@@ -589,3 +589,58 @@ git push -u self selfuse
 | DERP | Tailscale 的中继服务器，直连失败时的兜底通道 |
 | mpv / media_kit | 播放器内核，所有播放参数（缓存、滤镜）都调它 |
 | 滤镜（af） | 音频处理链，音量增强就是往上挂滤镜 |
+
+---
+
+## 八补充：发布流程已自动化（含敏感信息门禁）
+
+### 一键发布脚本 `<tools-dir>/release.ps1`
+
+```powershell
+# 只出本地包 + 更新本地清单
+.\release.ps1 -Version 2.8.1 -Build 20801
+
+# 额外推送 GitHub、建 Release、上传 APK、把远端 update.json 指向 Release 直链
+$env:GH_TOKEN = '<你的 token>'
+$env:CHANGELOG = "1. xxx`n2. yyy"
+.\release.ps1 -Version 2.8.1 -Build 20801 -PushGitHub
+```
+
+脚本内置 9 步：
+
+| 步 | 动作 | 失败即中止 |
+|---|---|---|
+| 1 | 调用 `sanitize_repo.ps1` 清洗文档/测试里的 IP、账号、令牌、本地路径 | — |
+| 2 | **敏感信息兜底扫描**（`git grep` 命中即退出） | ✅ |
+| 3 | 写入 `pubspec.yaml` 版本号 | — |
+| 4 | `flutter analyze` | ✅ |
+| 5 | `flutter test`（可 `-SkipTests`） | ✅ |
+| 6 | `flutter build apk --release --target-platform android-arm64` | ✅ |
+| 7 | 归档到 `<release-dir>` + 打印 SHA256 | ✅ |
+| 8 | 生成 `<release-dir>/update.json`（相对路径，适配局域网/Tailscale） | — |
+| 9 | （`-PushGitHub`）起 CONNECT 中继 → push → 建 Release → 上传 APK → 远端清单指向直链 | ✅ |
+
+### 推送前钩子 `<repo>/.git/hooks/pre-push`
+
+任何 `git push` 前自动扫描 HEAD 树，命中以下任一模式即**拒绝推送**并打印命中行：
+
+```
+内网/Tailscale IP、ghp_ token、本机用户名、<tools-dir> 路径、<repo> 绝对路径、本地服务默认令牌
+```
+
+处理提示会直接给出三步（清洗 → amend → 重推）。确认误报可用 `git push --no-verify`。
+
+> 注意：钩子只拦**树内容**，拦不住「已经推上去的历史」。一旦发现敏感信息进过历史，
+> 必须像本次一样重建孤立提交并 force push；旧对象会被 GitHub 保留一段时间（dangling），
+> 彻底清除需要删库重建（要求 token 具备 `delete_repo`）。
+
+### 本次实际发生过的泄露（记录在案）
+
+首次推送（`166f440`）包含：内网 IP、Tailscale IP（含手机）、三个端口、Jellyfin 用户名、
+danmu_api 默认令牌、若干本机绝对路径。
+
+已处理：清洗 → 重建孤立提交 `56335a1` → force push main → 移动 tag `v2.8.0` → 复查远端文件干净。
+未处理：旧提交仍可用 SHA 直接访问（dangling），直到 GitHub GC；判断风险低（私网地址 + 公开默认令牌）。
+
+**教训**：`docs/` 里手写的部署说明最容易带出真实 IP/端口/账号。以后写文档一律用占位符
+（`192.168.x.x`、`<YOUR_TOKEN>`、`<user>`、`<repo>`），真实值只放 `<tools-dir>/凭据.md`（不进仓库）。
