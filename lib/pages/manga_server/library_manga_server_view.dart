@@ -8,6 +8,7 @@ import 'package:kazumi/bean/widget/error_widget.dart';
 import 'package:kazumi/bean/widget/loading_indicator.dart';
 import 'package:kazumi/bean/widget/state_presentation.dart';
 import 'package:kazumi/modules/manga_server/manga_server_models.dart';
+import 'package:kazumi/pages/library/library_tab_state.dart';
 import 'package:kazumi/pages/manga_server/manga_server_cover_image.dart';
 import 'package:kazumi/pages/manga_server/manga_server_route_args.dart';
 import 'package:kazumi/services/manga_server/manga_server_exception.dart';
@@ -473,19 +474,13 @@ class LibraryMangaServerViewState extends State<LibraryMangaServerView> {
     return LayoutBuilder(
       builder: (context, constraints) {
         final isCompact = constraints.maxWidth < 600;
-        final horizontalInset = isCompact ? 12.0 : 20.0;
-        final contentWidth = math.max(
-          0.0,
-          constraints.maxWidth - horizontalInset * 2,
+        final layout = LibraryPosterLayout.fromWidth(
+          constraints.maxWidth,
+          wideInset: 20,
         );
-        final int crossAxisCount;
-        if (constraints.maxWidth < 600) {
-          crossAxisCount = 3;
-        } else if (constraints.maxWidth < 840) {
-          crossAxisCount = (contentWidth / 156).floor().clamp(4, 5);
-        } else {
-          crossAxisCount = (contentWidth / 160).floor().clamp(5, 7);
-        }
+        final horizontalInset = layout.horizontalInset;
+        final contentWidth = layout.contentWidth;
+        final crossAxisCount = layout.crossAxisCount;
         final crossAxisSpacing = isCompact ? 10.0 : 12.0;
         final mainAxisSpacing = isCompact ? 12.0 : 14.0;
         final tileWidth = math.max(

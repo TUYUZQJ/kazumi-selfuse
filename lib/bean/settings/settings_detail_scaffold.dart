@@ -87,9 +87,18 @@ class SettingsDetailScaffold extends StatelessWidget {
     }
 
     // Keep routed panes opaque during transitions.
+    //
+    // 底部留白：外壳在 `extendBody: true` + 浮动胶囊底栏下会盖住页面最后一段内容
+    // （典型症状：设置页最下方的说明小字被圆角气泡压掉一截）。
+    // 这里统一给 body 补一份"胶囊底栏 + 系统手势区"的安全边距，所有设置子页继承。
     return Scaffold(
       appBar: appBar,
-      body: body,
+      body: Padding(
+        padding: EdgeInsets.only(
+          bottom: MediaQuery.viewPaddingOf(context).bottom + 88,
+        ),
+        child: body,
+      ),
       floatingActionButton: floatingActionButton,
       bottomNavigationBar: bottomNavigationBar,
     );

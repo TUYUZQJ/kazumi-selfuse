@@ -1,17 +1,18 @@
 import 'dart:async';
 import 'dart:math' as math;
 
+// ignore: deprecated_member_use
 import 'package:flutter/material.dart';
 import 'package:flutter_modular/flutter_modular.dart';
 import 'package:kazumi/bean/appbar/sys_app_bar.dart';
-import 'package:kazumi/bean/widget/empty_state_widget.dart';
-import 'package:kazumi/bean/widget/error_widget.dart';
 import 'package:kazumi/bean/widget/loading_indicator.dart';
+import 'package:kazumi/bean/widget/network_failure_state.dart';
 import 'package:kazumi/bean/widget/state_presentation.dart';
 import 'package:kazumi/bean/widget/tonal_card.dart';
 import 'package:kazumi/modules/jellyfin/jellyfin_models.dart';
 import 'package:kazumi/pages/jellyfin/jellyfin_poster_image.dart';
 import 'package:kazumi/pages/video/video_playback_args.dart';
+import 'package:kazumi/request/core/network_error_mapper.dart';
 import 'package:kazumi/services/jellyfin/jellyfin_exception.dart';
 import 'package:kazumi/services/jellyfin/jellyfin_playback_reporter.dart';
 import 'package:kazumi/services/jellyfin/jellyfin_service.dart';
@@ -32,7 +33,7 @@ class JellyfinLibraryPage extends StatefulWidget {
 
 class _JellyfinLibraryPageState extends State<JellyfinLibraryPage> {
   bool _loading = false;
-  String? _errorMessage;
+  NetworkFailure? _failure;
   List<JellyfinLibraryGroup> _groups = const <JellyfinLibraryGroup>[];
   String? _selectedViewId;
 
@@ -96,7 +97,7 @@ class _JellyfinLibraryPageState extends State<JellyfinLibraryPage> {
       _pendingSilentRefresh = false;
       setState(() {
         _loading = false;
-        _errorMessage = null;
+        _failure = null;
         _groups = const <JellyfinLibraryGroup>[];
         _selectedViewId = null;
       });
@@ -129,7 +130,7 @@ class _JellyfinLibraryPageState extends State<JellyfinLibraryPage> {
       if (!mounted) return;
       setState(() {
         _loading = false;
-        _errorMessage = null;
+        _failure = null;
         _groups = const <JellyfinLibraryGroup>[];
         _selectedViewId = null;
       });
@@ -150,7 +151,7 @@ class _JellyfinLibraryPageState extends State<JellyfinLibraryPage> {
       setState(() {
         _loading = true;
         if (_groups.isEmpty) {
-          _errorMessage = null;
+          _failure = null;
         }
       });
     } else {
@@ -169,7 +170,7 @@ class _JellyfinLibraryPageState extends State<JellyfinLibraryPage> {
 
       setState(() {
         _groups = groups;
-        _errorMessage = null;
+        _failure = null;
         _loading = false;
         if (!validSelection) {
           _selectedViewId = null;
@@ -180,18 +181,26 @@ class _JellyfinLibraryPageState extends State<JellyfinLibraryPage> {
       if (e is JellyfinException && e.kind == JellyfinErrorKind.unconfigured) {
         setState(() {
           _loading = false;
-          _errorMessage = null;
+          _failure = null;
           _groups = const <JellyfinLibraryGroup>[];
           _selectedViewId = null;
         });
         return;
       }
-      final message = e is JellyfinException
-          ? e.message
-          : '加载媒体库失败，请检查网络连接或服务器状态';
+      final failure = await NetworkErrorMapper.resolve(
+        error: e is JellyfinException ? (e.cause ?? e) : e,
+        statusCode: e is JellyfinException ? e.statusCode : null,
+        message: e is JellyfinException
+            ? e.message
+            : '加载媒体库失败，请检查网络连接或服务器状态',
+        kind: e is JellyfinException
+            ? networkFailureKindOfJellyfin(e.kind)
+            : null,
+      );
+      if (!mounted || generation != _fetchGeneration) return;
       setState(() {
         _loading = false;
-        _errorMessage = message;
+        _failure = failure;
       });
     } finally {
       if (mounted && generation == _fetchGeneration && _pendingSilentRefresh) {
@@ -211,7 +220,7 @@ class _JellyfinLibraryPageState extends State<JellyfinLibraryPage> {
     } else {
       setState(() {
         _loading = false;
-        _errorMessage = null;
+        _failure = null;
         _groups = const <JellyfinLibraryGroup>[];
         _selectedViewId = null;
       });
@@ -285,9 +294,10 @@ class _JellyfinLibraryPageState extends State<JellyfinLibraryPage> {
     if (!config.isConfigured) {
       return SafeArea(
         top: false,
-        child: GeneralEmptyState(
+        child: NetworkEmptyState(
           icon: Icons.live_tv_rounded,
           title: '尚未连接 Jellyfin 服务器',
+          hint: '填好服务器地址与账号后即可浏览媒体库。',
           actions: [
             StateActionButton(
               text: '前往 Jellyfin 设置',
@@ -320,13 +330,12 @@ class _JellyfinLibraryPageState extends State<JellyfinLibraryPage> {
       );
     }
 
-    if (_errorMessage != null && _groups.isEmpty) {
+    if (_failure != null && _groups.isEmpty) {
       return SafeArea(
         top: false,
-        child: GeneralErrorWidget(
-          title: '无法连接 Jellyfin 服务器',
-          errMsg: _errorMessage!,
-          icon: Icons.cloud_off_rounded,
+        child: NetworkFailureView(
+          failure: _failure!,
+          scope: NetworkFailureScope.jellyfin,
           onRetry: _fetchLibraries,
           actions: [
             StateActionButton.tonal(
@@ -342,9 +351,10 @@ class _JellyfinLibraryPageState extends State<JellyfinLibraryPage> {
     if (_groups.isEmpty) {
       return SafeArea(
         top: false,
-        child: GeneralEmptyState(
+        child: NetworkEmptyState(
           icon: Icons.video_library_outlined,
           title: '暂无可用影视媒体库',
+          hint: '已成功连上服务器，但服务器上还没有可展示的影视库。',
           actions: [
             StateActionButton(
               text: '重新刷新',
@@ -408,7 +418,7 @@ class _JellyfinLibraryPageState extends State<JellyfinLibraryPage> {
           child: CustomScrollView(
             physics: const AlwaysScrollableScrollPhysics(),
             slivers: [
-              if (showServerBanner || _errorMessage != null)
+              if (showServerBanner || _failure != null)
                 SliverPadding(
                   padding: EdgeInsets.fromLTRB(
                     horizontalInset,
@@ -422,10 +432,16 @@ class _JellyfinLibraryPageState extends State<JellyfinLibraryPage> {
                       children: [
                         if (showServerBanner)
                           _buildServerBanner(context, config),
-                        if (showServerBanner && _errorMessage != null)
+                        if (showServerBanner && _failure != null)
                           const SizedBox(height: 8),
-                        if (_errorMessage != null)
-                          _buildStaleErrorBanner(context, _errorMessage!),
+                        if (_failure != null)
+                          NetworkFailureBanner(
+                            failure: _failure!,
+                            scope: NetworkFailureScope.jellyfin,
+                            onRetry: () => _fetchLibraries(),
+                            enabled: !_loading,
+                            maxLines: 6,
+                          ),
                       ],
                     ),
                   ),
@@ -529,48 +545,6 @@ class _JellyfinLibraryPageState extends State<JellyfinLibraryPage> {
             ),
           ),
         ],
-      ),
-    );
-  }
-
-  Widget _buildStaleErrorBanner(BuildContext context, String message) {
-    final theme = Theme.of(context);
-    final colors = theme.colorScheme;
-
-    return Material(
-      color: colors.errorContainer,
-      borderRadius: BorderRadius.circular(14),
-      clipBehavior: Clip.antiAlias,
-      child: Padding(
-        padding: const EdgeInsets.fromLTRB(14, 10, 8, 10),
-        child: Row(
-          children: [
-            Icon(
-              Icons.warning_amber_rounded,
-              size: 20,
-              color: colors.onErrorContainer,
-            ),
-            const SizedBox(width: 10),
-            Expanded(
-              child: Text(
-                message,
-                maxLines: 6,
-                overflow: TextOverflow.ellipsis,
-                style: theme.textTheme.bodySmall?.copyWith(
-                  color: colors.onErrorContainer,
-                ),
-              ),
-            ),
-            const SizedBox(width: 8),
-            TextButton(
-              onPressed: _loading ? null : () => _fetchLibraries(),
-              style: TextButton.styleFrom(
-                foregroundColor: colors.onErrorContainer,
-              ),
-              child: const Text('重试'),
-            ),
-          ],
-        ),
       ),
     );
   }

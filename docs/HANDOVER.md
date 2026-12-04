@@ -497,6 +497,8 @@ brief 必备六段：
 | **测试并发跑两份** | `flutter test` 莫名卡死、CPU 不动 | 同一工作区只允许一个 flutter 进程；卡住就 kill 所有 `dart`/`flutter_tester` |
 | **PowerShell `.NET` 相对路径** | `ReadAllText` 找不到文件 | 一律用绝对路径 |
 | **SendKeys 打中文到 GUI** | 路径变乱码 `F:���视��集` | 建 ASCII 目录给程序用，或直接改配置文件 |
+| **PowerShell `Set-Content` 写含中文源码** | 文件变成双重编码，全篇乱码 | 用 `edit`/`write` 工具，或 `[IO.File]::WriteAllText(path, text, UTF8Encoding($false))`；`Set-Content` 一律禁用 |
+| **多代理并行改同一文件** | 互相覆盖、编码被踩坏 | 派工时写死"文件互斥"；同一文件只允许一个代理；收尾跑一次全仓编码体检 |
 | **qBittorrent 双配置** | 改 `qBittorrent.ini` 无效 | 真正生效的是同名 `.conf`（保存路径在 `[BitTorrent] Session\DefaultSavePath`） |
 
 ---

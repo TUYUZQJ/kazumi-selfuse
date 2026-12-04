@@ -4,13 +4,14 @@ import 'dart:math' as math;
 import 'package:flutter/material.dart';
 import 'package:flutter_modular/flutter_modular.dart';
 import 'package:kazumi/bean/widget/empty_state_widget.dart';
-import 'package:kazumi/bean/widget/error_widget.dart';
+import 'package:kazumi/bean/widget/network_failure_state.dart';
 import 'package:kazumi/bean/widget/state_presentation.dart';
 import 'package:kazumi/bean/widget/tonal_card.dart';
 import 'package:kazumi/modules/jellyfin/jellyfin_models.dart';
 import 'package:kazumi/pages/jellyfin/jellyfin_poster_image.dart';
 import 'package:kazumi/pages/library/library_tab_state.dart';
 import 'package:kazumi/pages/video/video_playback_args.dart';
+import 'package:kazumi/request/core/network_error_mapper.dart';
 import 'package:kazumi/services/jellyfin/jellyfin_exception.dart';
 import 'package:kazumi/services/jellyfin/jellyfin_network_utils.dart';
 import 'package:kazumi/services/jellyfin/jellyfin_playback_reporter.dart';
@@ -40,7 +41,7 @@ class LibraryJellyfinView extends StatefulWidget {
 class LibraryJellyfinViewState extends State<LibraryJellyfinView> {
   bool _loading = false;
   bool _reconnecting = false;
-  String? _errorMessage;
+  NetworkFailure? _failure;
   List<JellyfinLibraryGroup> _groups = const <JellyfinLibraryGroup>[];
   String? _selectedViewId;
 
@@ -154,7 +155,7 @@ class LibraryJellyfinViewState extends State<LibraryJellyfinView> {
       _reconnecting = true;
       _loading = true;
       if (_groups.isEmpty) {
-        _errorMessage = null;
+        _failure = null;
       }
     });
     _notifyLoadingChanged();
@@ -178,13 +179,21 @@ class LibraryJellyfinViewState extends State<LibraryJellyfinView> {
         _clearAllState();
         return;
       }
-      final message = e is JellyfinException
-          ? e.message
-          : '重新探测并连接 Jellyfin 服务器失败，请检查网络连接或服务器状态';
+      final failure = await NetworkErrorMapper.resolve(
+        error: e is JellyfinException ? (e.cause ?? e) : e,
+        statusCode: e is JellyfinException ? e.statusCode : null,
+        message: e is JellyfinException
+            ? e.message
+            : '重新探测并连接 Jellyfin 服务器失败，请检查网络连接或服务器状态',
+        kind: e is JellyfinException
+            ? networkFailureKindOfJellyfin(e.kind)
+            : null,
+      );
+      if (!mounted || generation != _fetchGeneration) return;
       setState(() {
         _reconnecting = false;
         _loading = false;
-        _errorMessage = message;
+        _failure = failure;
       });
       _notifyLoadingChanged();
     } finally {
@@ -231,7 +240,7 @@ class LibraryJellyfinViewState extends State<LibraryJellyfinView> {
     setState(() {
       _loading = false;
       _reconnecting = false;
-      _errorMessage = null;
+      _failure = null;
       _groups = const <JellyfinLibraryGroup>[];
       _selectedViewId = null;
     });
@@ -247,7 +256,7 @@ class LibraryJellyfinViewState extends State<LibraryJellyfinView> {
 
     setState(() {
       _groups = nextGroups;
-      _errorMessage = null;
+      _failure = null;
       _loading = false;
       _reconnecting = false;
       _selectedViewId = nextSelectedViewId;
@@ -287,7 +296,7 @@ class LibraryJellyfinViewState extends State<LibraryJellyfinView> {
       setState(() {
         _groups = const <JellyfinLibraryGroup>[];
         _selectedViewId = null;
-        _errorMessage = null;
+        _failure = null;
       });
       unawaited(_fetchLibraries(force: true));
     } else {
@@ -312,7 +321,7 @@ class LibraryJellyfinViewState extends State<LibraryJellyfinView> {
       if (fromInitState) {
         _loading = false;
         _reconnecting = false;
-        _errorMessage = null;
+        _failure = null;
         _groups = const <JellyfinLibraryGroup>[];
         _selectedViewId = null;
         widget.tabState.clearJellyfinCache();
@@ -339,7 +348,7 @@ class LibraryJellyfinViewState extends State<LibraryJellyfinView> {
       _loading = true;
       _reconnecting = false;
       if (!silent && _groups.isEmpty) {
-        _errorMessage = null;
+        _failure = null;
       }
       _notifyLoadingChanged(defer: true);
     } else if (!silent) {
@@ -347,7 +356,7 @@ class LibraryJellyfinViewState extends State<LibraryJellyfinView> {
         _loading = true;
         _reconnecting = false;
         if (_groups.isEmpty) {
-          _errorMessage = null;
+          _failure = null;
         }
       });
       _notifyLoadingChanged();
@@ -369,13 +378,21 @@ class LibraryJellyfinViewState extends State<LibraryJellyfinView> {
         _clearAllState();
         return;
       }
-      final message = e is JellyfinException
-          ? e.message
-          : '加载媒体库失败，请检查网络连接或服务器状态';
+      final failure = await NetworkErrorMapper.resolve(
+        error: e is JellyfinException ? (e.cause ?? e) : e,
+        statusCode: e is JellyfinException ? e.statusCode : null,
+        message: e is JellyfinException
+            ? e.message
+            : '加载媒体库失败，请检查网络连接或服务器状态',
+        kind: e is JellyfinException
+            ? networkFailureKindOfJellyfin(e.kind)
+            : null,
+      );
+      if (!mounted || generation != _fetchGeneration) return;
       setState(() {
         _loading = false;
         _reconnecting = false;
-        _errorMessage = message;
+        _failure = failure;
       });
       _notifyLoadingChanged();
     } finally {
@@ -448,8 +465,8 @@ class LibraryJellyfinViewState extends State<LibraryJellyfinView> {
       return _buildLoadingSkeleton(context, config);
     }
 
-    if (_errorMessage != null && _groups.isEmpty) {
-      return _buildErrorState(context, config, _errorMessage!);
+    if (_failure != null && _groups.isEmpty) {
+      return _buildErrorState(context, config, _failure!);
     }
 
     if (_groups.isEmpty) {
@@ -668,7 +685,7 @@ class LibraryJellyfinViewState extends State<LibraryJellyfinView> {
   Widget _buildErrorState(
     BuildContext context,
     JellyfinConfig config,
-    String errorMessage,
+    NetworkFailure failure,
   ) {
     return SafeArea(
       top: false,
@@ -693,10 +710,9 @@ class LibraryJellyfinViewState extends State<LibraryJellyfinView> {
                 ),
                 SliverFillRemaining(
                   hasScrollBody: false,
-                  child: GeneralErrorWidget(
-                    title: '无法连接 Jellyfin 服务器',
-                    errMsg: errorMessage,
-                    icon: Icons.cloud_off_rounded,
+                  child: NetworkFailureView(
+                    failure: failure,
+                    scope: NetworkFailureScope.jellyfin,
                     onRetry: () => refresh(force: true),
                     actions: [
                       StateActionButton.tonal(
@@ -739,9 +755,10 @@ class LibraryJellyfinViewState extends State<LibraryJellyfinView> {
                 ),
                 SliverFillRemaining(
                   hasScrollBody: false,
-                  child: GeneralEmptyState(
+                  child: NetworkEmptyState(
                     icon: Icons.video_library_outlined,
                     title: '暂无可用影视媒体库',
+                    hint: '已成功连上服务器，但服务器上还没有可展示的影视库。',
                     actions: [
                       StateActionButton(
                         text: '重新刷新',
@@ -804,9 +821,15 @@ class LibraryJellyfinViewState extends State<LibraryJellyfinView> {
                     crossAxisAlignment: CrossAxisAlignment.stretch,
                     children: [
                       _buildProbeStatusBar(context, config),
-                      if (_errorMessage != null) ...[
+                      if (_failure != null) ...[
                         const SizedBox(height: 8),
-                        _buildStaleErrorBanner(context, _errorMessage!),
+                        NetworkFailureBanner(
+                          failure: _failure!,
+                          scope: NetworkFailureScope.jellyfin,
+                          onRetry: () => refresh(force: true),
+                          enabled: !_loading,
+                          maxLines: 6,
+                        ),
                       ],
                     ],
                   ),
@@ -1022,49 +1045,6 @@ class LibraryJellyfinViewState extends State<LibraryJellyfinView> {
             ),
           ),
         ],
-      ),
-    );
-  }
-
-  Widget _buildStaleErrorBanner(BuildContext context, String message) {
-    final theme = Theme.of(context);
-    final colors = theme.colorScheme;
-
-    return Material(
-      color: colors.errorContainer,
-      borderRadius: BorderRadius.circular(12),
-      clipBehavior: Clip.antiAlias,
-      child: Padding(
-        padding: const EdgeInsets.fromLTRB(12, 8, 8, 8),
-        child: Row(
-          children: [
-            Icon(
-              Icons.warning_amber_rounded,
-              size: 18,
-              color: colors.onErrorContainer,
-            ),
-            const SizedBox(width: 8),
-            Expanded(
-              child: Text(
-                message,
-                maxLines: 4,
-                overflow: TextOverflow.ellipsis,
-                style: theme.textTheme.bodySmall?.copyWith(
-                  color: colors.onErrorContainer,
-                ),
-              ),
-            ),
-            const SizedBox(width: 6),
-            TextButton(
-              onPressed: isLoading ? null : () => refresh(force: true),
-              style: TextButton.styleFrom(
-                foregroundColor: colors.onErrorContainer,
-                visualDensity: VisualDensity.compact,
-              ),
-              child: const Text('重试'),
-            ),
-          ],
-        ),
       ),
     );
   }
@@ -1452,11 +1432,12 @@ class _PosterGridMetrics {
     TextScaler textScaler,
   ) {
     final width = constraints.maxWidth;
-    final horizontalInset = width < 600 ? 12.0 : 16.0;
-    final crossAxisCount = libraryPosterGridColumns(width);
+    final layout = LibraryPosterLayout.fromWidth(width, wideInset: 16);
+    final horizontalInset = layout.horizontalInset;
+    final crossAxisCount = layout.crossAxisCount;
     final crossAxisSpacing = width < 400 ? 8.0 : 10.0;
     const mainAxisSpacing = 10.0;
-    final contentWidth = math.max(0.0, width - horizontalInset * 2);
+    final contentWidth = layout.contentWidth;
     final tileWidth = math.max(
       1.0,
       (contentWidth - crossAxisSpacing * (crossAxisCount - 1)) / crossAxisCount,

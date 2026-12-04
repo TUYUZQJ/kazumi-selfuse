@@ -1,18 +1,19 @@
 import 'dart:async';
 import 'dart:math' as math;
 
+// ignore: deprecated_member_use
 import 'package:flutter/material.dart';
 import 'package:flutter_modular/flutter_modular.dart';
 import 'package:kazumi/bean/appbar/sys_app_bar.dart';
-import 'package:kazumi/bean/widget/empty_state_widget.dart';
-import 'package:kazumi/bean/widget/error_widget.dart';
 import 'package:kazumi/bean/widget/loading_indicator.dart';
+import 'package:kazumi/bean/widget/network_failure_state.dart';
 import 'package:kazumi/bean/widget/split_list_row.dart';
 import 'package:kazumi/bean/widget/state_presentation.dart';
 import 'package:kazumi/bean/widget/tonal_card.dart';
 import 'package:kazumi/modules/jellyfin/jellyfin_models.dart';
 import 'package:kazumi/pages/jellyfin/jellyfin_poster_image.dart';
 import 'package:kazumi/pages/video/video_playback_args.dart';
+import 'package:kazumi/request/core/network_error_mapper.dart';
 import 'package:kazumi/services/jellyfin/jellyfin_exception.dart';
 import 'package:kazumi/services/jellyfin/jellyfin_playback_reporter.dart';
 import 'package:kazumi/services/jellyfin/jellyfin_service.dart';
@@ -36,7 +37,7 @@ class JellyfinSeriesPage extends StatefulWidget {
 
 class _JellyfinSeriesPageState extends State<JellyfinSeriesPage> {
   bool _loading = false;
-  String? _errorMessage;
+  NetworkFailure? _failure;
   List<JellyfinMediaItem> _episodes = const <JellyfinMediaItem>[];
   List<_SeasonGroup> _seasonGroups = const <_SeasonGroup>[];
   int? _selectedSeasonKey;
@@ -105,7 +106,7 @@ class _JellyfinSeriesPageState extends State<JellyfinSeriesPage> {
       setState(() {
         _loading = true;
         if (_episodes.isEmpty) {
-          _errorMessage = null;
+          _failure = null;
         }
       });
     } else {
@@ -133,17 +134,25 @@ class _JellyfinSeriesPageState extends State<JellyfinSeriesPage> {
         _episodes = episodes;
         _seasonGroups = groups;
         _selectedSeasonKey = nextSeasonKey;
-        _errorMessage = null;
+        _failure = null;
         _loading = false;
       });
     } catch (e) {
       if (!mounted || generation != _fetchGeneration) return;
-      final message = e is JellyfinException
-          ? e.message
-          : '加载分集列表失败，请检查网络连接或服务器状态';
+      final failure = await NetworkErrorMapper.resolve(
+        error: e is JellyfinException ? (e.cause ?? e) : e,
+        statusCode: e is JellyfinException ? e.statusCode : null,
+        message: e is JellyfinException
+            ? e.message
+            : '加载分集列表失败，请检查网络连接或服务器状态',
+        kind: e is JellyfinException
+            ? networkFailureKindOfJellyfin(e.kind)
+            : null,
+      );
+      if (!mounted || generation != _fetchGeneration) return;
       setState(() {
         _loading = false;
-        _errorMessage = message;
+        _failure = failure;
       });
     } finally {
       if (mounted && generation == _fetchGeneration && _pendingSilentRefresh) {
@@ -298,14 +307,20 @@ class _JellyfinSeriesPageState extends State<JellyfinSeriesPage> {
       );
     }
 
-    if (_errorMessage != null && _episodes.isEmpty) {
+    if (_failure != null && _episodes.isEmpty) {
       return SafeArea(
         top: false,
-        child: GeneralErrorWidget(
-          title: '分集加载失败',
-          errMsg: _errorMessage!,
-          icon: Icons.cloud_off_rounded,
+        child: NetworkFailureView(
+          failure: _failure!,
+          scope: NetworkFailureScope.jellyfin,
           onRetry: _loadEpisodes,
+          actions: [
+            StateActionButton.tonal(
+              text: '服务器设置',
+              icon: Icons.settings_outlined,
+              onPressed: _openSettings,
+            ),
+          ],
         ),
       );
     }
@@ -354,8 +369,13 @@ class _JellyfinSeriesPageState extends State<JellyfinSeriesPage> {
                   child: Column(
                     crossAxisAlignment: CrossAxisAlignment.stretch,
                     children: [
-                      if (_errorMessage != null) ...[
-                        _buildStaleErrorBanner(context, _errorMessage!),
+                      if (_failure != null) ...[
+                        NetworkFailureBanner(
+                          failure: _failure!,
+                          scope: NetworkFailureScope.jellyfin,
+                          onRetry: () => _loadEpisodes(),
+                          enabled: !_loading,
+                        ),
                         const SizedBox(height: 12),
                       ],
                       _buildSeriesHeaderCard(
@@ -377,10 +397,11 @@ class _JellyfinSeriesPageState extends State<JellyfinSeriesPage> {
                     bottomInset,
                   ),
                   sliver: SliverToBoxAdapter(
-                    child: GeneralEmptyState(
+                    child: NetworkEmptyState(
                       compact: true,
                       icon: Icons.video_library_outlined,
                       title: '该剧集暂无可用分集',
+                      hint: '已成功连上服务器，只是这部剧集没有分集数据。',
                       actions: [
                         StateActionButton.tonal(
                           text: '刷新',
@@ -453,46 +474,11 @@ class _JellyfinSeriesPageState extends State<JellyfinSeriesPage> {
     );
   }
 
-  Widget _buildStaleErrorBanner(BuildContext context, String message) {
-    final theme = Theme.of(context);
-    final colors = theme.colorScheme;
-
-    return Material(
-      color: colors.errorContainer,
-      borderRadius: BorderRadius.circular(14),
-      clipBehavior: Clip.antiAlias,
-      child: Padding(
-        padding: const EdgeInsets.fromLTRB(14, 10, 8, 10),
-        child: Row(
-          children: [
-            Icon(
-              Icons.warning_amber_rounded,
-              size: 20,
-              color: colors.onErrorContainer,
-            ),
-            const SizedBox(width: 10),
-            Expanded(
-              child: Text(
-                message,
-                maxLines: 2,
-                overflow: TextOverflow.ellipsis,
-                style: theme.textTheme.bodySmall?.copyWith(
-                  color: colors.onErrorContainer,
-                ),
-              ),
-            ),
-            const SizedBox(width: 8),
-            TextButton(
-              onPressed: _loading ? null : () => _loadEpisodes(),
-              style: TextButton.styleFrom(
-                foregroundColor: colors.onErrorContainer,
-              ),
-              child: const Text('重试'),
-            ),
-          ],
-        ),
-      ),
-    );
+  /// Opens the Jellyfin server settings page, then refreshes the episode list.
+  Future<void> _openSettings() async {
+    await context.pushNamed('/settings/jellyfin');
+    if (!mounted) return;
+    unawaited(_loadEpisodes(force: true));
   }
 
   Widget _buildSeriesHeaderCard(

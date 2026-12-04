@@ -6,8 +6,14 @@ class WebViewFeatureService {
   WebViewFeatureService._();
 
   static bool? _isDocumentStartScriptSupported;
+  static Future<void>? _initialization;
 
-  static Future<void> initialize() async {
+  /// Probes platform WebView features once. Startup runs this after the first
+  /// frame; until it lands [isDocumentStartScriptSupported] stays `false`, the
+  /// conservative path that only changes which controller variant is used.
+  static Future<void> initialize() => _initialization ??= _probe();
+
+  static Future<void> _probe() async {
     if (Platform.isAndroid) {
       _isDocumentStartScriptSupported = await PlatformWebViewFeature.static()
           .isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT);

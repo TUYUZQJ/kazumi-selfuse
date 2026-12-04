@@ -1399,11 +1399,12 @@ class _MangaPosterGridMetrics {
     TextScaler textScaler,
   ) {
     final width = constraints.maxWidth;
-    final horizontalInset = width < 600 ? 12.0 : 16.0;
-    final crossAxisCount = libraryPosterGridColumns(width);
+    final layout = LibraryPosterLayout.fromWidth(width, wideInset: 16);
+    final horizontalInset = layout.horizontalInset;
+    final crossAxisCount = layout.crossAxisCount;
     final crossAxisSpacing = width < 400 ? 8.0 : 10.0;
     const mainAxisSpacing = 10.0;
-    final contentWidth = math.max(0.0, width - horizontalInset * 2);
+    final contentWidth = layout.contentWidth;
     final tileWidth = math.max(
       1.0,
       (contentWidth - crossAxisSpacing * (crossAxisCount - 1)) / crossAxisCount,

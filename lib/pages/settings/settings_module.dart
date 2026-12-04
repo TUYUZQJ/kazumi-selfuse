@@ -22,6 +22,7 @@ import 'package:kazumi/pages/settings/download_settings.dart';
 import 'package:kazumi/pages/settings/interface_settings.dart';
 import 'package:kazumi/pages/settings/keyboard_settings.dart';
 import 'package:kazumi/pages/settings/navigation_settings_page.dart';
+import 'package:kazumi/pages/settings/playback_diagnostics_page.dart';
 import 'package:kazumi/pages/settings/player_settings.dart';
 import 'package:kazumi/pages/settings/proxy/proxy_module.dart';
 import 'package:kazumi/pages/settings/renderer_settings.dart';
@@ -90,6 +91,10 @@ final settingsModule = createModule(
           ..route(
             '/player/renderer',
             child: (context, state) => const RendererSettings(),
+          )
+          ..route(
+            '/player/diagnostics',
+            child: (context, state) => const PlaybackDiagnosticsPage(),
           )
           ..route(
             '/interface',

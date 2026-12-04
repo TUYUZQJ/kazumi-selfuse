@@ -4,6 +4,7 @@ import 'package:json_path/json_path.dart';
 import 'package:kazumi/modules/roads/road_module.dart';
 import 'package:kazumi/modules/search/plugin_search_module.dart';
 import 'package:kazumi/plugins/api_rule_config.dart';
+import 'package:kazumi/request/core/json_decode_pool.dart';
 import 'package:kazumi/services/plugin/rule_engine_models.dart';
 import 'package:kazumi/utils/episode_url.dart';
 
@@ -109,6 +110,18 @@ class ApiRuleStrategy {
     }
   }
 
+  /// Decodes [raw] off the main isolate when the body is large.
+  ///
+  /// Keeps [decodeResponse]'s error mapping so callers see the same
+  /// [ApiRuleFormatException] no matter which side ran the parse.
+  Future<dynamic> _decodeResponseAsync(String raw) async {
+    try {
+      return await decodeJsonAdaptive(raw);
+    } on FormatException catch (error) {
+      throw ApiRuleFormatException('API 响应不是有效 JSON: ${error.message}');
+    }
+  }
+
   PreparedRuleRequest prepareRequest(
     ApiRequestConfig config,
     Map<String, Object?> variables,
@@ -151,7 +164,22 @@ class ApiRuleStrategy {
 
   RuleSearchParseResult parseSearch(String raw, ApiSearchConfig config) {
     validateSearchConfig(config);
-    final document = decodeResponse(raw);
+    return _buildSearchResult(decodeResponse(raw), config);
+  }
+
+  /// Off-isolate counterpart of [parseSearch] for large search responses.
+  Future<RuleSearchParseResult> parseSearchAsync(
+    String raw,
+    ApiSearchConfig config,
+  ) async {
+    validateSearchConfig(config);
+    return _buildSearchResult(await _decodeResponseAsync(raw), config);
+  }
+
+  RuleSearchParseResult _buildSearchResult(
+    dynamic document,
+    ApiSearchConfig config,
+  ) {
     final nodes = RestrictedJsonPath.read(document, config.listPath);
     final template = config.sourceTemplate;
     final results = <SearchItem>[];
@@ -196,7 +224,36 @@ class ApiRuleStrategy {
     required String baseUrl,
   }) {
     validateChapterConfig(config);
-    final document = decodeResponse(raw);
+    return _buildChapterResult(
+      decodeResponse(raw),
+      config,
+      source: source,
+      baseUrl: baseUrl,
+    );
+  }
+
+  /// Off-isolate counterpart of [parseChapters] for large chapter responses.
+  Future<RuleChapterParseResult> parseChaptersAsync(
+    String raw,
+    ApiChapterConfig config, {
+    required String source,
+    required String baseUrl,
+  }) async {
+    validateChapterConfig(config);
+    return _buildChapterResult(
+      await _decodeResponseAsync(raw),
+      config,
+      source: source,
+      baseUrl: baseUrl,
+    );
+  }
+
+  RuleChapterParseResult _buildChapterResult(
+    dynamic document,
+    ApiChapterConfig config, {
+    required String source,
+    required String baseUrl,
+  }) {
     final rootVariables = <String, Object?>{'source': source};
     for (final entry in config.variables.entries) {
       final value = RestrictedJsonPath.readFirst(document, entry.value);

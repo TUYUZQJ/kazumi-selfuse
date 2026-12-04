@@ -1,3 +1,5 @@
+import 'dart:math' as math;
+
 import 'package:flutter/foundation.dart';
 import 'package:kazumi/modules/jellyfin/jellyfin_models.dart';
 import 'package:path/path.dart' as p;
@@ -10,14 +12,64 @@ enum MediaLibrarySegment {
   neosekai,
 }
 
-/// Adaptive poster wall column count for the unified Media Library:
-/// - `< 400dp`: 3 columns
-/// - `400..600dp`: 4 columns
-/// - `> 600dp`: 5 columns
+/// Upper bound for the poster wall content width of every media library
+/// segment. Matches the 960/1000/1120 caps used elsewhere in the app
+/// (`library_local_view`, `jellyfin_series_page`, `search_page`, ...).
+const double libraryMaxContentWidth = 1120;
+
+/// Adaptive poster wall column count for the unified Media Library, shared by
+/// all four segments (Jellyfin / local manga / remote manga / NeoSekai).
+///
+/// [width] is the usable content width: the window width minus the segment's
+/// horizontal insets, already capped at [libraryMaxContentWidth]. Breakpoints
+/// keep the historical narrow behaviour (3 columns below 376dp of content, 4 up
+/// to 576dp — the same numbers as the old 400/600dp window breakpoints with the
+/// 12dp compact inset) and then spread wide layouts by a target tile width
+/// instead of stretching a fixed 5 columns:
+/// - `576..840dp`: target ≈156dp, 4–5 columns
+/// - `>= 840dp`: target ≈160dp, 5–8 columns
 int libraryPosterGridColumns(double width) {
-  if (width < 400) return 3;
-  if (width <= 600) return 4;
-  return 5;
+  if (width < 376) return 3;
+  if (width <= 576) return 4;
+  if (width < 840) return (width / 156).floor().clamp(4, 5);
+  return (width / 160).floor().clamp(5, 8);
+}
+
+/// Shared horizontal geometry for one media library segment: a centered
+/// content box capped at [libraryMaxContentWidth] plus the resulting column
+/// count, so wide windows stop stretching posters to the window width.
+class LibraryPosterLayout {
+  const LibraryPosterLayout({
+    required this.horizontalInset,
+    required this.contentWidth,
+    required this.crossAxisCount,
+  });
+
+  /// Computes the centered layout for a segment rendered in [maxWidth].
+  ///
+  /// [compactInset] / [wideInset] are the segment's preferred side paddings at
+  /// narrow / wide widths; they are only honored while the content box fits
+  /// below [libraryMaxContentWidth], afterwards the leftover space is split
+  /// evenly so the wall stays centered.
+  factory LibraryPosterLayout.fromWidth(
+    double maxWidth, {
+    double compactInset = 12,
+    double wideInset = 16,
+    double compactBreakpoint = 600,
+  }) {
+    final baseInset = maxWidth < compactBreakpoint ? compactInset : wideInset;
+    final available = math.max(0.0, maxWidth - baseInset * 2);
+    final contentWidth = math.min(available, libraryMaxContentWidth);
+    return LibraryPosterLayout(
+      horizontalInset: math.max(0.0, (maxWidth - contentWidth) / 2),
+      contentWidth: contentWidth,
+      crossAxisCount: libraryPosterGridColumns(contentWidth),
+    );
+  }
+
+  final double horizontalInset;
+  final double contentWidth;
+  final int crossAxisCount;
 }
 
 /// Formats the tail of a local file's parent directory path for compact display.

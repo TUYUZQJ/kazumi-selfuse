@@ -16,6 +16,7 @@ import 'package:kazumi/utils/constants.dart';
 import 'package:kazumi/services/logging/logger.dart';
 import 'package:kazumi/services/network/proxy_utils.dart';
 import 'package:kazumi/services/network/system_proxy_service.dart';
+import 'package:kazumi/services/perf/mpv_playback_metrics.dart';
 import 'package:kazumi/services/player/playback_cache_policy.dart';
 import 'package:kazumi/services/player/player_error_mapper.dart';
 import 'package:kazumi/services/player/prebuffer_gate.dart';
@@ -414,6 +415,8 @@ abstract class _PlayerPlaybackController with Store {
       return null;
     }
     _ownedPlayer = candidate;
+    // Published for out-of-route diagnostics (mpv counters read on demand).
+    ActivePlayerRegistry.attach(player);
     cachePolicy.startWatching();
 
     try {
@@ -1043,6 +1046,9 @@ abstract class _PlayerPlaybackController with Store {
     cachePolicy.stopWatching();
     final ownedPlayer = _ownedPlayer;
     await _detachDecoderObservers(player: ownedPlayer?.player);
+    if (ownedPlayer != null) {
+      ActivePlayerRegistry.detach(ownedPlayer.player);
+    }
     _ownedPlayer = null;
     videoController = null;
     _activeVideoRenderer = null;

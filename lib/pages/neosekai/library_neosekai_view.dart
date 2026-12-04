@@ -9,11 +9,13 @@ import 'package:kazumi/bean/dialog/adaptive_bottom_sheet.dart';
 import 'package:kazumi/bean/dialog/material_bottom_sheet.dart';
 import 'package:kazumi/bean/widget/empty_state_widget.dart';
 import 'package:kazumi/bean/widget/loading_indicator.dart';
+import 'package:kazumi/bean/widget/network_failure_state.dart';
 import 'package:kazumi/bean/widget/state_presentation.dart';
 import 'package:kazumi/modules/neosekai/neosekai_models.dart';
 import 'package:kazumi/pages/library/library_tab_state.dart';
 import 'package:kazumi/pages/neosekai/neosekai_route_args.dart';
 import 'package:kazumi/pages/neosekai/widgets/neosekai_work_card.dart';
+import 'package:kazumi/request/core/network_error_mapper.dart';
 import 'package:kazumi/services/neosekai/neosekai_exception.dart';
 import 'package:kazumi/services/neosekai/neosekai_service.dart';
 
@@ -56,9 +58,8 @@ class LibraryNeoSekaiViewState extends State<LibraryNeoSekaiView> {
 
   bool _loading = false;
   bool _loadingMore = false;
-  String? _errorMessage;
-  NeoSekaiErrorKind? _errorKind;
-  String? _loadMoreError;
+  NetworkFailure? _failure;
+  NetworkFailure? _loadMoreFailure;
   bool _hasLoaded = false;
 
   String _activeSearchQuery = '';
@@ -161,7 +162,7 @@ class LibraryNeoSekaiViewState extends State<LibraryNeoSekaiView> {
       setState(() {
         _setLoading(false);
         _loadingMore = false;
-        _loadMoreError = null;
+        _loadMoreFailure = null;
       });
       return;
     }
@@ -174,9 +175,8 @@ class LibraryNeoSekaiViewState extends State<LibraryNeoSekaiView> {
         _works = const <NeoSekaiWork>[];
         _nextCursor = null;
         _hasMore = false;
-        _errorMessage = null;
-        _errorKind = null;
-        _loadMoreError = null;
+        _failure = null;
+        _loadMoreFailure = null;
         _hasLoaded = false;
       });
       if (widget.isActive) {
@@ -251,10 +251,9 @@ class LibraryNeoSekaiViewState extends State<LibraryNeoSekaiView> {
     setState(() {
       _setLoading(true);
       _loadingMore = false;
-      _loadMoreError = null;
+      _loadMoreFailure = null;
       if (_works.isEmpty) {
-        _errorMessage = null;
-        _errorKind = null;
+        _failure = null;
       }
     });
 
@@ -276,9 +275,8 @@ class LibraryNeoSekaiViewState extends State<LibraryNeoSekaiView> {
           _searchTotal = page.total;
           _searchTotalExact = page.totalExact;
           _searchDegraded = page.degraded;
-          _errorMessage = null;
-          _errorKind = null;
-          _loadMoreError = null;
+          _failure = null;
+          _loadMoreFailure = null;
           _hasLoaded = true;
           _setLoading(false);
         });
@@ -298,9 +296,8 @@ class LibraryNeoSekaiViewState extends State<LibraryNeoSekaiView> {
           _searchTotal = null;
           _searchTotalExact = false;
           _searchDegraded = false;
-          _errorMessage = null;
-          _errorKind = null;
-          _loadMoreError = null;
+          _failure = null;
+          _loadMoreFailure = null;
           _hasLoaded = true;
           _setLoading(false);
         });
@@ -311,14 +308,21 @@ class LibraryNeoSekaiViewState extends State<LibraryNeoSekaiView> {
           _isCancellationError(e)) {
         return;
       }
-      final kind =
-          e is NeoSekaiException ? e.kind : NeoSekaiErrorKind.unknown;
-      final message = e is NeoSekaiException
-          ? e.message
-          : '加载 NeoSekai 作品失败，请检查网络连接后重试';
+      final failure = await NetworkErrorMapper.resolve(
+        error: e is NeoSekaiException ? (e.cause ?? e) : e,
+        statusCode: e is NeoSekaiException ? e.statusCode : null,
+        message: e is NeoSekaiException
+            ? e.message
+            : '加载 NeoSekai 作品失败，请检查网络连接后重试',
+        kind: e is NeoSekaiException
+            ? networkFailureKindOfNeoSekai(e.kind)
+            : null,
+      );
+      if (!mounted || generation != _requestGeneration) {
+        return;
+      }
       setState(() {
-        _errorMessage = message;
-        _errorKind = kind;
+        _failure = failure;
         _hasLoaded = true;
         _setLoading(false);
       });
@@ -342,7 +346,7 @@ class LibraryNeoSekaiViewState extends State<LibraryNeoSekaiView> {
 
     setState(() {
       _loadingMore = true;
-      _loadMoreError = null;
+      _loadMoreFailure = null;
     });
 
     try {
@@ -387,7 +391,7 @@ class LibraryNeoSekaiViewState extends State<LibraryNeoSekaiView> {
         _nextCursor = cursorProgressed ? nextCursor : null;
         _hasMore = hasMore && cursorProgressed;
         _loadingMore = false;
-        _loadMoreError = null;
+        _loadMoreFailure = null;
       });
     } catch (e) {
       if (!mounted ||
@@ -395,18 +399,28 @@ class LibraryNeoSekaiViewState extends State<LibraryNeoSekaiView> {
           _isCancellationError(e)) {
         return;
       }
-      final message = e is NeoSekaiException
-          ? e.message
-          : '加载更多内容失败，请检查网络连接后重试';
+      final failure = await NetworkErrorMapper.resolve(
+        error: e is NeoSekaiException ? (e.cause ?? e) : e,
+        statusCode: e is NeoSekaiException ? e.statusCode : null,
+        message: e is NeoSekaiException
+            ? e.message
+            : '加载更多内容失败，请检查网络连接后重试',
+        kind: e is NeoSekaiException
+            ? networkFailureKindOfNeoSekai(e.kind)
+            : null,
+      );
+      if (!mounted || generation != _requestGeneration) {
+        return;
+      }
       setState(() {
         _loadingMore = false;
-        _loadMoreError = message;
+        _loadMoreFailure = failure;
       });
     }
   }
 
   void _onScroll() {
-    if (!_hasMore || _loading || _loadingMore || _loadMoreError != null) {
+    if (!_hasMore || _loading || _loadingMore || _loadMoreFailure != null) {
       return;
     }
     if (!_scrollController.hasClients) {
@@ -446,9 +460,8 @@ class LibraryNeoSekaiViewState extends State<LibraryNeoSekaiView> {
       _works = const <NeoSekaiWork>[];
       _nextCursor = null;
       _hasMore = false;
-      _errorMessage = null;
-      _errorKind = null;
-      _loadMoreError = null;
+      _failure = null;
+      _loadMoreFailure = null;
     });
     if (_scrollController.hasClients) {
       _scrollController.jumpTo(0);
@@ -474,9 +487,8 @@ class LibraryNeoSekaiViewState extends State<LibraryNeoSekaiView> {
       _works = const <NeoSekaiWork>[];
       _nextCursor = null;
       _hasMore = false;
-      _errorMessage = null;
-      _errorKind = null;
-      _loadMoreError = null;
+      _failure = null;
+      _loadMoreFailure = null;
     });
     if (_scrollController.hasClients) {
       _scrollController.jumpTo(0);
@@ -563,23 +575,6 @@ class LibraryNeoSekaiViewState extends State<LibraryNeoSekaiView> {
     return '标签 #$tagId';
   }
 
-  IconData _iconForError(NeoSekaiErrorKind? kind) {
-    switch (kind) {
-      case NeoSekaiErrorKind.blocked403:
-        return Icons.shield_outlined;
-      case NeoSekaiErrorKind.timeout:
-        return Icons.timer_off_outlined;
-      case NeoSekaiErrorKind.network:
-        return Icons.wifi_off_rounded;
-      case NeoSekaiErrorKind.notFound404:
-        return Icons.search_off_rounded;
-      case NeoSekaiErrorKind.rateLimited:
-        return Icons.hourglass_disabled_rounded;
-      default:
-        return Icons.cloud_off_rounded;
-    }
-  }
-
   @override
   Widget build(BuildContext context) {
     if (!widget.service.enabled) {
@@ -602,12 +597,13 @@ class LibraryNeoSekaiViewState extends State<LibraryNeoSekaiView> {
     return LayoutBuilder(
       builder: (context, constraints) {
         final isCompact = constraints.maxWidth < 600;
-        final horizontalInset = isCompact ? 12.0 : 20.0;
-        final contentWidth = math.max(
-          0.0,
-          constraints.maxWidth - horizontalInset * 2,
+        final layout = LibraryPosterLayout.fromWidth(
+          constraints.maxWidth,
+          wideInset: 20,
         );
-        final crossAxisCount = libraryPosterGridColumns(constraints.maxWidth);
+        final horizontalInset = layout.horizontalInset;
+        final contentWidth = layout.contentWidth;
+        final crossAxisCount = layout.crossAxisCount;
         final crossAxisSpacing = isCompact ? 10.0 : 12.0;
         final mainAxisSpacing = isCompact ? 12.0 : 14.0;
         final tileWidth = math.max(
@@ -649,11 +645,12 @@ class LibraryNeoSekaiViewState extends State<LibraryNeoSekaiView> {
                         if (_filter.hasFacetFilter)
                           _buildActiveFilterChipsRow(context),
                       ],
-                      if (_errorMessage != null && _works.isNotEmpty)
-                        _buildInlineErrorBanner(
-                          context,
-                          message: _errorMessage!,
+                      if (_failure != null && _works.isNotEmpty)
+                        NetworkFailureBanner(
+                          failure: _failure!,
+                          scope: NetworkFailureScope.neosekai,
                           onRetry: () => refresh(force: true),
+                          enabled: !_loading,
                         ),
                     ],
                   ),
@@ -683,18 +680,14 @@ class LibraryNeoSekaiViewState extends State<LibraryNeoSekaiView> {
                     ),
                   ),
                 )
-              else if (_errorMessage != null && _works.isEmpty)
+              else if (_failure != null && _works.isEmpty)
                 SliverFillRemaining(
                   hasScrollBody: false,
-                  child: GeneralEmptyState(
-                    icon: _iconForError(_errorKind),
-                    title: _errorMessage!,
+                  child: NetworkFailureView(
+                    failure: _failure!,
+                    scope: NetworkFailureScope.neosekai,
+                    onRetry: () => refresh(force: true),
                     actions: [
-                      StateActionButton(
-                        text: '重试',
-                        icon: Icons.refresh_rounded,
-                        onPressed: () => refresh(force: true),
-                      ),
                       StateActionButton.tonal(
                         text: '源设置',
                         icon: Icons.settings_outlined,
@@ -950,9 +943,10 @@ class LibraryNeoSekaiViewState extends State<LibraryNeoSekaiView> {
 
   Widget _buildEmptyResultsState() {
     if (_activeSearchQuery.isNotEmpty) {
-      return GeneralEmptyState(
+      return NetworkEmptyState(
         icon: Icons.search_off_rounded,
         title: '没有找到匹配「$_activeSearchQuery」的作品',
+        hint: '服务器正常返回了结果，只是这个关键词没有匹配内容。',
         actions: [
           StateActionButton(
             text: '清除搜索',
@@ -964,9 +958,10 @@ class LibraryNeoSekaiViewState extends State<LibraryNeoSekaiView> {
     }
 
     if (!_filter.isEmpty) {
-      return GeneralEmptyState(
+      return NetworkEmptyState(
         icon: Icons.filter_alt_off_rounded,
         title: '当前筛选条件下暂无作品',
+        hint: '服务器正常返回了结果，只是当前筛选组合没有内容。',
         actions: [
           StateActionButton(
             text: '清除筛选',
@@ -982,9 +977,10 @@ class LibraryNeoSekaiViewState extends State<LibraryNeoSekaiView> {
       );
     }
 
-    return GeneralEmptyState(
+    return NetworkEmptyState(
       icon: Icons.menu_book_outlined,
       title: '暂无可展示的 NeoSekai 作品',
+      hint: '已成功连接服务器，但该源当前没有返回任何作品。',
       actions: [
         StateActionButton(
           text: '重新刷新',
@@ -1012,11 +1008,12 @@ class LibraryNeoSekaiViewState extends State<LibraryNeoSekaiView> {
       );
     }
 
-    if (_loadMoreError != null) {
-      return _buildInlineErrorBanner(
-        context,
-        message: _loadMoreError!,
+    if (_loadMoreFailure != null) {
+      return NetworkFailureBanner(
+        failure: _loadMoreFailure!,
+        scope: NetworkFailureScope.neosekai,
         onRetry: _loadMore,
+        enabled: !_loading && !_loadingMore,
       );
     }
 
@@ -1038,50 +1035,6 @@ class LibraryNeoSekaiViewState extends State<LibraryNeoSekaiView> {
           style: theme.textTheme.bodySmall?.copyWith(
             color: colors.onSurfaceVariant,
           ),
-        ),
-      ),
-    );
-  }
-
-  Widget _buildInlineErrorBanner(
-    BuildContext context, {
-    required String message,
-    required VoidCallback onRetry,
-  }) {
-    final theme = Theme.of(context);
-    final colors = theme.colorScheme;
-    return Material(
-      color: colors.errorContainer,
-      borderRadius: BorderRadius.circular(14),
-      clipBehavior: Clip.antiAlias,
-      child: Padding(
-        padding: const EdgeInsets.fromLTRB(14, 10, 8, 10),
-        child: Row(
-          children: [
-            Icon(
-              Icons.warning_amber_rounded,
-              size: 20,
-              color: colors.onErrorContainer,
-            ),
-            const SizedBox(width: 10),
-            Expanded(
-              child: Text(
-                message,
-                maxLines: 3,
-                overflow: TextOverflow.ellipsis,
-                style: theme.textTheme.bodySmall?.copyWith(
-                  color: colors.onErrorContainer,
-                ),
-              ),
-            ),
-            TextButton(
-              onPressed: _loading || _loadingMore ? null : onRetry,
-              style: TextButton.styleFrom(
-                foregroundColor: colors.onErrorContainer,
-              ),
-              child: const Text('重试'),
-            ),
-          ],
         ),
       ),
     );

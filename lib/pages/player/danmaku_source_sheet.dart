@@ -25,6 +25,7 @@ import 'package:kazumi/request/config/api_endpoints.dart';
 import 'package:kazumi/services/logging/logger.dart';
 import 'package:kazumi/services/storage/storage.dart';
 import 'package:kazumi/utils/dandan_credentials.dart';
+import 'package:kazumi/utils/danmaku_server.dart';
 import 'package:url_launcher/url_launcher.dart';
 
 const _episodeToolThreshold = 25;
@@ -139,7 +140,7 @@ class _DanmakuSourceSheetState extends State<_DanmakuSourceSheet> {
   @override
   void initState() {
     super.initState();
-    _missingCredentials = !hasDandanCredentials;
+    _missingCredentials = !isDanmakuServiceReady;
     _recentKeywords = GStorage.getStringListSettingByName(_historyKey).toList();
     _rememberedSource = widget.bangumiId > 0
         ? widget.danmakuController.sourceMemory.readForBangumi(widget.bangumiId)
@@ -467,7 +468,7 @@ class _DanmakuSourceSheetState extends State<_DanmakuSourceSheet> {
                 onBack: _step == _SourceStep.search ||
                         _loading ||
                         _missingCredentials ||
-                        !hasDandanCredentials
+                        !isDanmakuServiceReady
                     ? null
                     : _goBack,
                 onClose: () => KazumiDialog.dismiss(context: context),
@@ -507,7 +508,7 @@ class _DanmakuSourceSheetState extends State<_DanmakuSourceSheet> {
   }
 
   Widget _buildBody() {
-    if (_missingCredentials || !hasDandanCredentials) {
+    if (_missingCredentials || !isDanmakuServiceReady) {
       return _buildMissingCredentialsState(context);
     }
     return switch (_step) {
@@ -932,8 +933,16 @@ class _EpisodeToolbar extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final colors = Theme.of(context).colorScheme;
+    final textScaler = MediaQuery.textScalerOf(context);
     final showSegments = total > _episodeSegmentSize;
     final segmentCount = (total / _episodeSegmentSize).ceil();
+    // Fixed 46dp text fields clip hint + prefix/suffix icons once the text
+    // scaler doubles the label height, so grow them with the scaler.
+    final fieldHeight = math.max(46.0, textScaler.scale(16) + 26);
+    // Likewise the segmented chip row must not be pinned to 32dp: a
+    // ChoiceChip is already 48dp tall at 1.0x and grows with the scaler. Let the
+    // row take its intrinsic height with a scaled floor.
+    final segmentRowMinHeight = math.max(32.0, textScaler.scale(20) + 20);
 
     return Container(
       padding: const EdgeInsets.fromLTRB(16, 4, 16, 10),
@@ -947,7 +956,7 @@ class _EpisodeToolbar extends StatelessWidget {
             children: [
               Expanded(
                 child: SizedBox(
-                  height: 46,
+                  height: fieldHeight,
                   child: TextField(
                     controller: searchController,
                     onChanged: onSearch,
@@ -973,7 +982,7 @@ class _EpisodeToolbar extends StatelessWidget {
                 const SizedBox(width: 8),
                 SizedBox(
                   width: 126,
-                  height: 46,
+                  height: fieldHeight,
                   child: TextField(
                     controller: jumpController,
                     keyboardType: TextInputType.number,
@@ -996,8 +1005,8 @@ class _EpisodeToolbar extends StatelessWidget {
           ),
           if (showSegments) ...[
             const SizedBox(height: 10),
-            SizedBox(
-              height: 32,
+            ConstrainedBox(
+              constraints: BoxConstraints(minHeight: segmentRowMinHeight),
               child: Row(
                 children: [
                   Text(
@@ -1013,24 +1022,30 @@ class _EpisodeToolbar extends StatelessWidget {
                           PointerDeviceKind.mouse,
                         },
                       ),
-                      child: ListView(
+                      // A horizontal `Row` inside a horizontal scroll view has
+                      // an intrinsic height, so the chips are never squeezed
+                      // into a hard-coded box.
+                      child: SingleChildScrollView(
                         scrollDirection: Axis.horizontal,
-                        children: [
-                          _SegmentChip(
-                            label: '全部',
-                            selected: segmentStart == null,
-                            onTap: () => onSegment(null),
-                          ),
-                          for (var index = 0; index < segmentCount; index++)
+                        child: Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
                             _SegmentChip(
-                              label:
-                                  '${index * _episodeSegmentSize + 1}-${((index + 1) * _episodeSegmentSize).clamp(0, total)}',
-                              selected: segmentStart ==
-                                  index * _episodeSegmentSize + 1,
-                              onTap: () =>
-                                  onSegment(index * _episodeSegmentSize + 1),
+                              label: '全部',
+                              selected: segmentStart == null,
+                              onTap: () => onSegment(null),
                             ),
-                        ],
+                            for (var index = 0; index < segmentCount; index++)
+                              _SegmentChip(
+                                label:
+                                    '${index * _episodeSegmentSize + 1}-${((index + 1) * _episodeSegmentSize).clamp(0, total)}',
+                                selected: segmentStart ==
+                                    index * _episodeSegmentSize + 1,
+                                onTap: () =>
+                                    onSegment(index * _episodeSegmentSize + 1),
+                              ),
+                          ],
+                        ),
                       ),
                     ),
                   ),

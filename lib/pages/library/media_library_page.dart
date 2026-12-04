@@ -1,3 +1,5 @@
+import 'dart:math' as math;
+
 import 'package:flutter/material.dart';
 import 'package:kazumi/bean/appbar/sys_app_bar.dart';
 import 'package:kazumi/bean/widget/connected_button_group.dart';
@@ -301,63 +303,106 @@ class _MediaLibraryPageState extends State<MediaLibraryPage> {
                         final showIcons = constraints.maxWidth >=
                             (neosekaiEnabled ? 600 : 460);
                         final horizontalInset = isCompact ? 12.0 : 16.0;
-                        final textScale =
-                            MediaQuery.textScalerOf(context).scale(14) / 14.0;
-                        final useHorizontalScroll = neosekaiEnabled &&
-                            (constraints.maxWidth < 480 || textScale > 1.05);
-                        final segments = <ButtonSegment<MediaLibrarySegment>>[
-                          ButtonSegment<MediaLibrarySegment>(
+                        final textScaler = MediaQuery.textScalerOf(context);
+                        final definitions =
+                            <({
+                              MediaLibrarySegment value,
+                              String label,
+                              IconData icon,
+                            })>[
+                          (
                             value: MediaLibrarySegment.jellyfin,
-                            icon: showIcons
-                                ? const Icon(
-                                    Icons.live_tv_outlined,
-                                    size: 18,
-                                  )
-                                : null,
-                            label: const Text('Jellyfin'),
+                            label: 'Jellyfin',
+                            icon: Icons.live_tv_outlined,
                           ),
-                          ButtonSegment<MediaLibrarySegment>(
+                          (
                             value: MediaLibrarySegment.local,
-                            icon: showIcons
-                                ? const Icon(
-                                    Icons.folder_outlined,
-                                    size: 18,
-                                  )
-                                : null,
-                            label: const Text('本地文件'),
+                            label: '本地文件',
+                            icon: Icons.folder_outlined,
                           ),
-                          ButtonSegment<MediaLibrarySegment>(
+                          (
                             value: MediaLibrarySegment.manga,
-                            icon: showIcons
-                                ? const Icon(
-                                    Icons.menu_book_outlined,
-                                    size: 18,
-                                  )
-                                : null,
-                            label: const Text('本地漫画'),
+                            label: '本地漫画',
+                            icon: Icons.menu_book_outlined,
                           ),
-                          ButtonSegment<MediaLibrarySegment>(
+                          (
                             value: MediaLibrarySegment.mangaServer,
-                            icon: showIcons
-                                ? const Icon(
-                                    Icons.library_books_outlined,
-                                    size: 18,
-                                  )
-                                : null,
-                            label: const Text('远程漫画'),
+                            label: '远程漫画',
+                            icon: Icons.library_books_outlined,
                           ),
                           if (neosekaiEnabled)
-                            ButtonSegment<MediaLibrarySegment>(
+                            (
                               value: MediaLibrarySegment.neosekai,
-                              icon: showIcons
-                                  ? const Icon(
-                                      Icons.public_outlined,
-                                      size: 18,
-                                    )
-                                  : null,
-                              label: const Text('NeoSekai'),
+                              label: 'NeoSekai',
+                              icon: Icons.public_outlined,
                             ),
                         ];
+                        final segments = <ButtonSegment<MediaLibrarySegment>>[
+                          for (final definition in definitions)
+                            ButtonSegment<MediaLibrarySegment>(
+                              value: definition.value,
+                              icon: showIcons
+                                  ? Icon(definition.icon, size: 18)
+                                  : null,
+                              label: Text(definition.label),
+                            ),
+                        ];
+
+                        // Decide the scroll branch from the measured intrinsic
+                        // label widths (text scaler included) against the width
+                        // actually available, instead of the NeoSekai flag: at
+                        // 2.0x text every label needs more room than its equal
+                        // share, which is what turned 「本地文件」into 「本…」.
+                        const segmentGap = 2.0;
+                        const segmentMinWidth = 48.0;
+                        const segmentIconSize = 18.0;
+                        const segmentIconGap = 8.0;
+                        // Expanded segments only need an 8dp inset per side.
+                        const segmentPadding = 8.0;
+                        final labelStyle =
+                            Theme.of(context).textTheme.labelLarge;
+                        final textDirection = Directionality.of(context);
+                        final locale = Localizations.maybeLocaleOf(context);
+                        var requiredWidth = 0.0;
+                        var widestSegment = 0.0;
+                        for (final definition in definitions) {
+                          final painter = TextPainter(
+                            text: TextSpan(
+                              text: definition.label,
+                              style: labelStyle,
+                            ),
+                            textDirection: textDirection,
+                            textScaler: textScaler,
+                            locale: locale,
+                            maxLines: 1,
+                          )..layout();
+                          final labelWidth = painter.width.ceilToDouble();
+                          painter.dispose();
+                          final segmentWidth = math.max(
+                            segmentMinWidth,
+                            labelWidth +
+                                (showIcons
+                                    ? segmentIconSize + segmentIconGap
+                                    : 0) +
+                                segmentPadding * 2,
+                          );
+                          requiredWidth += segmentWidth;
+                          widestSegment = math.max(widestSegment, segmentWidth);
+                        }
+                        final gapWidth =
+                            (definitions.length - 1) * segmentGap;
+                        requiredWidth += gapWidth;
+                        final availableWidth = math.max(
+                          0.0,
+                          constraints.maxWidth - horizontalInset * 2,
+                        );
+                        // Equal-width segments: the group has to scroll as soon
+                        // as the widest label no longer fits its share.
+                        final slotWidth = math.max(
+                          segmentMinWidth,
+                          (availableWidth - gapWidth) / definitions.length,
+                        );
+                        final useHorizontalScroll = widestSegment > slotWidth;
 
                         if (useHorizontalScroll) {
                           return Padding(
@@ -392,7 +437,10 @@ class _MediaLibraryPageState extends State<MediaLibraryPage> {
                               constraints: BoxConstraints(
                                 maxWidth: isCompact
                                     ? double.infinity
-                                    : (neosekaiEnabled ? 680 : 560),
+                                    : math.max(
+                                        neosekaiEnabled ? 680 : 560,
+                                        requiredWidth,
+                                      ),
                               ),
                               child: ConnectedButtonGroup<MediaLibrarySegment>(
                                 segments: segments,

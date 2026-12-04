@@ -69,7 +69,7 @@ class RuleEngine {
     }
     try {
       final parsed = config.searchMode == RuleMode.api
-          ? _apiStrategy.parseSearch(raw, config.searchApiConfig)
+          ? await _apiStrategy.parseSearchAsync(raw, config.searchApiConfig)
           : _xpathStrategy.parseSearch(raw, config);
       if (parsed.items.isEmpty) {
         throw NoResultException(config.pluginName);
@@ -155,7 +155,7 @@ class RuleEngine {
     );
     try {
       final parsed = config.chapterMode == RuleMode.api
-          ? _apiStrategy.parseChapters(
+          ? await _apiStrategy.parseChaptersAsync(
               raw,
               config.chapterApiConfig,
               source: source,

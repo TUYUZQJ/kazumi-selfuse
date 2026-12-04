@@ -1696,7 +1696,10 @@ void main() {
         () => find.textContaining('Cloudflare').evaluate().isNotEmpty,
       );
       expect(find.textContaining('Cloudflare'), findsOneWidget);
-      expect(find.textContaining('403'), findsOneWidget);
+      // H5：403 现在按「未授权 / 无访问权限」状态渲染，状态码只出现在标题里，
+      // 原始报文（含 HTTP 403）保留在正文详情行，因此 403 字样会出现两次。
+      expect(find.text('无访问权限（403）'), findsOneWidget);
+      expect(find.textContaining('403'), findsAtLeastNWidgets(1));
       expect(find.text('重试'), findsOneWidget);
       expect(tester.takeException(), isNull);
 

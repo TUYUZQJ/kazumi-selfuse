@@ -372,22 +372,39 @@ void main() {
   });
 
   group('libraryPosterGridColumns breakpoints', () {
-    test('returns 3 columns for widths strictly below 400dp', () {
-      expect(libraryPosterGridColumns(320), 3);
-      expect(libraryPosterGridColumns(393), 3);
-      expect(libraryPosterGridColumns(399.9), 3);
+    test('returns 3 columns for content widths strictly below 376dp', () {
+      expect(libraryPosterGridColumns(320 - 24), 3);
+      expect(libraryPosterGridColumns(393 - 24), 3);
+      expect(libraryPosterGridColumns(375.9), 3);
     });
 
-    test('returns 4 columns for widths in 400..600dp inclusive', () {
-      expect(libraryPosterGridColumns(400), 4);
-      expect(libraryPosterGridColumns(500), 4);
-      expect(libraryPosterGridColumns(600), 4);
+    test('returns 4 columns for content widths in 376..576dp inclusive', () {
+      expect(libraryPosterGridColumns(376), 4);
+      expect(libraryPosterGridColumns(476), 4);
+      expect(libraryPosterGridColumns(576), 4);
     });
 
-    test('returns 5 columns for widths strictly above 600dp', () {
-      expect(libraryPosterGridColumns(600.1), 5);
-      expect(libraryPosterGridColumns(774), 5);
-      expect(libraryPosterGridColumns(1024), 5);
+    test('spreads wide layouts by target tile width instead of a fixed 5', () {
+      expect(libraryPosterGridColumns(600.1 - 32), 4);
+      expect(libraryPosterGridColumns(700), 4);
+      expect(libraryPosterGridColumns(774 - 32), 4);
+      expect(libraryPosterGridColumns(840), 5);
+      expect(libraryPosterGridColumns(1024 - 32), 6);
+      expect(libraryPosterGridColumns(1120), 7);
+      expect(libraryPosterGridColumns(1600), 8, reason: 'hard upper bound');
+    });
+
+    test('LibraryPosterLayout centres content and caps it at 1120dp', () {
+      final wide = LibraryPosterLayout.fromWidth(1920, wideInset: 16);
+      expect(wide.contentWidth, libraryMaxContentWidth);
+      expect(libraryMaxContentWidth, 1120);
+      expect(wide.horizontalInset, (1920 - 1120) / 2);
+      expect(wide.crossAxisCount, 7);
+
+      final compact = LibraryPosterLayout.fromWidth(360, wideInset: 16);
+      expect(compact.contentWidth, 336);
+      expect(compact.horizontalInset, 12);
+      expect(compact.crossAxisCount, 3);
     });
   });
 

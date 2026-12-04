@@ -895,6 +895,15 @@ class _PlayerSettingsPageState extends State<PlayerSettingsPage> {
           SettingsSection(
             title: Text('诊断'),
             tiles: [
+              SettingsTile(
+                leading: Icons.monitor_heart_rounded,
+                onPressed: (_) async {
+                  await context.pushNamed('/settings/player/diagnostics');
+                },
+                title: Text('播放诊断'),
+                description: Text('实时掉帧统计与 mpv 指标，判断卡顿出在哪一侧'),
+                trailing: const Icon(Icons.chevron_right_rounded),
+              ),
               SettingsTile.switchTile(
                 leading: Icons.error_outline_rounded,
                 onToggle: (value) async {

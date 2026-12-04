@@ -42,7 +42,15 @@ class DownloadDirectoryService {
 
   /// Restores sandbox access to the custom directory before anything reads or
   /// writes downloads. Other platforms keep the access granted when picking.
-  Future<void> restoreAccess() async {
+  ///
+  /// Startup calls this after the first frame, so the work is memoized:
+  /// [getDownloadDirectory] awaits the same future and the first download
+  /// still observes the restored grant. Repeat calls are free.
+  Future<void> restoreAccess() => _restoreFuture ??= _restoreAccess();
+
+  Future<void>? _restoreFuture;
+
+  Future<void> _restoreAccess() async {
     final directory = customDirectory;
     if (!Platform.isMacOS || directory.isEmpty) return;
     try {
@@ -71,6 +79,8 @@ class DownloadDirectoryService {
   /// Root for new downloads. A custom directory whose access could not be
   /// restored fails instead of silently redirecting downloads elsewhere.
   Future<String> getDownloadDirectory() async {
+    // Ordered against the deferred startup restore; a no-op once it ran.
+    await restoreAccess();
     final directory = customDirectory;
     if (directory.isEmpty) return getDefaultDownloadDirectory();
     if (_accessLost) {

@@ -1,6 +1,7 @@
 import 'package:kazumi/services/storage/settings_keys.dart';
 import 'package:kazumi/services/storage/storage.dart';
 import 'package:kazumi/utils/crypto.dart';
+import 'package:kazumi/utils/dandan_credentials.dart';
 
 /// 官方弹弹play 服务地址（需要 AppId / AppSecret 签名）。
 const String officialDanmakuApiServer = 'https://api.dandanplay.net';
@@ -45,7 +46,7 @@ String resolveDanmakuApiBase() {
 
 /// 当前生效的弹幕服务 token（自建服务用，官方服务为空）。
 String resolveDanmakuApiToken() {
-  return (GStorage.tryGetSetting(SettingsKeys.danmakuApiToken) ?? '').trim();
+  return GStorage.tryGetSetting(SettingsKeys.danmakuApiToken).trim();
 }
 
 /// 是否使用官方弹弹play 服务（需要签名）。
@@ -96,4 +97,17 @@ Map<String, dynamic> mergeDanmakuTokenQuery(
     merged['token'] = token;
   }
   return merged;
+}
+
+/// 弹幕服务是否可用。
+///
+/// - 自建服务（非官方地址）→ 只要地址填了就算可用，不需要弹弹play 凭据
+/// - 官方服务 → 需要 AppId + AppSecret
+///
+/// 之前各处 UI 直接用 `hasDandanCredentials` 判断，导致"配了自建服务仍提示缺凭据"。
+bool get isDanmakuServiceReady {
+  if (!isOfficialDanmakuServer(resolveDanmakuApiBase())) {
+    return true;
+  }
+  return hasDandanCredentials;
 }

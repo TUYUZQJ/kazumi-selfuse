@@ -14,6 +14,7 @@ import 'package:kazumi/pages/settings/danmaku/danmaku_time_offset_sheet.dart';
 import 'package:kazumi/services/logging/logger.dart';
 import 'package:kazumi/services/storage/storage.dart';
 import 'package:kazumi/utils/dandan_credentials.dart';
+import 'package:kazumi/utils/danmaku_server.dart';
 
 enum _DanmakuSettingsDestination {
   timeOffset,
@@ -114,7 +115,7 @@ class _DanmakuSettingsSheetState extends State<_DanmakuSettingsSheet> {
 
   @override
   Widget build(BuildContext context) {
-    final missingCredentials = !hasDandanCredentials;
+    final missingCredentials = !isDanmakuServiceReady;
     return DefaultTabController(
       length: 2,
       child: Column(

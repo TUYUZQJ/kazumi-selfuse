@@ -17,6 +17,7 @@ import 'package:kazumi/plugins/plugins.dart';
 import 'package:kazumi/plugins/plugins_controller.dart';
 import 'package:kazumi/repositories/danmaku_shield_repository.dart';
 import 'package:kazumi/request/config/api_endpoints.dart';
+import 'package:kazumi/request/core/json_decode_pool.dart';
 import 'package:kazumi/services/backup/backup_crypto.dart';
 import 'package:kazumi/services/backup/backup_models.dart';
 import 'package:kazumi/services/jellyfin/jellyfin_service.dart';
@@ -260,7 +261,7 @@ class BackupService {
       );
       try {
         final bytes = await entity.readAsBytes();
-        final parsed = _parseAndValidateDocument(bytes);
+        final parsed = await _parseAndValidateDocumentAsync(bytes);
         snapshots.add(
           BackupSnapshotInfo(
             id: snapshotId,
@@ -703,6 +704,37 @@ class BackupService {
       throw const BackupFormatException('备份文件格式无效，不是有效的 JSON 文件');
     }
 
+    return _validateDecodedDocument(decoded, byteLength: bytes.length);
+  }
+
+  /// Parses a backup without renting the main isolate for a multi-MB decode.
+  ///
+  /// A full export carries every history entry, setting, subtitle preference
+  /// and plugin config, so the JSON routinely reaches several MB and
+  /// `jsonDecode` on it blocks the UI thread for tens of milliseconds. Kept
+  /// separate from [_parseAndValidateDocument] because [previewBackupBytes]
+  /// and [previewBackupJson] are synchronous public entry points.
+  Future<_ParsedBackupDocument> _parseAndValidateDocumentAsync(
+    Uint8List bytes,
+  ) async {
+    if (bytes.isEmpty) {
+      throw const BackupFormatException('备份文件为空或无法读取');
+    }
+
+    final Object? decoded;
+    try {
+      decoded = await decodeJsonAdaptive(utf8.decode(bytes));
+    } catch (_) {
+      throw const BackupFormatException('备份文件格式无效，不是有效的 JSON 文件');
+    }
+
+    return _validateDecodedDocument(decoded, byteLength: bytes.length);
+  }
+
+  _ParsedBackupDocument _validateDecodedDocument(
+    Object? decoded, {
+    required int byteLength,
+  }) {
     if (decoded is! Map) {
       throw const BackupFormatException('备份文件根节点格式无效');
     }
@@ -807,7 +839,7 @@ class BackupService {
       counts: counts,
       containsEncryptedSecrets: containsEncryptedSecrets,
       secretKeyCount: secretKeyCount,
-      byteLength: bytes.length,
+      byteLength: byteLength,
       checksum: checksum,
     );
 
@@ -832,7 +864,7 @@ class BackupService {
     required bool isSnapshotRollback,
     VoidCallback? onAfterApply,
   }) async {
-    final doc = _parseAndValidateDocument(bytes);
+    final doc = await _parseAndValidateDocumentAsync(bytes);
     final selectedCategories = categories.intersection(
       doc.preview.availableCategories,
     );

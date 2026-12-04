@@ -8,6 +8,7 @@ import 'package:dio/dio.dart';
 import 'package:dio/io.dart';
 import 'package:flutter/foundation.dart';
 import 'package:kazumi/modules/neosekai/neosekai_models.dart';
+import 'package:kazumi/request/core/json_decode_pool.dart';
 import 'package:kazumi/request/core/network_config.dart';
 import 'package:kazumi/services/neosekai/neosekai_exception.dart';
 import 'package:kazumi/services/neosekai/neosekai_rate_limiter.dart';
@@ -676,7 +677,10 @@ class NeoSekaiClient {
             detail: _extractErrorDetail(response.data),
           );
         } else {
-          return _extractEnvelopeData(response.data, statusCode: statusCode);
+          return await _extractEnvelopeData(
+            response.data,
+            statusCode: statusCode,
+          );
         }
       } on DioException catch (e) {
         if (e.type == DioExceptionType.cancel || CancelToken.isCancel(e)) {
@@ -854,8 +858,11 @@ class NeoSekaiClient {
     }
   }
 
-  dynamic _extractEnvelopeData(dynamic rawBody, {required int statusCode}) {
-    final envelope = _decodeJsonObject(rawBody);
+  Future<dynamic> _extractEnvelopeData(
+    dynamic rawBody, {
+    required int statusCode,
+  }) async {
+    final envelope = await _decodeJsonObject(rawBody);
     final rawCode = envelope['code'];
     final int? code = rawCode is int
         ? rawCode
@@ -889,7 +896,13 @@ class NeoSekaiClient {
     return envelope['data'];
   }
 
-  Map<String, dynamic> _decodeJsonObject(dynamic rawBody) {
+  /// Decodes an API envelope, offloading the parse for large bodies.
+  ///
+  /// `/works` and `/units/{id}/items` reach here as raw [String] because the
+  /// request pipeline asks for `ResponseType.plain`; without the offload a
+  /// multi-hundred-KB catalogue page would be parsed on the main isolate while
+  /// the UI animates. Small bodies stay inline.
+  Future<Map<String, dynamic>> _decodeJsonObject(dynamic rawBody) async {
     if (rawBody is Map) {
       return _asStringKeyMap(rawBody);
     }
@@ -915,7 +928,7 @@ class NeoSekaiClient {
         );
       }
 
-      final decoded = jsonDecode(trimmed);
+      final decoded = await decodeJsonAdaptive(trimmed);
       if (decoded is Map) {
         return _asStringKeyMap(decoded);
       }
