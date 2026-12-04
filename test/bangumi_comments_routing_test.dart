@@ -232,7 +232,7 @@ void main() {
     }
 
     test(
-      'direct p1 comments timeout or connectionError does not fall back to api.bgmapi.com',
+      'direct p1 comments connectivity failure retries api.bgm.tv then api.bgmapi.com',
       () async {
         for (final errorType in [
           DioExceptionType.connectionTimeout,
@@ -248,8 +248,12 @@ void main() {
             BangumiApi.getBangumiCommentsByID(1001),
             throwsA(isA<NetworkException>()),
           );
-          expect(adapter.requests, hasLength(1));
-          expect(adapter.requests.single.uri.host, 'next.bgm.tv');
+          // 三个评论域名都要试过，顺序固定：next → api → 免签名镜像
+          expect(adapter.requests, hasLength(3));
+          expect(
+            adapter.requests.map((r) => r.uri.host).toList(),
+            ['next.bgm.tv', 'api.bgm.tv', 'api.bgmapi.com'],
+          );
         }
       },
     );
@@ -340,23 +344,32 @@ void main() {
       });
     }
 
-    test('malformed HTTP 200 error body throws FormatException for all comment APIs',
+    test(
+        'malformed HTTP 200 error body is rejected on every comment host and surfaces a network error',
         () async {
       adapter.respond =
           (_) async => _json({'code': 404, 'error': 'Not Found'}, status: 200);
 
+      // 三个域名都返回「200 + 错误体」时，不应该被当成成功（旧行为会把它当解析失败），
+      // 而是统一抛可操作的整体网络错误。
       await expectLater(
         BangumiApi.getBangumiCommentsByID(1001),
-        throwsFormatException,
+        throwsA(isA<NetworkException>()),
       );
       await expectLater(
         BangumiApi.getBangumiCommentsByEpisodeID(2002),
-        throwsFormatException,
+        throwsA(isA<NetworkException>()),
       );
       await expectLater(
         BangumiApi.getCharacterCommentsByCharacterID(3003),
-        throwsFormatException,
+        throwsA(isA<NetworkException>()),
       );
+      // 每个接口都把三个域名试满
+      expect(adapter.requests.where((r) => r.uri.host == 'next.bgm.tv'),
+          isNotEmpty);
+      expect(
+          adapter.requests.where((r) => r.uri.host == 'api.bgmapi.com'),
+          isNotEmpty);
     });
 
     test('CommentResponse.fromJson distinguishes genuine empty payload from malformed payload',

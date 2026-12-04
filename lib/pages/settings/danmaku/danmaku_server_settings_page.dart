@@ -126,6 +126,15 @@ class _DanmakuServerSettingsPageState extends State<DanmakuServerSettingsPage> {
             : '服务可达 ✅  返回 ${animes.length} 部番剧';
         _feedbackError = animes.isEmpty;
       });
+      // 连通性通过就自动落盘：测试成功本身说明这个地址可用，
+      // 不应该再要求用户回去点一次「保存」。
+      if (!_feedbackError) {
+        await _save();
+        if (!mounted) return;
+        setState(() {
+          _feedback = '服务可达 ✅ 返回 ${animes.length} 部番剧，已自动保存';
+        });
+      }
     } on DioException catch (e) {
       final serverError = e.response?.headers.value('x-error-message');
       final body = e.response?.data?.toString() ?? '';
@@ -180,13 +189,19 @@ class _DanmakuServerSettingsPageState extends State<DanmakuServerSettingsPage> {
                 children: [
                   ActionChip(
                     label: const Text('官方弹弹play'),
-                    onPressed: () =>
-                        setState(() => _serverController.text = ''),
+                    onPressed: () async {
+                      setState(() => _serverController.text = '');
+                      await _save();
+                    },
                   ),
                   ActionChip(
                     label: const Text('自建 danmu_api'),
-                    onPressed: () => setState(() =>
-                        _serverController.text = 'http://192.168.1.10:9321'),
+                    onPressed: () async {
+                      setState(() => _serverController.text =
+                          'http://192.168.1.10:9321');
+                      // 选中预设即保存，避免"选了但没点保存 → 仍然提示缺凭据"
+                      await _save();
+                    },
                   ),
                 ],
               ),

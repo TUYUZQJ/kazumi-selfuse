@@ -89,6 +89,18 @@ class BangumiClient {
   }) async {
     final uri = Uri.parse(url);
     final route = _route(uri, requiresAuth);
+    // 评论接口单独处理：next.bgm.tv 在部分网络下完全连不上，
+    // 而免签名镜像的 /p1/*/comments 会返回 "200 + {error: ...}"（假成功）。
+    // 所以这里按域名顺序逐个试，并且只认「真的带 data 列表」的响应。
+    if (!requiresAuth && isP1CommentsPath(uri.path)) {
+      return _requestP1Comments(
+        method,
+        uri,
+        data: data,
+        queryParameters: queryParameters,
+        cancelToken: cancelToken,
+      );
+    }
     try {
       final response = await _send(
         method,
@@ -143,6 +155,87 @@ class BangumiClient {
         throw await NetworkErrorMapper.mapException(retryError);
       }
     }
+  }
+
+  /// 评论接口的域名顺序：官方 Next → 官方 api → 免签名镜像。
+  static const List<String> _commentHosts = <String>[
+    'https://next.bgm.tv',
+    'https://api.bgm.tv',
+    'https://api.bgmapi.com',
+  ];
+
+  /// 只有真的带评论数据才算成功：
+  /// - 条目评论返回 `{data: [...], total: n}`
+  /// - 剧集/角色讨论返回裸数组 `[...]`
+  /// 免签名镜像的 /p1/*/comments 会用 HTTP 200 返回 `{request, code, error}`，必须排除。
+  static bool _hasCommentData(dynamic body) {
+    if (body is List) return true;
+    if (body is Map && body['data'] is List) return true;
+    return false;
+  }
+
+  Future<dynamic> _requestP1Comments(
+    String method,
+    Uri uri, {
+    Object? data,
+    Map<String, dynamic>? queryParameters,
+    CancelToken? cancelToken,
+  }) async {
+    DioException? lastError;
+    Object? lastBody;
+    for (final base in _commentHosts) {
+      if (cancelToken?.isCancelled ?? false) {
+        throw DioException(
+          requestOptions: RequestOptions(path: uri.toString()),
+          type: DioExceptionType.cancel,
+        );
+      }
+      final candidate = uri.replace(
+        scheme: 'https',
+        host: Uri.parse(base).host,
+      );
+      try {
+        final response = await _send(
+          method,
+          candidate.toString(),
+          candidate,
+          route: BangumiAcceleration.direct,
+          data: data,
+          queryParameters: queryParameters,
+          requiresAuth: false,
+          cancelToken: cancelToken,
+        );
+        if (_hasCommentData(response.data)) {
+          return response.data;
+        }
+        lastBody = response.data;
+        KazumiLogger().w(
+          'BangumiClient: 评论接口 ${candidate.host} 返回的不是评论数据，继续尝试下一个域名',
+        );
+      } on DioException catch (error) {
+        lastError = error;
+        KazumiLogger().w(
+          'BangumiClient: 评论接口 ${candidate.host} 请求失败，继续尝试下一个域名',
+          error: error,
+        );
+      }
+    }
+    if (lastError != null) {
+      throw await NetworkErrorMapper.mapException(lastError);
+    }
+    // 全部域名都返回了「不是评论」的响应：用统一的网络错误语义抛出，便于 UI 给出可操作提示。
+    throw await NetworkErrorMapper.mapException(
+      DioException(
+        requestOptions: RequestOptions(path: uri.toString()),
+        type: DioExceptionType.badResponse,
+        response: Response<dynamic>(
+          requestOptions: RequestOptions(path: uri.toString()),
+          statusCode: 502,
+          data: lastBody,
+        ),
+        error: '所有评论域名都未返回有效数据',
+      ),
+    );
   }
 
   Future<Response<dynamic>> _send(
