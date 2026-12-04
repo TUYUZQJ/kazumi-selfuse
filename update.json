@@ -1,12 +1,12 @@
 {
     "schemaVersion":  1,
-    "versionName":  "2.9.0",
-    "buildNumber":  20900,
+    "versionName":  "2.9.1",
+    "buildNumber":  20901,
     "minSupportedVersion":  "2.4.0+20400",
-    "apkUrl":  "https://github.com/TUYUZQJ/kazumi-selfuse/releases/download/v2.9.0/Kazumi-2.9.0.20900-arm64.apk",
-    "fileSize":  34034683,
-    "sha256":  "925566fa3e4d888b3a5b40d1f5545abe30cb94779fb9b0b9b4d97bc249351910",
+    "apkUrl":  "https://github.com/TUYUZQJ/kazumi-selfuse/releases/download/v2.9.1/Kazumi-2.9.1.20901-arm64.apk",
+    "fileSize":  34032627,
+    "sha256":  "8f88569b1a460974a6109aefa09d872b5e6730d77d22c9e56bb221fc82704537",
     "publishedAt":  "2026-12-04",
-    "changelog":  "1. 启动优化：WebView 探测与下载目录恢复移出首帧前，冷启动更快\n2. 新增「播放诊断」：Flutter 超帧占比 + mpv 掉帧/缓存指标\n3. 大 JSON 解析阈值化搬到 isolate（NeoSekai/规则引擎/备份）\n4. 媒体库四段统一列数公式 + 1120dp 内容上限，宽屏不再拉伸\n5. 分段栏按文字固有宽度决定滚动，大字号不再省略号\n6. 弹幕源面板去掉写死高度，2.0x 字号不溢出\n7. Jellyfin/NeoSekai 错误状态细分：无网络 / 服务器不可达 / 未授权 / 空数据\n8. 修复：配置自建弹幕服务后仍提示「缺少弹弹play 凭据」\n9. 修复：设置页底部说明被浮动胶囊底栏遮挡",
+    "changelog":  "1. 修复：配置自建弹幕服务后仍提示「缺少弹弹play 凭据」——设置页选中预设/测试成功都会自动保存\n2. 修复：评论加载失败——评论接口改为按 next.bgm.tv → api.bgm.tv → 免签名镜像 依次尝试，且只认真正带评论数据的响应\n3. 修复：设置页底部说明被浮动胶囊底栏遮挡",
     "downloadPageUrl":  "./"
 }
