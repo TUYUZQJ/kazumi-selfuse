@@ -1,12 +1,12 @@
 {
     "schemaVersion":  1,
-    "versionName":  "2.9.2",
-    "buildNumber":  20902,
+    "versionName":  "2.9.3",
+    "buildNumber":  20903,
     "minSupportedVersion":  "2.4.0+20400",
-    "apkUrl":  "https://github.com/TUYUZQJ/kazumi-selfuse/releases/download/v2.9.2/Kazumi-2.9.2.20902-arm64.apk",
-    "fileSize":  34034111,
-    "sha256":  "288262b07f6301978714193ae1779340bc4ef245573f56e8ad59d7b898b6464e",
+    "apkUrl":  "https://github.com/TUYUZQJ/kazumi-selfuse/releases/download/v2.9.3/Kazumi-2.9.3.20903-arm64.apk",
+    "fileSize":  34035963,
+    "sha256":  "37cf63f166d8e9cdeec1b8cfcfb2467d69314d639361574b3c14784b8df55e4a",
     "publishedAt":  "2026-12-04",
-    "changelog":  "1. 修复：开启全局代理后，自建弹幕服务（局域网/Tailscale 地址）连不上——这些地址现在一律直连，不走代理\n2. 改进：弹幕服务「测试连接」失败时给出可操作原因（不通/超时/401 缺 token/404 路径错/证书问题）\n3. 修复：设置页底部说明被浮动胶囊底栏遮挡（延续 2.9.0）",
+    "changelog":  "1. 弹幕服务支持填多个地址（换行分隔），按顺序自动尝试：家里走局域网、外面走 Tailscale 都能连上\n2. 弹幕请求失败会自动换下一个地址，不再因为一个地址不通就整个失效\n3. 设置页弹幕地址输入框改为多行，并说明可填多个",
     "downloadPageUrl":  "./"
 }
