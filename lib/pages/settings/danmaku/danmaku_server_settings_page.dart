@@ -84,95 +84,101 @@ class _DanmakuServerSettingsPageState extends State<DanmakuServerSettingsPage> {
     });
   }
 
+  /// 逐个地址测一遍，把每个地址的结果单独展示 —— 
+  /// 单一结果无法判断"是局域网地址不通"还是"Tailscale 地址不通"。
   Future<void> _test() async {
     setState(() {
       _busy = true;
       _feedback = '正在测试…';
       _feedbackError = false;
     });
-    final base = normalizeDanmakuServerUrl(_serverController.text).isEmpty
-        ? officialDanmakuApiServer
-        : normalizeDanmakuServerUrl(_serverController.text);
+    final raw = _serverController.text.trim();
+    final candidates = raw.isEmpty
+        ? const [officialDanmakuApiServer]
+        : (parseDanmakuServerList(raw).isEmpty
+            ? const [officialDanmakuApiServer]
+            : parseDanmakuServerList(raw));
     final token = _tokenController.text.trim();
-    final url = '$base/api/v2/search/episodes';
-    try {
-      final query = mergeDanmakuTokenQuery(
-        {'anime': '进击的巨人', 'v2': 'true'},
-        token,
-      );
-      final response = await DioFactory.apiDio.get<dynamic>(
-        url,
-        queryParameters: query,
-        options: Options(
-          headers: buildDanmakuRequestHeaders(
-            base: base,
-            appId: '',
-            appSecret: '',
-            path: '/api/v2/search/episodes',
-            userAgent: getRandomUA(),
+    final lines = <String>[];
+    var anyOk = false;
+    var okBase = '';
+
+    for (final base in candidates) {
+      final url = '$base/api/v2/search/episodes';
+      final sw = Stopwatch()..start();
+      try {
+        final response = await DioFactory.apiDio.get<dynamic>(
+          url,
+          queryParameters: mergeDanmakuTokenQuery(
+            {'anime': '进击的巨人', 'v2': 'true'},
+            token,
           ),
-          receiveTimeout: const Duration(seconds: 20),
-          connectTimeout: const Duration(seconds: 10),
-        ),
-      );
-      final data = response.data;
-      final animes = (data is Map && data['animes'] is List)
-          ? (data['animes'] as List)
-          : const <dynamic>[];
-      if (!mounted) return;
-      setState(() {
-        _busy = false;
-        _feedback = animes.isEmpty
-            ? '服务可达，但没有返回番剧结果（可能该服务未启用对应采集源）'
-            : '服务可达 ✅  返回 ${animes.length} 部番剧';
-        _feedbackError = animes.isEmpty;
-      });
-      // 连通性通过就自动落盘：测试成功本身说明这个地址可用，
-      // 不应该再要求用户回去点一次「保存」。
-      if (!_feedbackError) {
-        await _save();
-        if (!mounted) return;
-        setState(() {
-          _feedback = '服务可达 ✅ 返回 ${animes.length} 部番剧，已自动保存';
-        });
+          options: Options(
+            headers: buildDanmakuRequestHeaders(
+              base: base,
+              appId: '',
+              appSecret: '',
+              path: '/api/v2/search/episodes',
+              userAgent: getRandomUA(),
+            ),
+            // 单地址 6 秒：多个地址时总体等待不会太久
+            receiveTimeout: const Duration(seconds: 6),
+            connectTimeout: const Duration(seconds: 6),
+          ),
+        );
+        sw.stop();
+        final data = response.data;
+        final animes = (data is Map && data['animes'] is List)
+            ? (data['animes'] as List)
+            : const <dynamic>[];
+        anyOk = true;
+        okBase = base;
+        lines.add(animes.isEmpty
+            ? '✅ $base  ${sw.elapsedMilliseconds}ms（服务可达，但没返回番剧，可能没启用采集源）'
+            : '✅ $base  ${sw.elapsedMilliseconds}ms（${animes.length} 部番剧）');
+      } on DioException catch (e) {
+        sw.stop();
+        final code = e.response?.statusCode;
+        final reasons = switch (e.type) {
+          DioExceptionType.connectionTimeout => '连接超时（手机到该地址不通）',
+          DioExceptionType.connectionError => '连不上（不在同一网络 / 端口没开 / 被 VPN 排除）',
+          DioExceptionType.receiveTimeout || DioExceptionType.sendTimeout =>
+            '响应超时（连上了但服务太慢）',
+          DioExceptionType.badResponse => code == 401
+              ? 'HTTP 401（需要 token）'
+              : code == 404
+                  ? 'HTTP 404（地址路径不对）'
+                  : 'HTTP $code',
+          DioExceptionType.badCertificate => '证书错误（自建服务请用 http）',
+          DioExceptionType.cancel => '已取消',
+          DioExceptionType.unknown =>
+            '请求失败 ${e.error ?? ''}（常见原因：该地址被 VPN 的分应用代理排除，或 DNS 解析失败）',
+          DioExceptionType.transformTimeout => '解析超时',
+        };
+        lines.add('❌ $base  ${sw.elapsedMilliseconds}ms  $reasons');
+      } catch (e) {
+        sw.stop();
+        lines.add('❌ $base  ${sw.elapsedMilliseconds}ms  $e');
       }
-    } on DioException catch (e) {
-      final serverError = e.response?.headers.value('x-error-message');
-      final body = e.response?.data?.toString() ?? '';
-      final hint = switch (e.type) {
-        DioExceptionType.connectionTimeout ||
-        DioExceptionType.connectionError =>
-          '手机到这台服务器不通：确认手机与电脑在同一 Wi-Fi，且地址端口正确（局域网/Tailscale 地址已自动跳过代理）',
-        DioExceptionType.receiveTimeout ||
-        DioExceptionType.sendTimeout =>
-          '连上了但响应太慢：服务可能正在抓取弹幕，稍后重试',
-        DioExceptionType.badCertificate => '证书校验失败：自建服务请用 http 而不是 https',
-        DioExceptionType.badResponse => (e.response?.statusCode == 401)
-            ? '服务端要求 token：把 danmu_api 的 TOKEN 填到下面的「访问令牌」'
-            : (e.response?.statusCode == 404)
-                ? '路径不存在：确认地址末尾没有多余路径（应形如 http://IP:9321）'
-                : '服务端返回错误，见下面的状态码与响应',
-        _ => null,
-      };
+    }
+
+    if (!mounted) return;
+    setState(() {
+      _busy = false;
+      _feedbackError = !anyOk;
+      _feedback = lines.join('\n');
+    });
+    if (anyOk) {
+      // 有可用的地址就自动保存，不需要用户再点一次
+      final saved = [...candidates];
+      // 把可用的排到最前面，下次请求更快命中
+      saved.remove(okBase);
+      saved.insert(0, okBase);
+      _serverController.text = saved.join('\n');
+      await _save();
       if (!mounted) return;
       setState(() {
-        _busy = false;
-        _feedbackError = true;
-        _feedback = [
-          '连接失败：${e.type.name}',
-          if (e.response?.statusCode != null) 'HTTP ${e.response!.statusCode}',
-          if (serverError != null) '服务端提示：$serverError',
-          if (serverError == null && body.isNotEmpty)
-            '响应：${body.substring(0, body.length > 160 ? 160 : body.length)}',
-          if (hint != null) '可能原因：$hint',
-        ].join('\n');
-      });
-    } catch (e) {
-      if (!mounted) return;
-      setState(() {
-        _busy = false;
-        _feedbackError = true;
-        _feedback = '连接失败：$e';
+        _feedback = '${lines.join('\n')}\n已自动保存（可用地址已排到第一行）';
       });
     }
   }
