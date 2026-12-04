@@ -48,9 +48,10 @@ class _DanmakuServerSettingsPageState extends State<DanmakuServerSettingsPage> {
       _busy = true;
       _feedback = null;
     });
+    final servers = parseDanmakuServerList(_serverController.text);
     await GStorage.putSetting(
       SettingsKeys.danmakuApiServer,
-      normalizeDanmakuServerUrl(_serverController.text),
+      servers.join('\n'),
     );
     await GStorage.putSetting(
       SettingsKeys.danmakuApiToken,
@@ -192,10 +193,13 @@ class _DanmakuServerSettingsPageState extends State<DanmakuServerSettingsPage> {
               const SizedBox(height: 8),
               TextField(
                 controller: _serverController,
-                keyboardType: TextInputType.url,
+                keyboardType: TextInputType.multiline,
+                maxLines: 3,
+                minLines: 1,
                 decoration: const InputDecoration(
                   hintText: 'http://192.168.1.10:9321',
-                  helperText: '留空使用官方弹弹play（需要 AppId / AppSecret）',
+                  helperText: '留空使用官方弹弹play（需要 AppId / AppSecret）。可填多个地址，换行分隔，按顺序尝试（如局域网 + Tailscale）',
+                  helperMaxLines: 3,
                   border: OutlineInputBorder(),
                 ),
               ),

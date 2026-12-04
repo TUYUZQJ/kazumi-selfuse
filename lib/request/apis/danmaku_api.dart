@@ -12,13 +12,40 @@ import 'package:kazumi/services/storage/storage.dart';
 class DanmakuApi {
   static final DanmakuClient _client = DanmakuClient.instance;
 
+  /// 按「设置里填写的顺序」依次尝试所有弹幕服务地址。
+  ///
+  /// 只要有一个成功就返回；全部失败时抛出最后一个错误，便于上层给出具体原因。
+  static Future<dynamic> _getPath(
+    String path, {
+    Map<String, dynamic>? queryParameters,
+  }) async {
+    final candidates = resolveDanmakuApiCandidates();
+    Object? lastError;
+    StackTrace? lastStack;
+    for (final base in candidates) {
+      try {
+        return await _client.get('$base$path', queryParameters: queryParameters);
+      } catch (error, stack) {
+        lastError = error;
+        lastStack = stack;
+        KazumiLogger().w(
+          'Danmaku: $base 请求失败，尝试下一个弹幕服务地址',
+          error: error,
+        );
+      }
+    }
+    Error.throwWithStackTrace(
+      lastError ?? Exception('没有可用的弹幕服务地址'),
+      lastStack ?? StackTrace.current,
+    );
+  }
+
   static Future<int> getDanDanBangumiIDByBgmBangumiID(int bgmBangumiID) async {
     final path = ApiEndpoints.formatUrl(
       ApiEndpoints.dandanAPIInfoByBgmBangumiId,
       [bgmBangumiID],
     );
-    final endPoint = resolveDanmakuApiBase() + path;
-    final jsonData = await _client.get(endPoint);
+    final jsonData = await _getPath(path);
     return DanmakuEpisodeResponse.fromJson(jsonData).bangumiId;
   }
 
@@ -26,18 +53,15 @@ class DanmakuApi {
     int bangumiID,
   ) async {
     final path = ApiEndpoints.dandanAPIInfo + bangumiID.toString();
-    final endPoint = resolveDanmakuApiBase() + path;
-    final jsonData = await _client.get(endPoint);
+    final jsonData = await _getPath(path);
     return DanmakuEpisodeResponse.fromJson(jsonData);
   }
 
   // v2 episode search avoids the anime search's 25-result cap.
   // Fetch full episode lists separately; search results can truncate them.
   static Future<DanmakuSearchResponse> searchAnimes(String title) async {
-    final endPoint =
-        resolveDanmakuApiBase() + ApiEndpoints.dandanAPISearchEpisodes;
-    final jsonData = await _client.get(
-      endPoint,
+    final jsonData = await _getPath(
+      ApiEndpoints.dandanAPISearchEpisodes,
       queryParameters: {'anime': title, 'v2': 'true'},
     );
     return DanmakuSearchResponse.fromJson(jsonData);
@@ -69,14 +93,12 @@ class DanmakuApi {
       );
 
   static Future<List<DanmakuEntry>> _getComments(String episodeID) async {
-    final endPoint =
-        '${resolveDanmakuApiBase()}${ApiEndpoints.dandanAPIComment}$episodeID';
+    final endPointPath = '${ApiEndpoints.dandanAPIComment}$episodeID';
     final conversion = DanmakuChConvert.fromValue(
       GStorage.getSetting(SettingsKeys.danmakuChConvert),
     );
-    KazumiLogger().i('Danmaku: final request URL $endPoint');
-    final jsonData = await _client.get(
-      endPoint,
+    final jsonData = await _getPath(
+      endPointPath,
       queryParameters: {
         'withRelated': 'true',
         'chConvert': conversion.value.toString(),

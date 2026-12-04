@@ -7,7 +7,7 @@ void main() {
       for (final host in [
         'localhost',
         '127.0.0.1',
-        '192.168.1.20',
+        '192.168.1.10',
         '192.168.0.1',
         '10.0.0.5',
         '172.16.3.4',
@@ -21,8 +21,8 @@ void main() {
     test('Tailscale / CGNAT 网段识别为内网', () {
       for (final host in [
         '100.64.0.1',
-        '100.64.28.69',
-        '100.119.183.43',
+        '100.64.1.3',
+        '100.64.1.2',
         '100.127.255.255',
       ]) {
         expect(NetworkConfig.isLanOrLoopbackHost(host), isTrue, reason: host);
@@ -56,11 +56,11 @@ void main() {
     test('shouldBypassProxy 用 host 判断，端口与路径不参与', () {
       const config = NetworkConfig(proxyHost: '127.0.0.1', proxyPort: 7890);
       expect(
-        config.shouldBypassProxy(Uri.parse('http://192.168.1.20:9321/api/v2')),
+        config.shouldBypassProxy(Uri.parse('http://192.168.1.10:9321/api/v2')),
         isTrue,
       );
       expect(
-        config.shouldBypassProxy(Uri.parse('http://100.119.183.43:9321/')),
+        config.shouldBypassProxy(Uri.parse('http://100.64.1.2:9321/')),
         isTrue,
       );
       expect(
@@ -72,7 +72,7 @@ void main() {
     test('内网地址的 proxyForUri 返回 null，公网地址仍走代理', () {
       const config = NetworkConfig(proxyHost: '127.0.0.1', proxyPort: 7890);
       expect(
-        config.proxyForUri(Uri.parse('http://192.168.1.20:9321/x')),
+        config.proxyForUri(Uri.parse('http://192.168.1.10:9321/x')),
         isNull,
       );
       expect(

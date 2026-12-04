@@ -44,6 +44,41 @@ String resolveDanmakuApiBase() {
   return normalized.isEmpty ? officialDanmakuApiServer : normalized;
 }
 
+/// 把设置里的地址拆成多个候选（支持换行、逗号、分号分隔）。
+///
+/// 场景：同一台自建 danmu_api 在家里走局域网、在外面走 Tailscale，
+/// 两个地址只有一个能用。按顺序都试一遍，谁通用谁，比让用户手动改地址可靠。
+List<String> parseDanmakuServerList(String raw) {
+  final parts = raw
+      .split(RegExp(r'[\r\n,;]+'))
+      .map((e) => normalizeDanmakuServerUrl(e))
+      .where((e) => e.isNotEmpty)
+      .toList(growable: false);
+  // 去重，保持顺序
+  final seen = <String>{};
+  final result = <String>[];
+  for (final p in parts) {
+    if (seen.add(p)) result.add(p);
+  }
+  return result;
+}
+
+/// 按优先级返回所有可用的弹幕服务基地址。
+///
+/// 自建地址按用户填写顺序在前，官方地址永远作为最后一个兜底。
+List<String> resolveDanmakuApiCandidates() {
+  final configured = parseDanmakuServerList(
+    GStorage.tryGetSetting(SettingsKeys.danmakuApiServer) ?? '',
+  );
+  if (configured.isEmpty) {
+    return const [officialDanmakuApiServer];
+  }
+  if (configured.contains(officialDanmakuApiServer)) {
+    return configured;
+  }
+  return [...configured, officialDanmakuApiServer];
+}
+
 /// 当前生效的弹幕服务 token（自建服务用，官方服务为空）。
 String resolveDanmakuApiToken() {
   return GStorage.tryGetSetting(SettingsKeys.danmakuApiToken).trim();
