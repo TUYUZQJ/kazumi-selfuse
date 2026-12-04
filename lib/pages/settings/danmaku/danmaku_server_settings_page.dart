@@ -138,6 +138,21 @@ class _DanmakuServerSettingsPageState extends State<DanmakuServerSettingsPage> {
     } on DioException catch (e) {
       final serverError = e.response?.headers.value('x-error-message');
       final body = e.response?.data?.toString() ?? '';
+      final hint = switch (e.type) {
+        DioExceptionType.connectionTimeout ||
+        DioExceptionType.connectionError =>
+          '手机到这台服务器不通：确认手机与电脑在同一 Wi-Fi，且地址端口正确（局域网/Tailscale 地址已自动跳过代理）',
+        DioExceptionType.receiveTimeout ||
+        DioExceptionType.sendTimeout =>
+          '连上了但响应太慢：服务可能正在抓取弹幕，稍后重试',
+        DioExceptionType.badCertificate => '证书校验失败：自建服务请用 http 而不是 https',
+        DioExceptionType.badResponse => (e.response?.statusCode == 401)
+            ? '服务端要求 token：把 danmu_api 的 TOKEN 填到下面的「访问令牌」'
+            : (e.response?.statusCode == 404)
+                ? '路径不存在：确认地址末尾没有多余路径（应形如 http://IP:9321）'
+                : '服务端返回错误，见下面的状态码与响应',
+        _ => null,
+      };
       if (!mounted) return;
       setState(() {
         _busy = false;
@@ -148,6 +163,7 @@ class _DanmakuServerSettingsPageState extends State<DanmakuServerSettingsPage> {
           if (serverError != null) '服务端提示：$serverError',
           if (serverError == null && body.isNotEmpty)
             '响应：${body.substring(0, body.length > 160 ? 160 : body.length)}',
+          if (hint != null) '可能原因：$hint',
         ].join('\n');
       });
     } catch (e) {
