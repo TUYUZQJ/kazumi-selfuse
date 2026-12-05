@@ -18,10 +18,10 @@
 ## 二、门禁（每次改动后必须全绿，否则不要交付）
 
 ```powershell
-$env:PUB_CACHE='F:\cache\pub'
+$env:PUB_CACHE='<CACHE_DIR>\pub'
 $env:PUB_HOSTED_URL='https://pub.flutter-io.cn'
 $env:FLUTTER_STORAGE_BASE_URL='https://storage.flutter-io.cn'
-Set-Location F:\work\Kazumi
+Set-Location <REPO>
 
 # 1. 静态检查 —— 必须 0 error / 0 warning（info 不管）
 flutter analyze --no-pub
@@ -76,18 +76,18 @@ docs/                   按主题的项目文档，见 §六
 
 **AI 代理只负责改代码 + 跑门禁。版本号和发布由人统一做。**
 
-发布流程（`F:\大肥鱼\release.ps1`，9 步流水线）：
+发布流程（`<TOOLS>\release.ps1`，9 步流水线）：
 
 ```
 1 敏感信息门禁（IP/域名/token 扫描）  2 升版本号  3 analyze  4 test
-5 build apk  6 归档 F:\apk  7 生成 update.json  8 写入清单  9 push + GitHub Release
+5 build apk  6 归档 <RELEASE_DIR>  7 生成 update.json  8 写入清单  9 push + GitHub Release
 ```
 
 ```powershell
 # 只本地出包
-F:\大肥鱼\release.ps1 -Version 2.9.5 -Build 20905
+<TOOLS>\release.ps1 -Version 2.9.5 -Build 20905
 # 出包 + 推 GitHub + 建 Release
-F:\大肥鱼\release.ps1 -Version 2.9.5 -Build 20905 -PushGitHub
+<TOOLS>\release.ps1 -Version 2.9.5 -Build 20905 -PushGitHub
 ```
 
 **版本号规则**：`versionName + buildNumber` 同时加一（`2.9.4+20904` → `2.9.5+20905`）。
@@ -98,23 +98,28 @@ F:\大肥鱼\release.ps1 -Version 2.9.5 -Build 20905 -PushGitHub
 
 ---
 
-## 五、这台机器的路径规矩
+## 五、路径规矩
+
+> 下表的 <REPO> / <TOOLS> / <RELEASE_DIR> / <TOOLCHAIN_DIR> / <CACHE_DIR> 是占位符。
+> 本机的真实取值见本地私有手册（不进仓库，避免把机器路径推到公开仓库）。
+
+### 本机取值（占位符 → 实际）
 
 | 用途 | 路径 |
 |---|---|
-| 构建工作区 | `F:\work\Kazumi` |
-| 发布产物 | `F:\apk` |
-| 脚本与文档 | `F:\大肥鱼` |
-| 工具链 | `F:\tools`（`jdk21`、`android-sdk`、`flutter`、`node`） |
-| 缓存 | `F:\cache\{gradle,pub}` |
+| 构建工作区 | `<REPO>` |
+| 发布产物 | `<RELEASE_DIR>` |
+| 脚本与文档 | `<TOOLS>` |
+| 工具链 | `<TOOLCHAIN_DIR>`（`jdk21`、`android-sdk`、`flutter`、`node`） |
+| 缓存 | `<CACHE_DIR>\{gradle,pub}` |
 
 **必须设置的环境变量**（构建前）：
 
 ```powershell
-$env:JAVA_HOME='F:\tools\jdk21\jdk-21.0.12.1+1'
-$env:ANDROID_HOME='F:\tools\android-sdk'
-$env:GRADLE_USER_HOME='F:\cache\gradle'
-$env:PUB_CACHE='F:\cache\pub'
+$env:JAVA_HOME='<TOOLCHAIN_DIR>\jdk21\jdk-21.0.12.1+1'
+$env:ANDROID_HOME='<TOOLCHAIN_DIR>\android-sdk'
+$env:GRADLE_USER_HOME='<CACHE_DIR>\gradle'
+$env:PUB_CACHE='<CACHE_DIR>\pub'
 $env:HTTPS_PROXY='http://127.0.0.1:7890'   # 需要外网时
 ```
 
