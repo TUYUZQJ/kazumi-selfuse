@@ -1,12 +1,12 @@
 {
     "schemaVersion":  1,
-    "versionName":  "2.9.4",
-    "buildNumber":  20904,
+    "versionName":  "2.9.5",
+    "buildNumber":  20905,
     "minSupportedVersion":  "2.4.0+20400",
-    "apkUrl":  "https://github.com/TUYUZQJ/kazumi-selfuse/releases/download/v2.9.4/Kazumi-2.9.4.20904-arm64.apk",
-    "fileSize":  34034003,
-    "sha256":  "9ea8f16f8eb823017a40142494bf1f3e383ef38a6d7dd14b12bd71e7c9781a55",
-    "publishedAt":  "2026-12-04",
-    "changelog":  "1. 弹幕「测试连接」改为逐个地址测试，分别显示每个地址的结果与耗时\n2. 可用的地址自动排到第一行并保存，下次请求直接命中\n3. 每个地址超时缩短到 6 秒，多地址检测不再等很久\n4. 失败原因更具体：不在同一网络 / 被 VPN 分应用代理排除 / DNS 失败 等",
+    "apkUrl":  "https://github.com/TUYUZQJ/kazumi-selfuse/releases/download/v2.9.5/Kazumi-2.9.5.20905-arm64.apk",
+    "fileSize":  34048359,
+    "sha256":  "827770e1f972d33f440d687183558c6bdfe881633fd40bfe835ee713a492bdea",
+    "publishedAt":  "2026-12-06",
+    "changelog":  "1. （请在此填写本次更新内容）",
     "downloadPageUrl":  "./"
 }
