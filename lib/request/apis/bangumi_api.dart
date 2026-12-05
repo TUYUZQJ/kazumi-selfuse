@@ -35,6 +35,17 @@ String formatBangumiCommentError(Object error) {
       }
     }
     final message = error.message.trim();
+    // 超时/连不上：这三种评论域名都试过仍失败，说明当前网络到 Bangumi 不通。
+    // 国内部分运营商会对 bgm.tv 做 SNI 干扰，用代理能立刻解决，所以把做法写进提示里。
+    final isUnreachable = error.type == NetworkExceptionType.connectionTimeout ||
+        error.type == NetworkExceptionType.receiveTimeout ||
+        error.type == NetworkExceptionType.connectionError;
+    if (isUnreachable) {
+      final base = message.isEmpty ? 'Bangumi 评论服务连接超时。' : message;
+      return '$base\n已在 next.bgm.tv / api.bgm.tv / 镜像 三个域名上重试。'
+          '若番剧信息与弹幕正常、只有评论失败，多半是当前网络到 Bangumi 被干扰：'
+          '可到「设置 → 网络 → 代理」填本机代理（如 http://127.0.0.1:7890）后重试。';
+    }
     if (message.isNotEmpty) {
       return message;
     }

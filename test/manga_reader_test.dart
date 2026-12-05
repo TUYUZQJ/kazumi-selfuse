@@ -1378,17 +1378,20 @@ void main() {
           ),
         );
         await tester.pump();
-        await _pumpUntilCondition(
-          tester,
-          () => mangaLibraryController.hasScannedOnce,
-        );
         await tester.pumpAndSettle();
 
         expect(find.text('Jellyfin'), findsOneWidget);
         expect(find.text('本地文件'), findsOneWidget);
         expect(find.text('本地漫画'), findsOneWidget);
+        // 懒加载：未切换到本地漫画分段前不应提前触发扫描
+        expect(mangaLibraryController.hasScannedOnce, isFalse);
 
         await tester.tap(find.text('本地漫画'));
+        await tester.pump();
+        await _pumpUntilCondition(
+          tester,
+          () => mangaLibraryController.hasScannedOnce,
+        );
         await tester.pumpAndSettle();
 
         expect(tabState.segment, MediaLibrarySegment.manga);

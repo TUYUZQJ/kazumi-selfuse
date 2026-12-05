@@ -70,8 +70,8 @@ void main() {
   });
 
   group('探测超时常量', () {
-    test('常规 6 秒、兜底 15 秒', () {
-      expect(jellyfinProbeTimeout, const Duration(seconds: 6));
+    test('常规 3 秒、兜底 15 秒', () {
+      expect(jellyfinProbeTimeout, const Duration(seconds: 3));
       expect(jellyfinSlowProbeTimeout, const Duration(seconds: 15));
     });
   });

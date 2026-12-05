@@ -1,0 +1,179 @@
+# AGENTS.md — Kazumi 自用 Fork 的项目宪法
+
+> 任何 AI 代理（agy / Claude Code / Codex / DSH 子代理）进入本仓库，**先读这个文件，再读 `docs/HANDOVER.md`**。
+> 这里写的是硬约束和门禁；具体功能背景在 `docs/` 下按主题拆分的 20+ 份文档里。
+
+---
+
+## 一、这是什么项目
+
+上游 [Predidit/Kazumi](https://github.com/Predidit/Kazumi) 的个人自用 fork（Flutter 3.50.1）。
+基线提交 `66caffa`，在其之上叠加了自建服务接入、播放体验改造、界面可选特性等。
+
+**唯一 remote**：`https://github.com/Predidit/Kazumi.git`（上游）。
+我们自己的发布走 `TUYUZQJ/kazumi-selfuse`（public，默认分支 `main`），**不是 git remote**，由 `release.ps1` 直接推。
+
+---
+
+## 二、门禁（每次改动后必须全绿，否则不要交付）
+
+```powershell
+$env:PUB_CACHE='F:\cache\pub'
+$env:PUB_HOSTED_URL='https://pub.flutter-io.cn'
+$env:FLUTTER_STORAGE_BASE_URL='https://storage.flutter-io.cn'
+Set-Location F:\work\Kazumi
+
+# 1. 静态检查 —— 必须 0 error / 0 warning（info 不管）
+flutter analyze --no-pub
+
+# 2. 全量测试 —— 必须 0 failed（当前基线 663 条）
+flutter test
+```
+
+**两个坑，务必注意：**
+
+1. `flutter analyze` 只要有任何 info 就 **exit code 1**，所以**不能看退出码**，要数输出行：
+   ```powershell
+   $o = flutter analyze --no-pub 2>&1
+   ($o | Select-String '^\s+error\s+-').Count      # 必须 0
+   ($o | Select-String '^\s+warning\s+-').Count    # 必须 0
+   ```
+2. PowerShell 里给 Dart 源文件写中文，**不要用** `Set-Content -Encoding utf8`（PS5.1 会加 BOM + 可能乱码）。
+   用 `[IO.File]::WriteAllText($path, $text, (New-Object Text.UTF8Encoding($false)))`，或直接用编辑器工具写入。
+
+---
+
+## 三、目录职责（改哪里、别碰哪里）
+
+```
+lib/
+├── pages/
+│   ├── library/        媒体库（Jellyfin / 本地 / 漫画 / 漫画服务器 / NeoSekai 五段）
+│   ├── player/         播放器（手势、HUD、字幕、音轨）
+│   ├── settings/       全部设置页（含全局搜索）
+│   ├── manga/          漫画阅读器
+│   └── neosekai/       NeoSekai 内容源
+├── services/
+│   ├── jellyfin/       Jellyfin 客户端与探测
+│   ├── manga_*/        漫画扫描/仓库/归档
+│   ├── neosekai/       NeoSekai API
+│   ├── storage/        GStorage（Hive）、SettingsKeys
+│   ├── update/         自建自动更新
+│   └── perf/           性能工具（JSON 解码池等）
+├── modules/jellyfin/   Jellyfin 数据模型
+├── request/           网络层（含 third_party/ech_http vendor、代理旁路）
+└── bean/settings/     设置页骨架组件
+test/                   测试（当前 663 条）
+docs/                   按主题的项目文档，见 §六
+```
+
+**跨模块改动的纪律**：动一个功能只碰它的目录 + 它的测试。要动共享文件（`settings_keys.dart`、
+`media_library_page.dart`、`player_gesture_policy.dart`）时，在报告里单列一行说明为什么必须动。
+
+---
+
+## 四、版本与发布（代理不许碰）
+
+**AI 代理只负责改代码 + 跑门禁。版本号和发布由人统一做。**
+
+发布流程（`F:\大肥鱼\release.ps1`，9 步流水线）：
+
+```
+1 敏感信息门禁（IP/域名/token 扫描）  2 升版本号  3 analyze  4 test
+5 build apk  6 归档 F:\apk  7 生成 update.json  8 写入清单  9 push + GitHub Release
+```
+
+```powershell
+# 只本地出包
+F:\大肥鱼\release.ps1 -Version 2.9.5 -Build 20905
+# 出包 + 推 GitHub + 建 Release
+F:\大肥鱼\release.ps1 -Version 2.9.5 -Build 20905 -PushGitHub
+```
+
+**版本号规则**：`versionName + buildNumber` 同时加一（`2.9.4+20904` → `2.9.5+20905`）。
+**手机端靠 buildNumber 判断有没有新版，只改 versionName 收不到更新。**
+
+**敏感信息门禁的坑**：`sanitize_repo.ps1` 会扫真实 IP / 域名 / token。
+测试代码里如果要写 IP，用 `192.168.1.10` / `100.64.1.2` 这类通用值，**不要写真实内网 IP**（会被门禁拦下）。
+
+---
+
+## 五、这台机器的路径规矩
+
+| 用途 | 路径 |
+|---|---|
+| 构建工作区 | `F:\work\Kazumi` |
+| 发布产物 | `F:\apk` |
+| 脚本与文档 | `F:\大肥鱼` |
+| 工具链 | `F:\tools`（`jdk21`、`android-sdk`、`flutter`、`node`） |
+| 缓存 | `F:\cache\{gradle,pub}` |
+
+**必须设置的环境变量**（构建前）：
+
+```powershell
+$env:JAVA_HOME='F:\tools\jdk21\jdk-21.0.12.1+1'
+$env:ANDROID_HOME='F:\tools\android-sdk'
+$env:GRADLE_USER_HOME='F:\cache\gradle'
+$env:PUB_CACHE='F:\cache\pub'
+$env:HTTPS_PROXY='http://127.0.0.1:7890'   # 需要外网时
+```
+
+---
+
+## 六、文档索引（先读相关的，再动手）
+
+| 主题 | 文档 |
+|---|---|
+| 交接总览、发布记录、回滚 | `docs/HANDOVER.md` |
+| 播放器手势（**双击/双指的设计意图**） | `docs/PLAYER_GESTURES.md` |
+| 播放体验（字幕、音轨、解码、记忆） | `docs/PLAYBACK_MEMORY.md`、`docs/LOCAL_PLAYBACK.md` |
+| Jellyfin 集成与探测 | `docs/JELLYFIN_INTEGRATION.md` |
+| 媒体库页与导航 | `docs/NAV_AND_LIBRARY.md`、`docs/H5_LIBRARY_JELLYFIN_VIEW_PATCH.md` |
+| 漫画阅读器 / 漫画服务器 | `docs/MANGA_READER.md`、`docs/MANGA_SERVERS.md` |
+| NeoSekai 内容源 | `docs/NEOSEKAI_SOURCE.md` |
+| 自建自动更新 | `docs/AUTO_UPDATE.md` |
+| 设置页全局搜索 | `docs/SETTINGS_SEARCH.md` |
+| 上游 PR 移植 | `docs/UPSTREAM_FEATURES.md`、`docs/UPSTREAM_SEARCH_ALIGNMENT.md` |
+| 界面审计与布局调优 | `docs/UI_AUDIT.md`、`docs/LAYOUT_TUNING.md` |
+| 性能调研与 P0 | `docs/PERF_RESEARCH.md` |
+| 弹幕凭据、评论修复 | `docs/DANDAN_CREDENTIALS.md`、`docs/BANGUMI_COMMENTS_FIX.md` |
+| 测试约定 | `docs/TESTING.md` |
+
+**改功能前先在 docs 里搜一下**——很多"新需求"其实之前已经设计过、或者踩过坑（双击中间区域被 seek 吃掉就是典型例子）。
+
+---
+
+## 七、代码风格
+
+- 中文注释；变量/函数英文
+- 状态管理：MobX（`@observable`）+ `ChangeNotifier` 混用，已有代码怎么写的就跟着
+- 路由：`flutter_modular`；子路由用相对注册，跳转用 `pushNamed` 绝对路径
+- 设置项：一律走 `SettingsKeys` + `GStorage`，**不要散落 `SharedPreferences`**
+- 新增设置项要考虑：是否进 `SettingsKeys.all`（进了就会被跨设备备份带走，本地缓存类不要进）
+
+---
+
+## 八、已知坑（踩过的）
+
+| 坑 | 表现 | 解法 |
+|---|---|---|
+| `flutter analyze` 退出码 | 有 info 就 exit 1 | 数输出行，不看退出码 |
+| `$ErrorActionPreference='Stop'` + 原生命令 stderr | 误报"analyze 失败" | 改 `Continue` |
+| PS5.1 `Set-Content -Encoding utf8` | 中文源文件被加 BOM / 乱码 | `[IO.File]::WriteAllText` + `UTF8Encoding($false)` |
+| `$args` 是自动变量 | `curl.exe @args` 静默失败 | 改名 `$curlArgs` |
+| 敏感信息门禁 | 发布被拦，提示 IP | 测试里的 IP 用 `192.168.1.10` 这类通用值 |
+| Jellyfin 探测慢链路 | LAN 快速 `connectionRefused` 会跳过 15s 慢重试 | 见 `jellyfin_probe.dart` 的兜底条件 |
+| 双击中间区域 | 被 `doubleTapSeek` 的 seek 分支吃掉，播放/暂停失效 | 策略层要先判中间区域 |
+| `IndexedStack` 全量构建 | 打开媒体库同时 init 5 个重页面 | 用 `_visitedSegments` 懒加载（见 `media_library_page.dart`） |
+
+---
+
+## 九、给 AI 代理的工作要求
+
+1. **先读文档再动手**：本文件 → 相关 `docs/*.md` → 涉及的源码
+2. **方案自己定**：不要问"你想怎么做"，直接给最合适的做法并在报告里说明依据
+3. **小步改**：一次任务只解决一件事；顺手发现的问题记进报告，别顺手改
+4. **必跑门禁**：改了代码就跑 analyze + test，**贴原始输出**
+5. **不许碰**：`pubspec.yaml` 版本号、`release.ps1`、`.github/`、发布产物
+6. **报告格式**：根因（贴关键代码行）→ 改了什么+为什么 → analyze/test 输出 → 行为变化一句话
+7. **发现是别人的改动造成的回归**，直接指出，不要悄悄绕过

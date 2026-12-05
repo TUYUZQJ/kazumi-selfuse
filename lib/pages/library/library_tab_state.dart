@@ -1,7 +1,9 @@
+import 'dart:async';
 import 'dart:math' as math;
 
 import 'package:flutter/foundation.dart';
 import 'package:kazumi/modules/jellyfin/jellyfin_models.dart';
+import 'package:kazumi/services/storage/storage.dart';
 import 'package:path/path.dart' as p;
 
 enum MediaLibrarySegment {
@@ -112,13 +114,61 @@ String? extractLocalVideoFormatBadge(String? filePath, String title) {
 
 /// Lightweight tab-scoped state that survives bottom-tab switches inside `/tab`.
 class MediaLibraryTabState extends ChangeNotifier {
+  static const Duration jellyfinWarmFreshnessTtl = Duration(seconds: 30);
+
   MediaLibrarySegment _segment = MediaLibrarySegment.jellyfin;
   List<JellyfinLibraryGroup> _cachedGroups = const <JellyfinLibraryGroup>[];
   String? _selectedViewId;
+  bool _hydratedFromDisk = false;
+  DateTime? _lastSyncedAt;
+  int? _lastSyncedProgressRevision;
 
   MediaLibrarySegment get segment => _segment;
   List<JellyfinLibraryGroup> get cachedGroups => _cachedGroups;
   String? get selectedViewId => _selectedViewId;
+
+  /// 当前内存缓存是否来自冷启动磁盘快照（尚未在本会话被真实网络数据覆盖）。
+  bool get isJellyfinCacheFromDisk => _hydratedFromDisk;
+
+  /// 判断本会话内存缓存是否足够新鲜，用于切走再切回底部标签时避免无意义重复拉取。
+  bool isJellyfinCacheFresh({
+    required int progressRevision,
+    DateTime? now,
+    Duration ttl = jellyfinWarmFreshnessTtl,
+  }) {
+    if (_cachedGroups.isEmpty || _hydratedFromDisk) {
+      return false;
+    }
+    final syncedAt = _lastSyncedAt;
+    if (syncedAt == null || _lastSyncedProgressRevision != progressRevision) {
+      return false;
+    }
+    final elapsed = (now ?? DateTime.now()).difference(syncedAt);
+    return !elapsed.isNegative && elapsed < ttl;
+  }
+
+  /// 冷启动时若内存缓存为空，同步从 Hive 恢复紧凑快照，让首屏 300ms 内先出海报墙。
+  bool hydrateJellyfinCacheIfNeeded(JellyfinConfig config, {DateTime? now}) {
+    if (_cachedGroups.isNotEmpty) {
+      return true;
+    }
+    if (!config.isConfigured || !GStorage.isSettingReady) {
+      return false;
+    }
+    final raw = GStorage.tryGetSetting(SettingsKeys.jellyfinLibraryCache);
+    final snapshot = JellyfinLibraryCacheSnapshot.tryDecode(
+      raw,
+      expectedScope: JellyfinLibraryCacheSnapshot.buildScope(config),
+      now: now,
+    );
+    if (snapshot == null) {
+      return false;
+    }
+    _cachedGroups = snapshot.groups;
+    _selectedViewId = snapshot.selectedViewId;
+    _hydratedFromDisk = true;
+    return true;
+  }
 
   void selectSegment(MediaLibrarySegment value) {
     if (_segment == value) return;
@@ -129,13 +179,60 @@ class MediaLibraryTabState extends ChangeNotifier {
   void updateJellyfinCache({
     required List<JellyfinLibraryGroup> groups,
     required String? selectedViewId,
+    JellyfinConfig? persistForConfig,
+    int? progressRevision,
+    DateTime? syncedAt,
   }) {
     _cachedGroups = List<JellyfinLibraryGroup>.unmodifiable(groups);
     _selectedViewId = selectedViewId;
+    if (persistForConfig != null) {
+      _hydratedFromDisk = false;
+      _lastSyncedAt = syncedAt ?? DateTime.now();
+      _lastSyncedProgressRevision = progressRevision;
+      if (GStorage.isSettingReady) {
+        if (groups.isEmpty || !persistForConfig.isConfigured) {
+          if (GStorage.tryGetSetting(
+            SettingsKeys.jellyfinLibraryCache,
+          ).isNotEmpty) {
+            unawaited(
+              GStorage.putSetting(
+                SettingsKeys.jellyfinLibraryCache,
+                '',
+              ).catchError((_) {}),
+            );
+          }
+        } else {
+          final snapshot = JellyfinLibraryCacheSnapshot(
+            scope: JellyfinLibraryCacheSnapshot.buildScope(persistForConfig),
+            savedAtMs: _lastSyncedAt!.millisecondsSinceEpoch,
+            selectedViewId: selectedViewId,
+            groups: _cachedGroups,
+          );
+          unawaited(
+            GStorage.putSetting(
+              SettingsKeys.jellyfinLibraryCache,
+              snapshot.encode(),
+            ).catchError((_) {}),
+          );
+        }
+      }
+    }
   }
 
-  void clearJellyfinCache() {
+  void clearJellyfinCache({bool clearPersisted = false}) {
     _cachedGroups = const <JellyfinLibraryGroup>[];
     _selectedViewId = null;
+    _hydratedFromDisk = false;
+    _lastSyncedAt = null;
+    _lastSyncedProgressRevision = null;
+    if (clearPersisted &&
+        GStorage.isSettingReady &&
+        GStorage.tryGetSetting(SettingsKeys.jellyfinLibraryCache).isNotEmpty) {
+      unawaited(
+        GStorage.putSetting(SettingsKeys.jellyfinLibraryCache, '').catchError(
+          (_) {},
+        ),
+      );
+    }
   }
 }

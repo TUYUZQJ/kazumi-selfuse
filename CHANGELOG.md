@@ -1,0 +1,144 @@
+# CHANGELOG
+
+Kazumi 自用 fork 的版本记录。上游基线见 `docs/HANDOVER.md` §6.1。
+详细设计背景见 `docs/` 下各主题文档；本文件只记「哪个版本改了什么」，供快速回看与回滚。
+
+---
+
+## [未发布]
+
+### 修复
+- **播放器：双击暂停/播放失效** —— `resolveDoubleTapAction` 在 `doubleTapSeek` 开启（触屏）时把画面**中间区域**也
+  判成 seek 动作，导致「双击中间 = 播放/暂停」分支永远走不到。
+  现在中间区域固定回到播放/暂停，左右侧区仍按设置快进/快退。
+  （`lib/pages/player/player_gesture_policy.dart`、`player_gesture_detector.dart`、`player_item.dart`）
+
+### 性能
+- **媒体库首屏**（用户反馈「打开 Jellyfin 界面要等好一会」）
+  - 分段懒加载：`IndexedStack` 只构建访问过的分段，其余 `SizedBox.shrink()`
+    （原来首次打开会同时 init Jellyfin 探测、漫画扫描、NeoSekai 拉取等 5 个重页面）
+  - 拆分重建范围：主体 `_bodyListenable` 与 AppBar `_headerListenable` 分离，
+    避免后台 `notifyListeners()` 级联重算分段栏 `TextPainter`
+  - Jellyfin 分组**紧凑持久化**（`SettingsKeys.jellyfinLibraryCache`）：冷启动直接从 Hive 恢复海报墙，
+    命中则首帧直出内容 + 后台静默刷新；未命中则首帧出骨架屏（不白屏）
+  - 30 秒会话内热切保鲜窗口：切走再切回不重复拉取
+  - `probeAndSelectServer` 加 60 秒 TTL + 并发去重；单地址+已有会话时跳过 `/System/Info/Public` 串行探测
+  - 首屏探测超时 6s → 3s；修复「LAN 快速 connectionRefused 会跳过 15s 慢重试」的兜底缺陷
+  - 新增 `test/media_library_perf_test.dart`
+
+---
+
+## [2.9.4+20904] — 2026-12-04
+
+### 性能（P0 批次）
+- JSON 解码池（`lib/request/core/json_decode_pool.dart`）：大响应体解析移出主 isolate 争用点
+- 性能工具与调研：`lib/services/perf/*`、`docs/PERF_RESEARCH.md`
+
+### 修复
+- H5 媒体库 Jellyfin 视图补丁（`docs/H5_LIBRARY_JELLYFIN_VIEW_PATCH.md`）
+- UI 审计问题批量修复（`docs/UI_AUDIT.md`）
+
+---
+
+## [2.9.0 – 2.9.3] — 2026-12-04
+
+版本号快速递增，主要是性能 P0 的分步合入与回归修复。每次发布都跑完整门禁 + 生成 `update.json`。
+逐条细节见 `docs/HANDOVER.md` §五「完整发布记录」。
+
+---
+
+## [2.8.0+20800] — 2026-12-04
+
+### 新增
+- **音量增强四档**（设置项）
+
+### 性能
+- 播放卡顿治理：`cache-secs` 36000 → 90s，`demuxer-max-bytes` 1500MB → 256MB
+
+---
+
+## [2.7.2+20702] — 2026-12-04
+
+### 修复
+- 「弹幕服务地址」页 `Route not found`（子路由注册问题）
+
+---
+
+## [2.7.1+20701] — 2026-12-04
+
+### 改进
+- Jellyfin **局域网优先**：不再优先使用慢速 Tailscale 缓存地址；
+  LAN / 回环 / CGNAT（100.64/10）/ `.ts.net` 强制 `DIRECT` 旁路代理
+
+---
+
+## [2.7.0+20700] — 2026-12-04
+
+### 新增
+- 弹幕服务地址可配置（多地址候选 + 逐个测速 + 官方兜底）
+
+### 修复
+- NeoSekai 返回后底栏失灵
+- Jellyfin 超时放宽（慢链路）
+
+---
+
+## [2.6.1+20601] — 2026-12-03
+
+### 新增
+- **双击快进/快退**（左右侧区分区，步长 5/10/15/30s 可调）
+- **双指点击截图**
+- **设置页全局搜索**（`docs/SETTINGS_SEARCH.md`）
+
+---
+
+## [2.6.0+20600] — 2026-12-03
+
+### 新增
+- **NeoSekai 内容源**：漫画 / 小说 / 音声，接入全局搜索（`docs/NEOSEKAI_SOURCE.md`）
+
+---
+
+## [2.5.0+20500] — 2026-12-03
+
+### 新增
+- **Komga / Kavita 漫画服务器**：多地址探测、自签证书开关、书架/系列/阅读进度同步
+  （`docs/MANGA_SERVERS.md`）
+
+---
+
+## [2.4.9+20409] — 2026-12-03
+
+### 新增
+- **本地漫画阅读器**：文件夹 / CBZ 扫描、三种阅读模式、±3 页预加载（`docs/MANGA_READER.md`）
+
+---
+
+## [2.4.8+20408] — 2026-12-03
+
+### 新增
+- **自建自动更新**：自托管 `update.json` 清单 + APK 断点续传 + SHA256 校验 + 系统安装器
+  （`docs/AUTO_UPDATE.md`）
+
+---
+
+## v2 – v10（2026-12-02 ~ 12-03，内部迭代，未正式版本号）
+
+| 序 | 内容 |
+|---|---|
+| v2 | 布局调优、性能清理 |
+| v3 | 搜索镜像修复（第一次方向错了，v7 重做） |
+| v4 | 底部导航加「媒体库」Tab + 拖拽排序 |
+| v5 | 播放体验：字幕贴底记忆、音轨记忆、解码切换 |
+| v6 | 音轨「原声优先」自动选择 |
+| v7 | 搜索对齐上游 PR #2775（免签名镜像降级） |
+| v8 | 5 个可选界面特性（新首页 / 胶囊标题栏 / 精简 HUD / 波浪进度条 / 沉浸栏） |
+| v9 | 独立审查后修复 3 个阻断缺陷（HUD 热切崩溃、进度条空转、导航死锁） |
+| v10 | 起播预缓冲 + 备份恢复 + 弹幕源记忆 |
+
+---
+
+## 回滚
+
+发布产物全部在 `F:\apk`，格式 `Kazumi-<versionName>+<buildNumber>-arm64.apk`，
+SHA256 记录沿用 `docs/HANDOVER.md` §五。回滚 = 装回旧 APK + 把 `update.json` 指回旧版本。

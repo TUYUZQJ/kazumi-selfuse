@@ -140,8 +140,103 @@ void main() {
   });
 
   group('JellyfinEndpointProber', () {
-    test('uses 6-second default probe timeout', () {
-      expect(jellyfinProbeTimeout, const Duration(seconds: 6));
+    test('uses 3-second default probe timeout', () {
+      expect(jellyfinProbeTimeout, const Duration(seconds: 3));
+    });
+
+    test('triggers slow retry for timed-out candidate even when LAN refuses fast', () async {
+      const lanUrl = 'http://192.168.0.2:8096';
+      const tsUrl = 'http://100.64.1.2:8096';
+      final attempts = <String, List<Duration>>{};
+
+      final prober = JellyfinEndpointProber(
+        probeOverride: (url, {required timeout, cancelToken}) async {
+          attempts.putIfAbsent(url, () => <Duration>[]).add(timeout);
+          if (url == lanUrl) {
+            return const JellyfinEndpointProbeResult(
+              url: lanUrl,
+              status: JellyfinEndpointStatus.connectionRefused,
+              reason: '拒绝连接',
+            );
+          }
+          if (timeout == jellyfinProbeTimeout) {
+            return const JellyfinEndpointProbeResult(
+              url: tsUrl,
+              status: JellyfinEndpointStatus.timeout,
+              reason: '超时',
+            );
+          }
+          return const JellyfinEndpointProbeResult(
+            url: tsUrl,
+            status: JellyfinEndpointStatus.reachable,
+            statusCode: 200,
+            reason: '可连接',
+          );
+        },
+      );
+
+      final report = await prober.probeCandidates(
+        const <String>[lanUrl, tsUrl],
+        useCacheFirst: false,
+        waitForAll: false,
+      );
+      expect(report.selectedUrl, tsUrl);
+      expect(attempts[lanUrl], <Duration>[jellyfinProbeTimeout]);
+      expect(attempts[tsUrl], <Duration>[
+        jellyfinProbeTimeout,
+        jellyfinSlowProbeTimeout,
+      ]);
+      expect(report.resultFor(lanUrl)?.status, JellyfinEndpointStatus.connectionRefused);
+      expect(report.resultFor(tsUrl)?.status, JellyfinEndpointStatus.reachable);
+    });
+
+    test('slow retry selects first reachable candidate without waiting for dead LAN', () async {
+      const lanUrl = 'http://192.168.0.2:8096';
+      const tsUrl = 'http://100.64.1.2:8096';
+      var lanSlowCancelled = false;
+
+      final prober = JellyfinEndpointProber(
+        probeOverride: (url, {required timeout, cancelToken}) async {
+          if (timeout == jellyfinProbeTimeout) {
+            return JellyfinEndpointProbeResult(
+              url: url,
+              status: JellyfinEndpointStatus.timeout,
+              reason: '超时',
+            );
+          }
+          if (url == lanUrl) {
+            final completer = Completer<JellyfinEndpointProbeResult>();
+            cancelToken?.whenCancel.then((_) {
+              lanSlowCancelled = true;
+              if (!completer.isCompleted) {
+                completer.complete(
+                  const JellyfinEndpointProbeResult(
+                    url: lanUrl,
+                    status: JellyfinEndpointStatus.unknownError,
+                    reason: '已取消',
+                  ),
+                );
+              }
+            });
+            return completer.future;
+          }
+          await Future<void>.delayed(const Duration(milliseconds: 20));
+          return const JellyfinEndpointProbeResult(
+            url: tsUrl,
+            status: JellyfinEndpointStatus.reachable,
+            statusCode: 200,
+            reason: '可连接',
+          );
+        },
+      );
+
+      final report = await prober.probeCandidates(
+        const <String>[lanUrl, tsUrl],
+        useCacheFirst: false,
+        waitForAll: false,
+      );
+      expect(report.selectedUrl, tsUrl);
+      expect(lanSlowCancelled, isTrue);
     });
 
     test('selects highest-priority reachable candidate even if slower', () async {

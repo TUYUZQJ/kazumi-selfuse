@@ -60,6 +60,9 @@ class _MediaLibraryPageState extends State<MediaLibraryPage> {
   MangaServerService? _ownedMangaServerService;
   NeoSekaiService? _ownedNeoSekaiService;
   late Listenable _headerListenable;
+  late Listenable _bodyListenable;
+  // 懒加载：只有访问过的分段才真正构建（媒体库首开曾一次性 init 5 个重页面）
+  final Set<MediaLibrarySegment> _visitedSegments = <MediaLibrarySegment>{};
   bool _jellyfinLoading = false;
   bool _localBusy = false;
   bool _mangaBusy = false;
@@ -98,6 +101,18 @@ class _MediaLibraryPageState extends State<MediaLibraryPage> {
   void initState() {
     super.initState();
     _headerListenable = _buildHeaderListenable();
+    _bodyListenable = _buildBodyListenable();
+    // 立即登记当前初始分段，避免首次打开媒体库时 IndexedStack 命中 SizedBox.shrink() 白屏。
+    _visitedSegments.add(_resolveActiveSegment());
+  }
+
+  MediaLibrarySegment _resolveActiveSegment() {
+    final neosekaiEnabled = _neosekaiService.enabled;
+    final rawSegment = widget.tabState.segment;
+    if (!neosekaiEnabled && rawSegment == MediaLibrarySegment.neosekai) {
+      return MediaLibrarySegment.jellyfin;
+    }
+    return rawSegment;
   }
 
   @override
@@ -124,6 +139,7 @@ class _MediaLibraryPageState extends State<MediaLibraryPage> {
         oldWidget.mangaServerService != widget.mangaServerService ||
         oldWidget.neosekaiService != widget.neosekaiService) {
       _headerListenable = _buildHeaderListenable();
+      _bodyListenable = _buildBodyListenable();
     }
   }
 
@@ -141,6 +157,13 @@ class _MediaLibraryPageState extends State<MediaLibraryPage> {
         widget.localHistoryController,
         _mangaController,
         _mangaServerService,
+        _neosekaiService,
+      ]);
+
+  /// 主体仅关心分段切换与 NeoSekai 开关，避免服务状态变更（如 Jellyfin 探测/漫画扫描进度）
+  /// 级联重建整个媒体库主体与分段按钮。
+  Listenable _buildBodyListenable() => Listenable.merge([
+        widget.tabState,
         _neosekaiService,
       ]);
 
@@ -169,28 +192,105 @@ class _MediaLibraryPageState extends State<MediaLibraryPage> {
     setState(() => _neosekaiLoading = loading);
   }
 
+  List<Widget> _buildAppBarActions(
+    MediaLibrarySegment segment, {
+    required bool neosekaiEnabled,
+  }) {
+    final isJellyfin = segment == MediaLibrarySegment.jellyfin;
+    final isLocal = segment == MediaLibrarySegment.local;
+    final isManga = segment == MediaLibrarySegment.manga;
+    final isMangaServer = segment == MediaLibrarySegment.mangaServer;
+    final isNeoSekai = segment == MediaLibrarySegment.neosekai;
+    final isJellyfinConfigured = widget.jellyfinService.isConfigured;
+    final hasLocalItems = widget.localHistoryController.items.isNotEmpty;
+    final hasMangaSources = _mangaController.totalSourceCount > 0;
+    final hasMangaServers = _mangaServerService.hasServers;
+
+    return <Widget>[
+      if (isJellyfin) ...[
+        if (isJellyfinConfigured)
+          IconButton(
+            tooltip: '刷新媒体库',
+            icon: const Icon(Icons.refresh_rounded),
+            onPressed: _jellyfinLoading
+                ? null
+                : () => _jellyfinKey.currentState?.refresh(force: true),
+          ),
+        IconButton(
+          tooltip: 'Jellyfin 设置',
+          icon: const Icon(Icons.settings_outlined),
+          onPressed: () => _jellyfinKey.currentState?.openSettings(),
+        ),
+      ] else if (isLocal && hasLocalItems)
+        IconButton(
+          tooltip: '清空记录',
+          icon: const Icon(Icons.delete_sweep_outlined),
+          onPressed: _localBusy
+              ? null
+              : () => _localKey.currentState?.confirmClearAll(),
+        )
+      else if (isManga) ...[
+        if (hasMangaSources)
+          IconButton(
+            tooltip: '重新扫描漫画',
+            icon: const Icon(Icons.refresh_rounded),
+            onPressed: _mangaBusy || _mangaController.isScanning
+                ? null
+                : () => _mangaKey.currentState?.refresh(),
+          ),
+        IconButton(
+          tooltip: '管理漫画来源',
+          icon: const Icon(Icons.folder_copy_outlined),
+          onPressed: _mangaBusy
+              ? null
+              : () => _mangaKey.currentState?.openSourceManager(),
+        ),
+      ] else if (isMangaServer) ...[
+        if (hasMangaServers)
+          IconButton(
+            tooltip: '刷新远程书库',
+            icon: const Icon(Icons.refresh_rounded),
+            onPressed: _mangaServerLoading
+                ? null
+                : () => _mangaServerKey.currentState?.refresh(force: true),
+          ),
+        IconButton(
+          tooltip: '漫画服务器设置',
+          icon: const Icon(Icons.settings_outlined),
+          onPressed: () => _mangaServerKey.currentState?.openSettings(),
+        ),
+      ] else if (isNeoSekai) ...[
+        if (neosekaiEnabled)
+          IconButton(
+            tooltip: '刷新 NeoSekai',
+            icon: const Icon(Icons.refresh_rounded),
+            onPressed: _neosekaiLoading
+                ? null
+                : () => _neosekaiKey.currentState?.refresh(force: true),
+          ),
+        IconButton(
+          tooltip: 'NeoSekai 源设置',
+          icon: const Icon(Icons.settings_outlined),
+          onPressed: () => _neosekaiKey.currentState?.openSettings(),
+        ),
+      ],
+    ];
+  }
+
   @override
   Widget build(BuildContext context) {
     final isCovered = RouteVisibility.isCoveredOf(context);
 
     return ListenableBuilder(
-      listenable: _headerListenable,
+      listenable: _bodyListenable,
       builder: (context, _) {
         final neosekaiEnabled = _neosekaiService.enabled;
-        final rawSegment = widget.tabState.segment;
-        final segment = !neosekaiEnabled &&
-                rawSegment == MediaLibrarySegment.neosekai
-            ? MediaLibrarySegment.jellyfin
-            : rawSegment;
+        final segment = _resolveActiveSegment();
+        // 兜底登记当前分段（覆盖首次构建、程序化 selectSegment 及 NeoSekai 关闭回退）。
+        _visitedSegments.add(segment);
         final isJellyfin = segment == MediaLibrarySegment.jellyfin;
-        final isLocal = segment == MediaLibrarySegment.local;
-        final isManga = segment == MediaLibrarySegment.manga;
         final isMangaServer = segment == MediaLibrarySegment.mangaServer;
         final isNeoSekai = segment == MediaLibrarySegment.neosekai;
-        final isJellyfinConfigured = widget.jellyfinService.isConfigured;
-        final hasLocalItems = widget.localHistoryController.items.isNotEmpty;
-        final hasMangaSources = _mangaController.totalSourceCount > 0;
-        final hasMangaServers = _mangaServerService.hasServers;
         final title = Text(
           '媒体库',
           style: Theme.of(context)
@@ -199,73 +299,16 @@ class _MediaLibraryPageState extends State<MediaLibraryPage> {
               ?.copyWith(fontWeight: FontWeight.w700),
         );
         final actions = <Widget>[
-          if (isJellyfin) ...[
-            if (isJellyfinConfigured)
-              IconButton(
-                tooltip: '刷新媒体库',
-                icon: const Icon(Icons.refresh_rounded),
-                onPressed: _jellyfinLoading
-                    ? null
-                    : () => _jellyfinKey.currentState?.refresh(force: true),
+          ListenableBuilder(
+            listenable: _headerListenable,
+            builder: (context, _) => Row(
+              mainAxisSize: MainAxisSize.min,
+              children: _buildAppBarActions(
+                _resolveActiveSegment(),
+                neosekaiEnabled: _neosekaiService.enabled,
               ),
-            IconButton(
-              tooltip: 'Jellyfin 设置',
-              icon: const Icon(Icons.settings_outlined),
-              onPressed: () => _jellyfinKey.currentState?.openSettings(),
             ),
-          ] else if (isLocal && hasLocalItems)
-            IconButton(
-              tooltip: '清空记录',
-              icon: const Icon(Icons.delete_sweep_outlined),
-              onPressed: _localBusy
-                  ? null
-                  : () => _localKey.currentState?.confirmClearAll(),
-            )
-          else if (isManga) ...[
-            if (hasMangaSources)
-              IconButton(
-                tooltip: '重新扫描漫画',
-                icon: const Icon(Icons.refresh_rounded),
-                onPressed: _mangaBusy || _mangaController.isScanning
-                    ? null
-                    : () => _mangaKey.currentState?.refresh(),
-              ),
-            IconButton(
-              tooltip: '管理漫画来源',
-              icon: const Icon(Icons.folder_copy_outlined),
-              onPressed: _mangaBusy
-                  ? null
-                  : () => _mangaKey.currentState?.openSourceManager(),
-            ),
-          ] else if (isMangaServer) ...[
-            if (hasMangaServers)
-              IconButton(
-                tooltip: '刷新远程书库',
-                icon: const Icon(Icons.refresh_rounded),
-                onPressed: _mangaServerLoading
-                    ? null
-                    : () => _mangaServerKey.currentState?.refresh(force: true),
-              ),
-            IconButton(
-              tooltip: '漫画服务器设置',
-              icon: const Icon(Icons.settings_outlined),
-              onPressed: () => _mangaServerKey.currentState?.openSettings(),
-            ),
-          ] else if (isNeoSekai) ...[
-            if (neosekaiEnabled)
-              IconButton(
-                tooltip: '刷新 NeoSekai',
-                icon: const Icon(Icons.refresh_rounded),
-                onPressed: _neosekaiLoading
-                    ? null
-                    : () => _neosekaiKey.currentState?.refresh(force: true),
-              ),
-            IconButton(
-              tooltip: 'NeoSekai 源设置',
-              icon: const Icon(Icons.settings_outlined),
-              onPressed: () => _neosekaiKey.currentState?.openSettings(),
-            ),
-          ],
+          ),
         ];
 
         return FeatureFlagBuilder(
@@ -416,7 +459,10 @@ class _MediaLibraryPageState extends State<MediaLibraryPage> {
                                 expanded: false,
                                 segments: segments,
                                 selected: segment,
-                                onSelected: widget.tabState.selectSegment,
+                                onSelected: (value) {
+                                  _visitedSegments.add(value);
+                                  widget.tabState.selectSegment(value);
+                                },
                               ),
                             ),
                           );
@@ -445,7 +491,10 @@ class _MediaLibraryPageState extends State<MediaLibraryPage> {
                               child: ConnectedButtonGroup<MediaLibrarySegment>(
                                 segments: segments,
                                 selected: segment,
-                                onSelected: widget.tabState.selectSegment,
+                                onSelected: (value) {
+                                  _visitedSegments.add(value);
+                                  widget.tabState.selectSegment(value);
+                                },
                               ),
                             ),
                           ),
@@ -462,37 +511,62 @@ class _MediaLibraryPageState extends State<MediaLibraryPage> {
                           MediaLibrarySegment.neosekai => 4,
                         },
                         children: [
-                          LibraryJellyfinView(
-                            key: _jellyfinKey,
-                            jellyfinService: widget.jellyfinService,
-                            playbackReporter: widget.playbackReporter,
-                            tabState: widget.tabState,
-                            isActive: !isCovered && isJellyfin,
-                            onLoadingChanged: _onJellyfinLoadingChanged,
-                          ),
-                          LibraryLocalView(
-                            key: _localKey,
-                            historyController: widget.localHistoryController,
-                            pickerService: widget.localPickerService,
-                            onBusyChanged: _onLocalBusyChanged,
-                          ),
-                          LibraryMangaView(
-                            key: _mangaKey,
-                            controller: _mangaController,
-                            onBusyChanged: _onMangaBusyChanged,
-                          ),
-                          LibraryMangaServerView(
-                            key: _mangaServerKey,
-                            mangaServerService: _mangaServerService,
-                            isActive: !isCovered && isMangaServer,
-                            onLoadingChanged: _onMangaServerLoadingChanged,
-                          ),
-                          LibraryNeoSekaiView(
-                            key: _neosekaiKey,
-                            service: _neosekaiService,
-                            isActive: !isCovered && isNeoSekai,
-                            onLoadingChanged: _onNeoSekaiLoadingChanged,
-                          ),
+                          if (_visitedSegments.contains(
+                            MediaLibrarySegment.jellyfin,
+                          ))
+                            LibraryJellyfinView(
+                              key: _jellyfinKey,
+                              jellyfinService: widget.jellyfinService,
+                              playbackReporter: widget.playbackReporter,
+                              tabState: widget.tabState,
+                              isActive: !isCovered && isJellyfin,
+                              onLoadingChanged: _onJellyfinLoadingChanged,
+                            )
+                          else
+                            const SizedBox.shrink(),
+                          if (_visitedSegments.contains(
+                            MediaLibrarySegment.local,
+                          ))
+                            LibraryLocalView(
+                              key: _localKey,
+                              historyController: widget.localHistoryController,
+                              pickerService: widget.localPickerService,
+                              onBusyChanged: _onLocalBusyChanged,
+                            )
+                          else
+                            const SizedBox.shrink(),
+                          if (_visitedSegments.contains(
+                            MediaLibrarySegment.manga,
+                          ))
+                            LibraryMangaView(
+                              key: _mangaKey,
+                              controller: _mangaController,
+                              onBusyChanged: _onMangaBusyChanged,
+                            )
+                          else
+                            const SizedBox.shrink(),
+                          if (_visitedSegments.contains(
+                            MediaLibrarySegment.mangaServer,
+                          ))
+                            LibraryMangaServerView(
+                              key: _mangaServerKey,
+                              mangaServerService: _mangaServerService,
+                              isActive: !isCovered && isMangaServer,
+                              onLoadingChanged: _onMangaServerLoadingChanged,
+                            )
+                          else
+                            const SizedBox.shrink(),
+                          if (_visitedSegments.contains(
+                            MediaLibrarySegment.neosekai,
+                          ))
+                            LibraryNeoSekaiView(
+                              key: _neosekaiKey,
+                              service: _neosekaiService,
+                              isActive: !isCovered && isNeoSekai,
+                              onLoadingChanged: _onNeoSekaiLoadingChanged,
+                            )
+                          else
+                            const SizedBox.shrink(),
                         ],
                       ),
                     ),

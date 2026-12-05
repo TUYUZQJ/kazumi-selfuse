@@ -1,3 +1,5 @@
+import 'dart:convert';
+
 const int jellyfinTicksPerSecond = 10000000;
 const int jellyfinTicksPerMillisecond = 10000;
 
@@ -231,6 +233,16 @@ class JellyfinLibraryView {
           _asString(json['CollectionType'] ?? json['collectionType']),
       type: _asString(json['Type'] ?? json['type']),
     );
+  }
+
+  /// 序列化视图元数据用于本地缓存落盘。
+  Map<String, dynamic> toJson() {
+    return <String, dynamic>{
+      'id': id,
+      'name': name,
+      if (collectionType.isNotEmpty) 'collectionType': collectionType,
+      if (type.isNotEmpty) 'type': type,
+    };
   }
 
   String get displayTypeLabel {
@@ -625,6 +637,32 @@ class JellyfinMediaItem {
     return null;
   }
 
+  /// 序列化首屏海报墙展示与点击所需的紧凑字段，省略 overview/mediaSources/mediaStreams 控制落盘体积。
+  Map<String, dynamic> toCacheJson() {
+    return <String, dynamic>{
+      'id': id,
+      'name': name,
+      'type': type,
+      if (parentId != null && parentId!.isNotEmpty) 'parentId': parentId,
+      if (seriesId != null && seriesId!.isNotEmpty) 'seriesId': seriesId,
+      if (seriesName != null && seriesName!.isNotEmpty)
+        'seriesName': seriesName,
+      if (productionYear != null) 'productionYear': productionYear,
+      if (communityRating != null) 'communityRating': communityRating,
+      if (primaryImageTag != null && primaryImageTag!.isNotEmpty)
+        'primaryImageTag': primaryImageTag,
+      if (backdropImageTag != null && backdropImageTag!.isNotEmpty)
+        'backdropImageTag': backdropImageTag,
+      if (runTimeTicks > 0) 'runTimeTicks': runTimeTicks,
+      if (playbackPositionTicks > 0)
+        'playbackPositionTicks': playbackPositionTicks,
+      if (played) 'played': true,
+      if (unplayedItemCount > 0) 'unplayedItemCount': unplayedItemCount,
+      if (originalLanguage != null && originalLanguage!.isNotEmpty)
+        'originalLanguage': originalLanguage,
+    };
+  }
+
   JellyfinMediaItem copyWith({
     int? playbackPositionTicks,
     bool? played,
@@ -665,6 +703,159 @@ class JellyfinLibraryGroup {
 
   final JellyfinLibraryView view;
   final List<JellyfinMediaItem> items;
+
+  factory JellyfinLibraryGroup.fromJson(Map<String, dynamic> json) {
+    final viewMap = _asMap(json['view']);
+    final view = viewMap != null
+        ? JellyfinLibraryView.fromJson(viewMap)
+        : const JellyfinLibraryView(id: '', name: '');
+    final rawItems = json['items'];
+    final items = <JellyfinMediaItem>[];
+    if (rawItems is List) {
+      for (final entry in rawItems) {
+        final itemMap = _asMap(entry);
+        if (itemMap == null) continue;
+        final parsed = JellyfinMediaItem.fromJson(itemMap);
+        if (parsed.id.isNotEmpty) {
+          items.add(parsed);
+        }
+      }
+    }
+    return JellyfinLibraryGroup(
+      view: view,
+      items: List<JellyfinMediaItem>.unmodifiable(items),
+    );
+  }
+
+  /// 序列化为紧凑缓存结构；传入 [maxItems] 可限制单视图落盘条目数，避免大库膨胀。
+  Map<String, dynamic> toCacheJson({int? maxItems}) {
+    final slice = maxItems != null && items.length > maxItems
+        ? items.take(maxItems)
+        : items;
+    return <String, dynamic>{
+      'view': view.toJson(),
+      'items': <Map<String, dynamic>>[
+        for (final item in slice) item.toCacheJson(),
+      ],
+    };
+  }
+}
+
+/// Jellyfin 媒体库冷启动本地缓存快照：按服务器/账号作用域隔离，带过期时间与单视图条数上限。
+class JellyfinLibraryCacheSnapshot {
+  const JellyfinLibraryCacheSnapshot({
+    required this.scope,
+    required this.savedAtMs,
+    required this.groups,
+    this.selectedViewId,
+    this.version = currentVersion,
+  });
+
+  static const int currentVersion = 1;
+  static const int maxCachedItemsPerView = 40;
+  static const Duration defaultMaxAge = Duration(days: 7);
+
+  final int version;
+  final String scope;
+  final int savedAtMs;
+  final String? selectedViewId;
+  final List<JellyfinLibraryGroup> groups;
+
+  /// 根据候选地址与账号生成稳定作用域键（刻意不含 activeServerUrl，局域网与 Tailscale 切换时仍命中缓存）。
+  static String buildScope(JellyfinConfig config) {
+    final urls = config.candidateServerUrls
+        .map((url) => _stripTrailingSlashes(url).toLowerCase())
+        .where((url) => url.isNotEmpty)
+        .toSet()
+        .toList()
+      ..sort();
+    final username = config.username.trim().toLowerCase();
+    final userId = config.userId.trim();
+    return '$username|$userId|${urls.join(',')}';
+  }
+
+  String encode({int maxItemsPerView = maxCachedItemsPerView}) {
+    final effectiveSelectedViewId =
+        selectedViewId != null &&
+            groups.any((group) => group.view.id == selectedViewId)
+        ? selectedViewId
+        : null;
+    return jsonEncode(<String, dynamic>{
+      'version': version,
+      'scope': scope,
+      'savedAtMs': savedAtMs,
+      if (effectiveSelectedViewId != null)
+        'selectedViewId': effectiveSelectedViewId,
+      'groups': <Map<String, dynamic>>[
+        for (final group in groups)
+          group.toCacheJson(maxItems: maxItemsPerView),
+      ],
+    });
+  }
+
+  /// 解析并校验缓存快照；损坏、版本不符、作用域不一致、超时或无有效分组时返回 null。
+  static JellyfinLibraryCacheSnapshot? tryDecode(
+    String raw, {
+    required String expectedScope,
+    DateTime? now,
+    Duration maxAge = defaultMaxAge,
+  }) {
+    final trimmed = raw.trim();
+    if (trimmed.isEmpty || expectedScope.isEmpty) {
+      return null;
+    }
+    try {
+      final decoded = jsonDecode(trimmed);
+      final map = _asMap(decoded);
+      if (map == null) return null;
+
+      final version = _asInt(map['version'], -1);
+      if (version != currentVersion) return null;
+
+      final scope = _asString(map['scope']);
+      if (scope != expectedScope) return null;
+
+      final savedAtMs = _asInt(map['savedAtMs'], -1);
+      if (savedAtMs <= 0) return null;
+
+      final nowMs = (now ?? DateTime.now()).millisecondsSinceEpoch;
+      final ageMs = nowMs - savedAtMs;
+      if (ageMs < -const Duration(hours: 24).inMilliseconds ||
+          ageMs > maxAge.inMilliseconds) {
+        return null;
+      }
+
+      final rawGroups = map['groups'];
+      if (rawGroups is! List) return null;
+      final groups = <JellyfinLibraryGroup>[];
+      for (final entry in rawGroups) {
+        final groupMap = _asMap(entry);
+        if (groupMap == null) continue;
+        final group = JellyfinLibraryGroup.fromJson(groupMap);
+        if (group.view.id.isNotEmpty) {
+          groups.add(group);
+        }
+      }
+      if (groups.isEmpty) return null;
+
+      final rawSelectedViewId = _asNullableString(map['selectedViewId']);
+      final selectedViewId =
+          rawSelectedViewId != null &&
+              groups.any((group) => group.view.id == rawSelectedViewId)
+          ? rawSelectedViewId
+          : null;
+
+      return JellyfinLibraryCacheSnapshot(
+        version: version,
+        scope: scope,
+        savedAtMs: savedAtMs,
+        selectedViewId: selectedViewId,
+        groups: List<JellyfinLibraryGroup>.unmodifiable(groups),
+      );
+    } catch (_) {
+      return null;
+    }
+  }
 }
 
 class JellyfinPlayableItem {

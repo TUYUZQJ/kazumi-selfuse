@@ -848,6 +848,12 @@ class SettingsKeys {
     '',
     group: SettingGroup.jellyfin,
   );
+  /// Jellyfin 媒体库本地紧凑缓存（仅用于冷启动首屏秒开，不纳入 SettingsKeys.all 跨设备备份）。
+  static const jellyfinLibraryCache = SettingKey<String>(
+    'jellyfinLibraryCache',
+    '',
+    group: SettingGroup.jellyfin,
+  );
   static const mangaReadingMode = SettingKey<String>(
     'mangaReadingMode',
     'vertical',

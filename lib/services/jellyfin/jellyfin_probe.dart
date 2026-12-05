@@ -7,9 +7,9 @@ import 'package:dio/io.dart';
 import 'package:kazumi/services/jellyfin/jellyfin_exception.dart';
 import 'package:kazumi/services/jellyfin/jellyfin_network_utils.dart';
 
-/// 常规探测超时。Tailscale 中继（DERP）下单次往返可达 600ms~1s，
-/// 2 秒窗口会把"慢但可达"误判为超时，这里放宽到 6 秒。
-const Duration jellyfinProbeTimeout = Duration(seconds: 6);
+/// 常规探测超时。首屏快速探测窗口为 3 秒，加快局域网不可达时向 Tailscale/公网切换；
+/// 若慢链路（如 Tailscale DERP）在此窗口内超时，会由 [jellyfinSlowProbeTimeout] 兜底重试。
+const Duration jellyfinProbeTimeout = Duration(seconds: 3);
 
 /// 全部候选都超时时使用的兜底超时。
 const Duration jellyfinSlowProbeTimeout = Duration(seconds: 15);
@@ -267,8 +267,8 @@ class JellyfinEndpointProber {
     );
   }
 
-  /// 先按常规超时探测；若所有候选地址都是"超时"（典型场景：手机走 Tailscale
-  /// 中继、RTT 600ms+，2~6 秒的探测窗口不够），再用更长的超时重试一次，
+  /// 先按常规超时探测；若所有候选均未连上且存在"超时"候选（典型场景：局域网快速拒绝连接
+  /// 或超时，而手机走 Tailscale DERP 中继需要 >3 秒），仅对超时的候选再用更长超时重试一次，
   /// 避免把"慢但可达"误报成"连不上"。
   Future<JellyfinProbeReport> probeCandidates(
     Iterable<String> rawCandidates, {
@@ -285,21 +285,38 @@ class JellyfinEndpointProber {
       waitForAll: waitForAll,
       timeout: timeout,
     );
-    if (!allowSlowRetry || report.selectedUrl != null) {
+    if (!allowSlowRetry || report.selectedUrl != null || report.results.isEmpty) {
       return report;
     }
-    if (report.results.isEmpty ||
-        report.results.any((r) => r.status != JellyfinEndpointStatus.timeout)) {
+    final timedOutUrls = <String>[
+      for (final result in report.results)
+        if (result.status == JellyfinEndpointStatus.timeout) result.url,
+    ];
+    if (timedOutUrls.isEmpty) {
       return report;
     }
+    // 慢重试阶段这些候选均已错过 3 秒快窗口：非 waitForAll 时谁先通就立刻选用，
+    // 避免死掉的局域网地址把 15 秒兜底拖满。
     final slow = await _probeCandidatesOnce(
-      rawCandidates,
-      preferredCachedUrl: preferredCachedUrl,
-      useCacheFirst: useCacheFirst,
-      waitForAll: true,
+      timedOutUrls,
+      useCacheFirst: false,
+      waitForAll: waitForAll,
       timeout: jellyfinSlowProbeTimeout,
+      preferFirstReachable: !waitForAll,
     );
-    return slow.selectedUrl == null ? report : slow;
+    final mergedByUrl = <String, JellyfinEndpointProbeResult>{
+      for (final result in report.results) result.url: result,
+      for (final result in slow.results) result.url: result,
+    };
+    final orderedMerged = <JellyfinEndpointProbeResult>[
+      for (final result in report.results)
+        mergedByUrl[result.url] ?? result,
+    ];
+    return JellyfinProbeReport(
+      results: List<JellyfinEndpointProbeResult>.unmodifiable(orderedMerged),
+      selectedUrl: slow.selectedUrl,
+      usedCachedUrl: false,
+    );
   }
 
   Future<JellyfinProbeReport> _probeCandidatesOnce(
@@ -308,6 +325,7 @@ class JellyfinEndpointProber {
     bool useCacheFirst = true,
     bool waitForAll = false,
     Duration timeout = jellyfinProbeTimeout,
+    bool preferFirstReachable = false,
   }) async {
     final candidates = orderJellyfinCandidatesByPreference(
       normalizeJellyfinServerUrls(rawCandidates, keepInvalid: true),
@@ -394,6 +412,36 @@ class JellyfinEndpointProber {
 
     void evaluate() {
       if (completer.isCompleted) {
+        return;
+      }
+      if (preferFirstReachable) {
+        for (final result in settled) {
+          if (result != null && result.isReachable) {
+            cancelRemaining();
+            completer.complete(
+              JellyfinProbeReport(
+                results: List<JellyfinEndpointProbeResult>.unmodifiable(
+                  settled.whereType<JellyfinEndpointProbeResult>(),
+                ),
+                selectedUrl: result.url,
+                usedCachedUrl: false,
+              ),
+            );
+            return;
+          }
+        }
+        if (settled.any((result) => result == null)) {
+          return;
+        }
+        completer.complete(
+          JellyfinProbeReport(
+            results: List<JellyfinEndpointProbeResult>.unmodifiable(
+              settled.whereType<JellyfinEndpointProbeResult>(),
+            ),
+            selectedUrl: null,
+            usedCachedUrl: false,
+          ),
+        );
         return;
       }
       for (var i = 0; i < settled.length; i++) {

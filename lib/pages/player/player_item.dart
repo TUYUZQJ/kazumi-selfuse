@@ -152,9 +152,6 @@ class _PlayerItemState extends State<PlayerItem>
   final Set<PlayerPanelHold> _playerPanelHolds = <PlayerPanelHold>{};
   int _openPlayerMenuCount = 0;
   PlayerPanelHold? _progressBarDragHold;
-  PointerDeviceKind? _lastTapPointerKind;
-  PointerDeviceKind? _lastDoubleTapPointerKind;
-  Offset? _lastDoubleTapLocalPosition;
 
   late final AnimationController _panelVisibilityController;
   late final AnimationController _screenshotFeedbackController;
@@ -565,21 +562,7 @@ class _PlayerItemState extends State<PlayerItem>
     );
   }
 
-  void _handleDoubleTap(
-    PointerDeviceKind? pointerKind, {
-    Offset? localPosition,
-    required double viewportWidth,
-  }) {
-    final action = resolveDoubleTapAction(
-      isDesktop: isDesktop(),
-      isPip: videoPageController.isPip,
-      isPanelLocked: playerController.panel.lockPanel,
-      pointerKind: pointerKind,
-      doubleTapSeekEnabled: doubleTapSeek,
-      doubleTapSeekSeconds: doubleTapSeekSeconds,
-      localDx: localPosition?.dx ?? (viewportWidth / 2),
-      viewportWidth: viewportWidth,
-    );
+  void _executeDoubleTapAction(DoubleTapAction action) {
     switch (action.kind) {
       case DoubleTapActionKind.none:
         return;
@@ -1711,12 +1694,14 @@ class _PlayerItemState extends State<PlayerItem>
       SettingsKeys.twoFingerTapScreenshot,
     ]).listen((_) {
       if (!mounted) return;
-      doubleTapSeek = GStorage.tryGetSetting(SettingsKeys.doubleTapSeek);
-      doubleTapSeekSeconds = normalizeDoubleTapSeekSeconds(
-        GStorage.tryGetSetting(SettingsKeys.doubleTapSeekSeconds),
-      );
-      twoFingerTapScreenshot =
-          GStorage.tryGetSetting(SettingsKeys.twoFingerTapScreenshot);
+      setState(() {
+        doubleTapSeek = GStorage.tryGetSetting(SettingsKeys.doubleTapSeek);
+        doubleTapSeekSeconds = normalizeDoubleTapSeekSeconds(
+          GStorage.tryGetSetting(SettingsKeys.doubleTapSeekSeconds),
+        );
+        twoFingerTapScreenshot =
+            GStorage.tryGetSetting(SettingsKeys.twoFingerTapScreenshot);
+      });
     });
     playerControllerLayerDisappearTime =
         GStorage.getSetting(SettingsKeys.playerControllerLayerDisappearTime);
@@ -1835,73 +1820,29 @@ class _PlayerItemState extends State<PlayerItem>
                             ),
                           )
                         : Container(),
-                    LayoutBuilder(
-                      builder: (context, constraints) => GestureDetector(
-                        onTapDown: (details) {
-                          _lastTapPointerKind = details.kind;
-                        },
-                        onTap: () {
-                          if (_twoFingerTapTracker.hadMultiTouchInSession) {
-                            _lastTapPointerKind = null;
-                            return;
-                          }
-                          _handleTap(_lastTapPointerKind);
-                          _lastTapPointerKind = null;
-                        },
-                        onTapCancel: () {
-                          _lastTapPointerKind = null;
-                        },
-                        onDoubleTapDown: (playerController.panel.lockPanel)
-                            ? null
-                            : (details) {
-                                _lastDoubleTapPointerKind = details.kind;
-                                _lastDoubleTapLocalPosition =
-                                    details.localPosition;
-                              },
-                        onDoubleTap: (playerController.panel.lockPanel)
-                            ? null
-                            : () {
-                                if (_twoFingerTapTracker
-                                    .hadMultiTouchInSession) {
-                                  _lastDoubleTapPointerKind = null;
-                                  _lastDoubleTapLocalPosition = null;
-                                  _lastTapPointerKind = null;
-                                  return;
-                                }
-                                _handleDoubleTap(
-                                  _lastDoubleTapPointerKind ??
-                                      _lastTapPointerKind,
-                                  localPosition: _lastDoubleTapLocalPosition,
-                                  viewportWidth: constraints.maxWidth,
-                                );
-                                _lastDoubleTapPointerKind = null;
-                                _lastDoubleTapLocalPosition = null;
-                                _lastTapPointerKind = null;
-                              },
-                        onLongPressStart: (_) {
-                          if (playerController.panel.lockPanel ||
-                              _twoFingerTapTracker.hadMultiTouchInSession) {
-                            return;
-                          }
-                          playerController.panel.showPlaySpeed = true;
-                          lastPlayerSpeed =
-                              playerController.playback.playerSpeed;
-                          setPlaybackSpeed(longPressPlaySpeed);
-                        },
-                        onLongPressEnd: (_) {
-                          if (playerController.panel.lockPanel ||
-                              !playerController.panel.showPlaySpeed) {
-                            return;
-                          }
-                          playerController.panel.showPlaySpeed = false;
-                          setPlaybackSpeed(lastPlayerSpeed);
-                        },
-                        child: Container(
-                          color: Colors.transparent,
-                          width: double.infinity,
-                          height: double.infinity,
-                        ),
-                      ),
+                    PlayerTapGestureLayer(
+                      isDesktop: isDesktop(),
+                      isPip: videoPageController.isPip,
+                      isPanelLocked: playerController.panel.lockPanel,
+                      doubleTapSeekEnabled: doubleTapSeek,
+                      doubleTapSeekSeconds: doubleTapSeekSeconds,
+                      shouldSuppressGesture: () =>
+                          _twoFingerTapTracker.hadMultiTouchInSession,
+                      onTap: _handleTap,
+                      onDoubleTapAction: _executeDoubleTapAction,
+                      onLongPressStart: (_) {
+                        playerController.panel.showPlaySpeed = true;
+                        lastPlayerSpeed =
+                            playerController.playback.playerSpeed;
+                        setPlaybackSpeed(longPressPlaySpeed);
+                      },
+                      onLongPressEnd: (_) {
+                        if (!playerController.panel.showPlaySpeed) {
+                          return;
+                        }
+                        playerController.panel.showPlaySpeed = false;
+                        setPlaybackSpeed(lastPlayerSpeed);
+                      },
                     ),
                     Positioned.fill(
                       child: DanmakuScreen(

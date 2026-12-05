@@ -9,8 +9,7 @@ const List<int> doubleTapSeekStepOptions = <int>[5, 10, 15, 30];
 /// Default double-tap seek step in seconds.
 const int defaultDoubleTapSeekSeconds = 10;
 
-/// Fraction of viewport width dedicated to each side seek zone (40% left, 20%
-/// dead center, 40% right).
+/// 触屏双击快进/快退时左右侧区各占视口宽度的比例（左侧 40% 快退，中间 20% 播放/暂停，右侧 40% 快进）。
 const double doubleTapSeekSideZoneRatio = 0.4;
 
 /// Normalizes a persisted double-tap seek step to one of
@@ -104,8 +103,12 @@ class DoubleTapAction {
       'DoubleTapAction(kind: $kind, seekSeconds: $seekSeconds)';
 }
 
-/// Resolves the action for a player double-tap while preserving locked-panel
-/// and desktop mouse fullscreen semantics.
+/// 解析播放器双击动作，同时保持面板锁定、画中画及桌面鼠标全屏语义。
+///
+/// - 面板锁定时不响应任何双击动作。
+/// - 桌面非画中画且为鼠标等非触控指针时，保持双击切换全屏。
+/// - 开启 `doubleTapSeekEnabled` 且非画中画的触屏双击：左侧快退、右侧快进、中间播放/暂停。
+/// - 关闭 `doubleTapSeekEnabled` 或处于画中画时：双击任意区域回到上游默认的播放/暂停。
 DoubleTapAction resolveDoubleTapAction({
   required bool isDesktop,
   required bool isPip,
@@ -137,7 +140,7 @@ DoubleTapAction resolveDoubleTapAction({
     return switch (zone) {
       DoubleTapSeekZone.left => DoubleTapAction.seekBackward(step),
       DoubleTapSeekZone.right => DoubleTapAction.seekForward(step),
-      DoubleTapSeekZone.center => DoubleTapAction.none,
+      DoubleTapSeekZone.center => DoubleTapAction.playOrPause,
     };
   }
   return DoubleTapAction.playOrPause;

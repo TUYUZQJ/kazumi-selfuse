@@ -16,12 +16,23 @@ import 'package:kazumi/services/storage/storage.dart';
 import 'package:kazumi/utils/constants.dart';
 
 class JellyfinService extends ChangeNotifier {
-  JellyfinService({JellyfinEndpointProber? prober})
-    : _prober = prober ?? JellyfinEndpointProber();
+  JellyfinService({
+    JellyfinEndpointProber? prober,
+    DateTime Function()? nowProvider,
+  }) : _prober = prober ?? JellyfinEndpointProber(),
+       _nowProvider = nowProvider ?? DateTime.now;
+
+  /// 同会话内自动探测结果复用窗口，避免短时间反复切页触发重复探测。
+  static const Duration probeCacheTtl = Duration(seconds: 60);
 
   final JellyfinEndpointProber _prober;
+  final DateTime Function() _nowProvider;
   Map<String, JellyfinEndpointProbeResult> _lastProbeResults =
       const <String, JellyfinEndpointProbeResult>{};
+  JellyfinProbeReport? _lastSuccessfulProbeReport;
+  DateTime? _lastSuccessfulProbeAt;
+  List<String> _lastSuccessfulProbeCandidates = const <String>[];
+  Future<JellyfinProbeReport>? _inFlightPreferCachedProbe;
   final Map<String, String> _seriesOriginalLanguageCache = <String, String>{};
 
   static const Set<String> _excludedCollectionTypes = <String>{
@@ -87,11 +98,27 @@ class JellyfinService extends ChangeNotifier {
   Map<String, JellyfinEndpointProbeResult> get lastProbeResults =>
       _lastProbeResults;
 
+  void _clearProbeCache() {
+    _lastSuccessfulProbeReport = null;
+    _lastSuccessfulProbeAt = null;
+    _lastSuccessfulProbeCandidates = const <String>[];
+    _inFlightPreferCachedProbe = null;
+  }
+
+  bool _sameCandidateOrder(List<String> a, List<String> b) {
+    if (a.length != b.length) return false;
+    for (var i = 0; i < a.length; i++) {
+      if (a[i] != b[i]) return false;
+    }
+    return true;
+  }
+
   /// Clears in-memory endpoint/device caches and notifies listeners after
   /// settings are externally restored from backup or snapshot rollback.
   void reloadFromStorage() {
     _cachedDeviceId = null;
     _lastProbeResults = const <String, JellyfinEndpointProbeResult>{};
+    _clearProbeCache();
     _seriesOriginalLanguageCache.clear();
     notifyListeners();
   }
@@ -190,8 +217,10 @@ class JellyfinService extends ChangeNotifier {
       await GStorage.putSetting(SettingsKeys.jellyfinUserId, '');
       await GStorage.putSetting(SettingsKeys.jellyfinServerName, '');
       await GStorage.putSetting(SettingsKeys.jellyfinServerVersion, '');
+      await GStorage.putSetting(SettingsKeys.jellyfinLibraryCache, '');
     }
 
+    _clearProbeCache();
     if (_lastProbeResults.isNotEmpty) {
       _lastProbeResults = Map<String, JellyfinEndpointProbeResult>.unmodifiable(
         <String, JellyfinEndpointProbeResult>{
@@ -214,7 +243,9 @@ class JellyfinService extends ChangeNotifier {
     await GStorage.putSetting(SettingsKeys.jellyfinUserId, '');
     await GStorage.putSetting(SettingsKeys.jellyfinServerName, '');
     await GStorage.putSetting(SettingsKeys.jellyfinServerVersion, '');
+    await GStorage.putSetting(SettingsKeys.jellyfinLibraryCache, '');
     _lastProbeResults = const <String, JellyfinEndpointProbeResult>{};
+    _clearProbeCache();
     _seriesOriginalLanguageCache.clear();
     notifyListeners();
   }
@@ -257,6 +288,61 @@ class JellyfinService extends ChangeNotifier {
       );
     }
 
+    final normalizedCandidates = normalizeJellyfinServerUrls(
+      candidates,
+      keepInvalid: true,
+    );
+
+    if (preferCached && !waitForAll) {
+      final cachedReport = _lastSuccessfulProbeReport;
+      final cachedAt = _lastSuccessfulProbeAt;
+      if (cachedReport != null &&
+          cachedAt != null &&
+          cachedReport.selectedUrl != null &&
+          _sameCandidateOrder(
+            _lastSuccessfulProbeCandidates,
+            normalizedCandidates,
+          )) {
+        final elapsed = _nowProvider().difference(cachedAt);
+        if (!elapsed.isNegative && elapsed < probeCacheTtl) {
+          return cachedReport;
+        }
+      }
+      final existingInFlight = _inFlightPreferCachedProbe;
+      if (existingInFlight != null) {
+        return existingInFlight;
+      }
+    } else {
+      _clearProbeCache();
+    }
+
+    final future = _runProbeAndSelectServer(
+      config: config,
+      candidates: candidates,
+      normalizedCandidates: normalizedCandidates,
+      preferCached: preferCached,
+      waitForAll: waitForAll,
+    );
+    if (preferCached && !waitForAll) {
+      _inFlightPreferCachedProbe = future;
+      try {
+        return await future;
+      } finally {
+        if (identical(_inFlightPreferCachedProbe, future)) {
+          _inFlightPreferCachedProbe = null;
+        }
+      }
+    }
+    return future;
+  }
+
+  Future<JellyfinProbeReport> _runProbeAndSelectServer({
+    required JellyfinConfig config,
+    required List<String> candidates,
+    required List<String> normalizedCandidates,
+    required bool preferCached,
+    required bool waitForAll,
+  }) async {
     final report = await _prober.probeCandidates(
       candidates,
       preferredCachedUrl: config.activeServerUrl,
@@ -284,12 +370,21 @@ class JellyfinService extends ChangeNotifier {
 
     final selected = report.selectedUrl;
     if (selected == null || selected.isEmpty) {
+      _lastSuccessfulProbeReport = null;
+      _lastSuccessfulProbeAt = null;
+      _lastSuccessfulProbeCandidates = const <String>[];
       notifyListeners();
       throw JellyfinException(
         report.formatFailureMessage(),
         kind: report.toErrorKind(),
       );
     }
+
+    _lastSuccessfulProbeReport = report;
+    _lastSuccessfulProbeAt = _nowProvider();
+    _lastSuccessfulProbeCandidates = List<String>.unmodifiable(
+      normalizedCandidates,
+    );
 
     if (selected != config.activeServerUrl) {
       await GStorage.putSetting(SettingsKeys.jellyfinActiveServerUrl, selected);
@@ -503,6 +598,7 @@ class JellyfinService extends ChangeNotifier {
   Future<List<JellyfinLibraryGroup>> fetchLibraryGroups({
     bool probeServer = true,
   }) async {
+    var skippedSerialSingleUrlProbe = false;
     if (probeServer) {
       final config = loadConfig();
       if (!config.isConfigured) {
@@ -511,7 +607,12 @@ class JellyfinService extends ChangeNotifier {
           kind: JellyfinErrorKind.unconfigured,
         );
       }
-      await probeAndSelectServer(preferCached: true, waitForAll: false);
+      // 仅配置单一服务器地址且已有会话时，串行探测无法切换候选地址，直接拉取视图并顺便记录 RTT。
+      if (config.candidateServerUrls.length == 1 && config.hasSession) {
+        skippedSerialSingleUrlProbe = true;
+      } else {
+        await probeAndSelectServer(preferCached: true, waitForAll: false);
+      }
     }
 
     return _withAutoReauth((config) async {
@@ -519,6 +620,7 @@ class JellyfinService extends ChangeNotifier {
       final headers = buildAuthHeaders(token: config.accessToken);
 
       return _withDio(baseUrl, (dio) async {
+        final viewsStopwatch = Stopwatch()..start();
         final viewsPayload = await _requestJsonMap(
           () => dio.get<dynamic>(
             '/Users/${config.userId}/Views',
@@ -526,6 +628,29 @@ class JellyfinService extends ChangeNotifier {
           ),
           endpoint: '/Users/{userId}/Views',
         );
+        viewsStopwatch.stop();
+        if (skippedSerialSingleUrlProbe ||
+            !(_lastProbeResults[baseUrl]?.isReachable ?? false)) {
+          final merged = Map<String, JellyfinEndpointProbeResult>.from(
+            _lastProbeResults,
+          );
+          merged[baseUrl] = JellyfinEndpointProbeResult(
+            url: baseUrl,
+            status: JellyfinEndpointStatus.reachable,
+            statusCode: 200,
+            latency: viewsStopwatch.elapsed,
+            serverName: config.serverName.trim().isNotEmpty
+                ? config.serverName.trim()
+                : null,
+            serverVersion: config.serverVersion.trim().isNotEmpty
+                ? config.serverVersion.trim()
+                : null,
+            reason: '可连接',
+          );
+          _lastProbeResults =
+              Map<String, JellyfinEndpointProbeResult>.unmodifiable(merged);
+          notifyListeners();
+        }
 
         final rawViews = _parseItemsList(
           viewsPayload['Items'] ?? viewsPayload['items'],

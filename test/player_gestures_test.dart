@@ -84,17 +84,19 @@ void main() {
     });
 
     test('switch OFF never triggers seek and preserves original behavior', () {
-      final mobileTouchLeft = resolveDoubleTapAction(
-        isDesktop: false,
-        isPip: false,
-        isPanelLocked: false,
-        pointerKind: PointerDeviceKind.touch,
-        doubleTapSeekEnabled: false,
-        doubleTapSeekSeconds: 10,
-        localDx: 100,
-        viewportWidth: 1000,
-      );
-      expect(mobileTouchLeft, DoubleTapAction.playOrPause);
+      for (final dx in const [100.0, 500.0, 900.0]) {
+        final mobileTouch = resolveDoubleTapAction(
+          isDesktop: false,
+          isPip: false,
+          isPanelLocked: false,
+          pointerKind: PointerDeviceKind.touch,
+          doubleTapSeekEnabled: false,
+          doubleTapSeekSeconds: 10,
+          localDx: dx,
+          viewportWidth: 1000,
+        );
+        expect(mobileTouch, DoubleTapAction.playOrPause);
+      }
 
       final desktopMouse = resolveDoubleTapAction(
         isDesktop: true,
@@ -109,7 +111,8 @@ void main() {
       expect(desktopMouse, DoubleTapAction.toggleFullscreen);
     });
 
-    test('switch ON seeks by configured step on left/right and ignores center',
+    test(
+        'switch ON seeks by configured step on left/right and toggles play/pause on center',
         () {
       for (final step in doubleTapSeekStepOptions) {
         final left = resolveDoubleTapAction(
@@ -148,7 +151,7 @@ void main() {
           localDx: 500,
           viewportWidth: 1000,
         );
-        expect(center, DoubleTapAction.none);
+        expect(center, DoubleTapAction.playOrPause);
       }
 
       // Invalid step value falls back to default 10s.
@@ -165,45 +168,87 @@ void main() {
       expect(fallback, DoubleTapAction.seekForward(10));
     });
 
-    test('preserves desktop mouse fullscreen and locked panel semantics', () {
+    test('preserves desktop mouse fullscreen, PiP, and locked panel semantics',
+        () {
       // Desktop mouse double-tap still toggles fullscreen even when switch is ON.
-      final desktopMouse = resolveDoubleTapAction(
+      for (final dx in const [100.0, 500.0, 900.0]) {
+        final desktopMouse = resolveDoubleTapAction(
+          isDesktop: true,
+          isPip: false,
+          isPanelLocked: false,
+          pointerKind: PointerDeviceKind.mouse,
+          doubleTapSeekEnabled: true,
+          doubleTapSeekSeconds: 15,
+          localDx: dx,
+          viewportWidth: 1000,
+        );
+        expect(desktopMouse, DoubleTapAction.toggleFullscreen);
+      }
+
+      // Desktop touchscreen double-tap uses touch seek on sides and play/pause on center.
+      final desktopTouchLeft = resolveDoubleTapAction(
         isDesktop: true,
         isPip: false,
+        isPanelLocked: false,
+        pointerKind: PointerDeviceKind.touch,
+        doubleTapSeekEnabled: true,
+        doubleTapSeekSeconds: 15,
+        localDx: 100,
+        viewportWidth: 1000,
+      );
+      expect(desktopTouchLeft, DoubleTapAction.seekBackward(15));
+
+      final desktopTouchCenter = resolveDoubleTapAction(
+        isDesktop: true,
+        isPip: false,
+        isPanelLocked: false,
+        pointerKind: PointerDeviceKind.touch,
+        doubleTapSeekEnabled: true,
+        doubleTapSeekSeconds: 15,
+        localDx: 500,
+        viewportWidth: 1000,
+      );
+      expect(desktopTouchCenter, DoubleTapAction.playOrPause);
+
+      // PiP disables side seek and desktop fullscreen, falling back to play/pause.
+      final pipTouchLeft = resolveDoubleTapAction(
+        isDesktop: false,
+        isPip: true,
+        isPanelLocked: false,
+        pointerKind: PointerDeviceKind.touch,
+        doubleTapSeekEnabled: true,
+        doubleTapSeekSeconds: 15,
+        localDx: 100,
+        viewportWidth: 1000,
+      );
+      expect(pipTouchLeft, DoubleTapAction.playOrPause);
+
+      final pipDesktopMouse = resolveDoubleTapAction(
+        isDesktop: true,
+        isPip: true,
         isPanelLocked: false,
         pointerKind: PointerDeviceKind.mouse,
         doubleTapSeekEnabled: true,
         doubleTapSeekSeconds: 15,
-        localDx: 100,
+        localDx: 500,
         viewportWidth: 1000,
       );
-      expect(desktopMouse, DoubleTapAction.toggleFullscreen);
+      expect(pipDesktopMouse, DoubleTapAction.playOrPause);
 
-      // Desktop touchscreen double-tap uses touch seek when enabled.
-      final desktopTouch = resolveDoubleTapAction(
-        isDesktop: true,
-        isPip: false,
-        isPanelLocked: false,
-        pointerKind: PointerDeviceKind.touch,
-        doubleTapSeekEnabled: true,
-        doubleTapSeekSeconds: 15,
-        localDx: 100,
-        viewportWidth: 1000,
-      );
-      expect(desktopTouch, DoubleTapAction.seekBackward(15));
-
-      // Locked panel blocks seek and fullscreen.
-      final locked = resolveDoubleTapAction(
-        isDesktop: false,
-        isPip: false,
-        isPanelLocked: true,
-        pointerKind: PointerDeviceKind.touch,
-        doubleTapSeekEnabled: true,
-        doubleTapSeekSeconds: 10,
-        localDx: 900,
-        viewportWidth: 1000,
-      );
-      expect(locked, DoubleTapAction.none);
+      // Locked panel blocks seek, play/pause, and fullscreen.
+      for (final dx in const [100.0, 500.0, 900.0]) {
+        final locked = resolveDoubleTapAction(
+          isDesktop: false,
+          isPip: false,
+          isPanelLocked: true,
+          pointerKind: PointerDeviceKind.touch,
+          doubleTapSeekEnabled: true,
+          doubleTapSeekSeconds: 10,
+          localDx: dx,
+          viewportWidth: 1000,
+        );
+        expect(locked, DoubleTapAction.none);
+      }
     });
 
     test('DoubleTapSeekFeedback formats labels, accumulates, and clamps', () {
@@ -692,6 +737,180 @@ void main() {
       await tester.pump();
 
       expect(twoFingerTapCount, 0);
+    });
+
+    testWidgets(
+        'PlayerTapGestureLayer stacked under PlayerGestureDetector dispatches center play/pause and side seek',
+        (tester) async {
+      final actions = <DoubleTapAction>[];
+      var seekDragStartCount = 0;
+      final twoFingerTracker = TwoFingerTapTracker();
+      var nextPointer = 100;
+
+      Future<void> pumpPlayerGestureStack({
+        bool isDesktop = false,
+        bool isPip = false,
+        bool isPanelLocked = false,
+        bool doubleTapSeekEnabled = true,
+        int doubleTapSeekSeconds = 15,
+      }) async {
+        await tester.pumpWidget(
+          MaterialApp(
+            home: Scaffold(
+              body: SizedBox(
+                width: 500,
+                height: 300,
+                child: Listener(
+                  onPointerDown: (e) =>
+                      twoFingerTracker.handlePointerEvent(e, enabled: true),
+                  onPointerMove: (e) =>
+                      twoFingerTracker.handlePointerEvent(e, enabled: true),
+                  onPointerUp: (e) =>
+                      twoFingerTracker.handlePointerEvent(e, enabled: true),
+                  onPointerCancel: (e) =>
+                      twoFingerTracker.handlePointerEvent(e, enabled: true),
+                  child: Stack(
+                    children: [
+                      PlayerTapGestureLayer(
+                        isDesktop: isDesktop,
+                        isPip: isPip,
+                        isPanelLocked: isPanelLocked,
+                        doubleTapSeekEnabled: doubleTapSeekEnabled,
+                        doubleTapSeekSeconds: doubleTapSeekSeconds,
+                        shouldSuppressGesture: () =>
+                            twoFingerTracker.hadMultiTouchInSession,
+                        onTap: (_) {},
+                        onDoubleTapAction: actions.add,
+                      ),
+                      Positioned.fill(
+                        left: 16,
+                        top: 25,
+                        right: 15,
+                        bottom: 15,
+                        child: (isDesktop || isPanelLocked)
+                            ? const SizedBox.shrink()
+                            : PlayerGestureDetector(
+                                onSeekStart: () => seekDragStartCount++,
+                                onSeekUpdate: (_, _) {},
+                                onSeekEnd: (_) {},
+                              ),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+            ),
+          ),
+        );
+      }
+
+      Future<void> performDoubleTap(
+        Offset position, {
+        PointerDeviceKind kind = PointerDeviceKind.touch,
+      }) async {
+        final first = await tester.startGesture(
+          position,
+          pointer: nextPointer++,
+          kind: kind,
+        );
+        await tester.pump(const Duration(milliseconds: 20));
+        await first.up();
+        await tester.pump(const Duration(milliseconds: 60));
+
+        final second = await tester.startGesture(
+          position,
+          pointer: nextPointer++,
+          kind: kind,
+        );
+        await tester.pump(const Duration(milliseconds: 20));
+        await second.up();
+        await tester.pump(const Duration(milliseconds: 40));
+      }
+
+      // 1. 开启 doubleTapSeek 时：中间双击播放/暂停，左右双击按配置秒数快退/快进。
+      await pumpPlayerGestureStack(
+        doubleTapSeekEnabled: true,
+        doubleTapSeekSeconds: 15,
+      );
+      await performDoubleTap(const Offset(250, 150)); // 50% 中间区
+      await performDoubleTap(const Offset(100, 150)); // 20% 左侧区
+      await performDoubleTap(const Offset(400, 150)); // 80% 右侧区
+      expect(actions, [
+        DoubleTapAction.playOrPause,
+        DoubleTapAction.seekBackward(15),
+        DoubleTapAction.seekForward(15),
+      ]);
+
+      // 同层拖拽手势仍正常工作，不与双击层冲突。
+      final drag = await tester.startGesture(
+        const Offset(250, 150),
+        pointer: nextPointer++,
+      );
+      await tester.pump(const Duration(milliseconds: 16));
+      await drag.moveBy(const Offset(60, 0));
+      await tester.pump(const Duration(milliseconds: 16));
+      await drag.up();
+      await tester.pump();
+      expect(seekDragStartCount, 1);
+
+      // 2. 关闭 doubleTapSeek 时：左/中/右任意区域双击均退回播放/暂停。
+      actions.clear();
+      await pumpPlayerGestureStack(
+        doubleTapSeekEnabled: false,
+        doubleTapSeekSeconds: 15,
+      );
+      await performDoubleTap(const Offset(100, 150));
+      await performDoubleTap(const Offset(250, 150));
+      await performDoubleTap(const Offset(400, 150));
+      expect(actions, [
+        DoubleTapAction.playOrPause,
+        DoubleTapAction.playOrPause,
+        DoubleTapAction.playOrPause,
+      ]);
+
+      // 3. 面板锁定时不触发任何双击动作。
+      actions.clear();
+      await pumpPlayerGestureStack(
+        isPanelLocked: true,
+        doubleTapSeekEnabled: true,
+      );
+      await performDoubleTap(const Offset(250, 150));
+      await performDoubleTap(const Offset(100, 150));
+      expect(actions, isEmpty);
+
+      // 4. 画中画模式下触屏左右双击不触发快进快退，退回播放/暂停。
+      actions.clear();
+      await pumpPlayerGestureStack(
+        isPip: true,
+        doubleTapSeekEnabled: true,
+        doubleTapSeekSeconds: 15,
+      );
+      await performDoubleTap(const Offset(100, 150));
+      await performDoubleTap(const Offset(400, 150));
+      expect(actions, [
+        DoubleTapAction.playOrPause,
+        DoubleTapAction.playOrPause,
+      ]);
+
+      // 5. 桌面鼠标分支双击始终切换全屏，不误触快进或播放/暂停。
+      actions.clear();
+      await pumpPlayerGestureStack(
+        isDesktop: true,
+        doubleTapSeekEnabled: true,
+        doubleTapSeekSeconds: 15,
+      );
+      await performDoubleTap(
+        const Offset(100, 150),
+        kind: PointerDeviceKind.mouse,
+      );
+      await performDoubleTap(
+        const Offset(250, 150),
+        kind: PointerDeviceKind.mouse,
+      );
+      expect(actions, [
+        DoubleTapAction.toggleFullscreen,
+        DoubleTapAction.toggleFullscreen,
+      ]);
     });
   });
 

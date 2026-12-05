@@ -63,6 +63,11 @@ class LibraryJellyfinViewState extends State<LibraryJellyfinView> {
     );
 
     if (config.isConfigured) {
+      final hadMemoryCache = widget.tabState.cachedGroups.isNotEmpty;
+      // 冷启动内存为空时同步从 Hive 恢复紧凑分组缓存，首帧即可直接出海报墙。
+      if (!hadMemoryCache) {
+        widget.tabState.hydrateJellyfinCacheIfNeeded(config);
+      }
       final cachedGroups = widget.tabState.cachedGroups;
       if (cachedGroups.isNotEmpty) {
         _groups = List<JellyfinLibraryGroup>.unmodifiable(cachedGroups);
@@ -72,12 +77,37 @@ class LibraryJellyfinViewState extends State<LibraryJellyfinView> {
                 _groups.any((group) => group.view.id == cachedViewId)
             ? cachedViewId
             : null;
-        unawaited(_fetchLibraries(silent: true, fromInitState: true));
+        final needsColdStartSync =
+            !hadMemoryCache || widget.tabState.isJellyfinCacheFromDisk;
+        final isWarmCacheFresh =
+            !needsColdStartSync &&
+            widget.tabState.isJellyfinCacheFresh(
+              progressRevision: widget.playbackReporter.progressRevision.value,
+            );
+        if (needsColdStartSync) {
+          // 缓存已先渲染，后台静默探测最优地址并拉取最新列表（探活与首屏渲染解耦）。
+          unawaited(
+            _fetchLibraries(
+              silent: true,
+              fromInitState: true,
+              probeServerOverride: true,
+            ),
+          );
+        } else if (!isWarmCacheFresh) {
+          // 底部标签切换回来且内存缓存超过保鲜窗口时，静默刷新但不重复探测。
+          unawaited(
+            _fetchLibraries(
+              silent: true,
+              fromInitState: true,
+              probeServerOverride: false,
+            ),
+          );
+        }
       } else {
         unawaited(_fetchLibraries(fromInitState: true));
       }
     } else {
-      widget.tabState.clearJellyfinCache();
+      widget.tabState.clearJellyfinCache(clearPersisted: true);
     }
   }
 
@@ -117,7 +147,7 @@ class LibraryJellyfinViewState extends State<LibraryJellyfinView> {
               : null;
         }
       } else {
-        widget.tabState.clearJellyfinCache();
+        widget.tabState.clearJellyfinCache(clearPersisted: true);
       }
     }
   }
@@ -236,7 +266,7 @@ class LibraryJellyfinViewState extends State<LibraryJellyfinView> {
   }
 
   void _clearAllState() {
-    widget.tabState.clearJellyfinCache();
+    widget.tabState.clearJellyfinCache(clearPersisted: true);
     setState(() {
       _loading = false;
       _reconnecting = false;
@@ -264,6 +294,8 @@ class LibraryJellyfinViewState extends State<LibraryJellyfinView> {
     widget.tabState.updateJellyfinCache(
       groups: nextGroups,
       selectedViewId: nextSelectedViewId,
+      persistForConfig: widget.jellyfinService.loadConfig(),
+      progressRevision: widget.playbackReporter.progressRevision.value,
     );
     _notifyLoadingChanged();
   }
@@ -292,7 +324,7 @@ class LibraryJellyfinViewState extends State<LibraryJellyfinView> {
     }
 
     if (credentialsChanged) {
-      widget.tabState.clearJellyfinCache();
+      widget.tabState.clearJellyfinCache(clearPersisted: true);
       setState(() {
         _groups = const <JellyfinLibraryGroup>[];
         _selectedViewId = null;
@@ -316,6 +348,7 @@ class LibraryJellyfinViewState extends State<LibraryJellyfinView> {
     bool silent = false,
     bool force = false,
     bool fromInitState = false,
+    bool? probeServerOverride,
   }) async {
     if (!widget.jellyfinService.isConfigured) {
       if (fromInitState) {
@@ -324,7 +357,7 @@ class LibraryJellyfinViewState extends State<LibraryJellyfinView> {
         _failure = null;
         _groups = const <JellyfinLibraryGroup>[];
         _selectedViewId = null;
-        widget.tabState.clearJellyfinCache();
+        widget.tabState.clearJellyfinCache(clearPersisted: true);
         return;
       }
       if (!mounted) return;
@@ -368,7 +401,7 @@ class LibraryJellyfinViewState extends State<LibraryJellyfinView> {
 
     try {
       final groups = await widget.jellyfinService.fetchLibraryGroups(
-        probeServer: !silent || force,
+        probeServer: probeServerOverride ?? (!silent || force),
       );
       if (!mounted || generation != _fetchGeneration) return;
       _applyLoadedGroups(groups);
