@@ -1,12 +1,12 @@
 {
-    "schemaVersion":  1,
-    "versionName":  "2.9.7",
-    "buildNumber":  20907,
-    "minSupportedVersion":  "2.4.0+20400",
-    "apkUrl":  "https://github.com/TUYUZQJ/kazumi-selfuse/releases/download/v2.9.7/Kazumi-2.9.7.20907-arm64.apk",
-    "fileSize":  34129255,
-    "sha256":  "aac48098f3e66ca2fc5d1ed212de212d478373d73478005bfbf5272244b043bc",
-    "publishedAt":  "2026-12-06",
-    "changelog":  "1. （请在此填写本次更新内容）",
-    "downloadPageUrl":  "./"
+    "schemaVersion": 1,
+    "versionName": "2.9.7",
+    "buildNumber": 20907,
+    "minSupportedVersion": "2.4.0+20400",
+    "apkUrl": "Kazumi-2.9.7+20907-arm64.apk",
+    "fileSize": 34129255,
+    "sha256": "aac48098f3e66ca2fc5d1ed212de212d478373d73478005bfbf5272244b043bc",
+    "publishedAt": "2026-12-06",
+    "changelog": "1. 恢复弹幕功能：构建期注入弹幕服务凭据，本地自用包不再提示「缺少凭据」\n2. 底部导航支持左右跟手滑动切换 Tab（可关）：内层横滑列表优先，状态与滚动位置保留\n3. 新增「我的服务主机」：局域网与 Tailscale 主机一处维护，更新源/Jellyfin/漫画服务器/弹幕服务自动派生候选地址\n4. 网络切换后自动重探，局域网优先、失败自动降级\n5. 测试并发稳定性修复（Hive 磁盘等待改为显式轮询）",
+    "downloadPageUrl": "./"
 }
