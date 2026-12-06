@@ -626,18 +626,23 @@ abstract class _PlayerPlaybackController with Store {
         return await _discardIfNotCurrent(candidate);
       }
 
-      // 音量增强：读取设置并在播放开始时应用 mpv 音频滤镜。
-      // 关闭档位时清空滤镜，保证与未启用前行为一致。
+      // 音量增强：读取设置并在播放开始时应用 mpv 音频滤镜，同时保留 scaletempo2 变速保调滤镜。
       try {
         final platform = player.platform as NativePlayer;
         final boostMode = resolveAudioBoostMode();
         final boostFilter =
             audioBoostFilterFor(boostMode, resolveAudioBoostDb());
+        final combinedFilter = boostFilter.isEmpty
+            ? 'scaletempo2=max-speed=8'
+            : 'scaletempo2=max-speed=8,$boostFilter';
         await platform.setProperty(
           'volume-max',
           kAudioBoostVolumeMaxPercent.toString(),
         );
-        await platform.setProperty('af', boostFilter);
+        if (!isCurrentPlayer(player)) {
+          return await _discardIfNotCurrent(candidate);
+        }
+        await platform.setProperty('af', combinedFilter);
       } catch (e) {
         KazumiLogger().w(
           'PlayerController: failed to apply audio boost',
@@ -745,6 +750,42 @@ abstract class _PlayerPlaybackController with Store {
   Future<void> setVolume(double value) async {
     updateVolume(value);
     await syncVolumeToDevice(preciseVolume >= 0 ? preciseVolume : volume);
+  }
+
+  /// 将音量增强设置实时应用到当前 mpv 实例的 `af` 滤镜（保留 scaletempo2 变速保调）；
+  /// 若播放器尚未初始化则安全跳过。返回 `true` 表示已即时应用，`false` 表示将于下次起播时生效。
+  Future<bool> applyAudioBoost({
+    AudioBoostMode? mode,
+    double? customDb,
+  }) async {
+    final player = mediaPlayer;
+    if (player == null) {
+      return false;
+    }
+    try {
+      final platform = player.platform as NativePlayer;
+      final resolvedMode = mode ?? resolveAudioBoostMode();
+      final resolvedDb = customDb ?? resolveAudioBoostDb();
+      final boostFilter = audioBoostFilterFor(resolvedMode, resolvedDb);
+      final combinedFilter = boostFilter.isEmpty
+          ? 'scaletempo2=max-speed=8'
+          : 'scaletempo2=max-speed=8,$boostFilter';
+      await platform.setProperty(
+        'volume-max',
+        kAudioBoostVolumeMaxPercent.toString(),
+      );
+      if (!isCurrentPlayer(player)) {
+        return false;
+      }
+      await platform.setProperty('af', combinedFilter);
+      return true;
+    } catch (e) {
+      KazumiLogger().w(
+        'PlayerController: failed to apply audio boost at runtime',
+        error: e,
+      );
+      return false;
+    }
   }
 
   @action

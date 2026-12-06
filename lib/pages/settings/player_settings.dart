@@ -2,13 +2,16 @@ import 'dart:io';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart' show FilteringTextInputFormatter;
 import 'package:flutter_modular/flutter_modular.dart';
+import 'package:kazumi/bean/dialog/adaptive_bottom_sheet.dart';
 import 'package:kazumi/bean/dialog/dialog_helper.dart';
+import 'package:kazumi/bean/dialog/material_bottom_sheet.dart';
 import 'package:kazumi/bean/settings/settings_detail_scaffold.dart';
 import 'package:kazumi/bean/settings/settings_dropdown_tile.dart';
 import 'package:kazumi/bean/widget/split_list_row.dart';
 import 'package:kazumi/pages/player/controller/player_aspect_ratio.dart';
 import 'package:kazumi/pages/player/controller/player_audio_preference.dart';
 import 'package:kazumi/pages/player/controller/player_subtitle_style.dart';
+import 'package:kazumi/pages/player/player_gesture_controls.dart';
 import 'package:kazumi/pages/player/player_gesture_policy.dart';
 import 'package:kazumi/pages/settings/low_memory_mode_settings.dart';
 import 'package:kazumi/utils/constants.dart';
@@ -49,6 +52,7 @@ class _PlayerSettingsPageState extends State<PlayerSettingsPage> {
   late bool brightnessVolumeGesture;
   late bool doubleTapSeek;
   late int doubleTapSeekSeconds;
+  late double doubleTapSeekSideZoneRatio;
   late bool twoFingerTapScreenshot;
   late int playerButtonSkipTime;
   late int playerArrowKeySkipTime;
@@ -104,6 +108,9 @@ class _PlayerSettingsPageState extends State<PlayerSettingsPage> {
     doubleTapSeek = GStorage.getSetting<bool>(SettingsKeys.doubleTapSeek);
     doubleTapSeekSeconds = normalizeDoubleTapSeekSeconds(
       GStorage.getSetting<int>(SettingsKeys.doubleTapSeekSeconds),
+    );
+    doubleTapSeekSideZoneRatio = normalizeDoubleTapSeekSideZoneRatio(
+      GStorage.getSetting<double>(SettingsKeys.doubleTapSeekSideZoneRatio),
     );
     twoFingerTapScreenshot =
         GStorage.getSetting<bool>(SettingsKeys.twoFingerTapScreenshot);
@@ -282,6 +289,97 @@ class _PlayerSettingsPageState extends State<PlayerSettingsPage> {
         prebufferSeconds = selected;
       });
     }
+  }
+
+  Future<void> _openDoubleTapSeekRangeSheet() async {
+    await showAdaptiveBottomSheet<void>(
+      context: context,
+      builder: (sheetContext) {
+        return StatefulBuilder(
+          builder: (sheetContext, setSheetState) {
+            final compact = MediaQuery.sizeOf(sheetContext).height < 600;
+            return Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                MaterialBottomSheetHeader(
+                  title: '双击快进步长与区域',
+                  compact: compact,
+                  onClose: () => Navigator.of(sheetContext).pop(),
+                ),
+                Flexible(
+                  child: SingleChildScrollView(
+                    padding: materialBottomSheetContentPadding,
+                    child: DoubleTapSeekRangeControls(
+                      enabled: doubleTapSeek,
+                      stepSeconds: doubleTapSeekSeconds,
+                      sideZoneRatio: doubleTapSeekSideZoneRatio,
+                      onStepChanged: (seconds) async {
+                        final normalized =
+                            normalizeDoubleTapSeekSeconds(seconds);
+                        final putFuture = GStorage.putSetting<int>(
+                          SettingsKeys.doubleTapSeekSeconds,
+                          normalized,
+                        );
+                        if (mounted) {
+                          setState(() => doubleTapSeekSeconds = normalized);
+                        }
+                        if (sheetContext.mounted) {
+                          setSheetState(() {});
+                        }
+                        await putFuture;
+                      },
+                      onSideZoneRatioChanged: (ratio) async {
+                        final normalized =
+                            normalizeDoubleTapSeekSideZoneRatio(ratio);
+                        final putFuture = GStorage.putSetting<double>(
+                          SettingsKeys.doubleTapSeekSideZoneRatio,
+                          normalized,
+                        );
+                        if (mounted) {
+                          setState(
+                            () => doubleTapSeekSideZoneRatio = normalized,
+                          );
+                        }
+                        if (sheetContext.mounted) {
+                          setSheetState(() {});
+                        }
+                        await putFuture;
+                      },
+                      onReset: () async {
+                        if (mounted) {
+                          setState(() {
+                            doubleTapSeekSeconds = defaultDoubleTapSeekSeconds;
+                            doubleTapSeekSideZoneRatio =
+                                defaultDoubleTapSeekSideZoneRatio;
+                          });
+                        }
+                        if (sheetContext.mounted) {
+                          setSheetState(() {});
+                        }
+                        await Future.wait([
+                          GStorage.putSetting<int>(
+                            SettingsKeys.doubleTapSeekSeconds,
+                            defaultDoubleTapSeekSeconds,
+                          ),
+                          GStorage.putSetting<double>(
+                            SettingsKeys.doubleTapSeekSideZoneRatio,
+                            defaultDoubleTapSeekSideZoneRatio,
+                          ),
+                        ]);
+                        KazumiDialog.showToast(
+                          message:
+                              '已恢复默认（步长 $defaultDoubleTapSeekSeconds 秒，侧区 ${(defaultDoubleTapSeekSideZoneRatio * 100).round()}%）',
+                        );
+                      },
+                    ),
+                  ),
+                ),
+              ],
+            );
+          },
+        );
+      },
+    );
   }
 
   Future<void> updateButtonSkipTime() async {
@@ -623,31 +721,20 @@ class _PlayerSettingsPageState extends State<PlayerSettingsPage> {
                   setState(() {});
                 },
                 title: const Text('双击左右快进快退'),
-                description: const Text('触屏双击画面左/右区域快退或快进（中间区域不触发）'),
+                description: const Text('触屏双击画面左/右区域快退或快进（中间区域保持播放/暂停）'),
                 initialValue: doubleTapSeek,
               ),
-              SettingsDropdownTile<int>(
+              SettingsTile(
                 leading: Icons.forward_10_rounded,
                 title: const Text('双击快进步长'),
-                description: const Text('触屏双击左/右区域时的跳转秒数'),
+                description: Text(
+                  '${formatDoubleTapSeekPreview(doubleTapSeekSeconds)} · ${formatDoubleTapZoneSummary(doubleTapSeekSideZoneRatio)}',
+                ),
                 enabled: doubleTapSeek,
-                value: doubleTapSeekSeconds,
-                options: {
-                  for (final seconds in doubleTapSeekStepOptions)
-                    seconds: '$seconds 秒',
-                },
-                fallbackLabel: '$defaultDoubleTapSeekSeconds 秒',
-                onChanged: (seconds) async {
-                  final normalized = normalizeDoubleTapSeekSeconds(seconds);
-                  if (normalized == doubleTapSeekSeconds) return;
-                  await GStorage.putSetting<int>(
-                    SettingsKeys.doubleTapSeekSeconds,
-                    normalized,
-                  );
-                  if (!mounted) return;
-                  setState(() {
-                    doubleTapSeekSeconds = normalized;
-                  });
+                value: Text('$doubleTapSeekSeconds 秒'),
+                trailing: const Icon(Icons.chevron_right_rounded),
+                onPressed: (_) async {
+                  await _openDoubleTapSeekRangeSheet();
                 },
               ),
               SettingsTile.switchTile(

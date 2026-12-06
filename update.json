@@ -3,7 +3,7 @@
     "versionName": "2.9.9",
     "buildNumber": 20909,
     "minSupportedVersion": "2.4.0+20400",
-    "apkUrl": "Kazumi-2.9.9+20909-arm64.apk",
+    "apkUrl": "https://github.com/TUYUZQJ/kazumi-selfuse/releases/download/v2.9.9/Kazumi-2.9.9.20909-arm64.apk",
     "fileSize": 34168963,
     "sha256": "06d31583b9af488648906250605ec429821d92cbd8c3103280902cf9a42f5252",
     "publishedAt": "2026-12-06",

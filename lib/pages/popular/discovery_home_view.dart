@@ -35,6 +35,11 @@ class _DiscoveryHomeViewState extends State<DiscoveryHomeView> {
   static const panel = Color(0xFF1B2737);
   static const accent = Color(0xFFFFB66B);
   static const muted = Color(0xFF9BA9B7);
+  static final ColorScheme _darkColorScheme = ColorScheme.fromSeed(
+    seedColor: accent,
+    brightness: Brightness.dark,
+    surface: background,
+  );
   static const categories = <(String, String)>[
     ('推荐', ''),
     ('日常', '日常'),
@@ -109,11 +114,7 @@ class _DiscoveryHomeViewState extends State<DiscoveryHomeView> {
         : 0.0;
     return Theme(
       data: Theme.of(context).copyWith(
-        colorScheme: ColorScheme.fromSeed(
-          seedColor: accent,
-          brightness: Brightness.dark,
-          surface: background,
-        ),
+        colorScheme: _darkColorScheme,
         textTheme: Theme.of(
           context,
         ).textTheme.apply(bodyColor: Colors.white, displayColor: Colors.white),
@@ -199,11 +200,20 @@ class _DiscoveryHomeViewState extends State<DiscoveryHomeView> {
                       padding: EdgeInsets.only(bottom: bottomInset),
                       child: SizedBox(
                         height: 60,
-                        child: controller.isLoadingMore && items.isNotEmpty
-                            ? const Center(
-                                child: CircularProgressIndicator(color: accent),
-                              )
-                            : null,
+                        child: Observer(
+                          builder: (_) {
+                            final hasItems = controller.currentTag.isEmpty
+                                ? controller.trendList.isNotEmpty
+                                : controller.bangumiList.isNotEmpty;
+                            return controller.isLoadingMore && hasItems
+                                ? const Center(
+                                    child: CircularProgressIndicator(
+                                      color: accent,
+                                    ),
+                                  )
+                                : const SizedBox.shrink();
+                          },
+                        ),
                       ),
                     ),
                   ),
@@ -593,6 +603,7 @@ class _DiscoveryHomeViewState extends State<DiscoveryHomeView> {
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
               ClipRRect(
+                clipBehavior: Clip.hardEdge,
                 borderRadius: BorderRadius.circular(13),
                 child: SizedBox(
                   height: width / .69,
@@ -678,8 +689,7 @@ class _DiscoveryHomeViewState extends State<DiscoveryHomeView> {
         },
       );
 
-  Widget _artwork(
-    BuildContext context,
+  Widget _buildFallback(
     BangumiItem item,
     double width,
     double height,
@@ -691,7 +701,7 @@ class _DiscoveryHomeViewState extends State<DiscoveryHomeView> {
       Color(0xFF426466),
       Color(0xFF62514A),
     ][item.id.abs() % 4];
-    final fallback = Container(
+    return Container(
       width: width,
       height: height,
       padding: const EdgeInsets.all(16),
@@ -727,16 +737,28 @@ class _DiscoveryHomeViewState extends State<DiscoveryHomeView> {
         ],
       ),
     );
+  }
+
+  Widget _artwork(
+    BuildContext context,
+    BangumiItem item,
+    double width,
+    double height,
+  ) {
     final url = item.images['large'] ?? '';
-    if (url.isEmpty) return fallback;
+    if (url.isEmpty) return _buildFallback(item, width, height);
+    // 保持与控件宽度匹配的解码像素上限（超宽横幅不超过 1440px），同时关闭默认 500ms/1000ms 长淡入淡出。
+    final targetCacheWidth = width.cacheSize(context)?.clamp(1, 1440);
     return CachedNetworkImage(
       imageUrl: url,
       width: width,
       height: height,
-      memCacheWidth: width.cacheSize(context),
+      memCacheWidth: targetCacheWidth,
+      fadeInDuration: const Duration(milliseconds: 80),
+      fadeOutDuration: const Duration(milliseconds: 80),
       fit: BoxFit.cover,
-      placeholder: (_, _) => fallback,
-      errorWidget: (_, _, _) => fallback,
+      placeholder: (_, _) => _buildFallback(item, width, height),
+      errorWidget: (_, _, _) => _buildFallback(item, width, height),
     );
   }
 

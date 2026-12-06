@@ -87,8 +87,84 @@ class _VideoPageState extends State<VideoPage>
   late final mobx.ReactionDisposer _pipModeListener;
   LocalHistoryEntry? _desktopPipEntry;
   late ModalRoute<Object?> _route;
+  VoidCallback? _cancelPendingRouteInit;
 
   static const Duration _offlinePlayerInitDelay = Duration(milliseconds: 400);
+
+  /// 等待路由推入转场动画结束后再启动原生播放器初始化，避免 300ms 滑动/淡入
+  /// 动画与 libmpv/Texture 初始化争抢 UI 线程导致掉帧，同时保留 [minDelay] 下限
+  /// 避免与播放器首帧/桌面端 SMTC 初始化竞态。
+  void _runAfterRouteTransition(
+    Future<void> Function() action, {
+    Duration minDelay = Duration.zero,
+  }) {
+    final startedAt = DateTime.now();
+    final animation = _route.animation;
+    var cancelled = false;
+    Timer? delayTimer;
+    Timer? fallbackTimer;
+    AnimationStatusListener? statusListener;
+
+    void scheduleAction() {
+      if (cancelled || !mounted || _isExiting) return;
+      final currentStatus = animation?.status;
+      if (currentStatus == AnimationStatus.reverse ||
+          currentStatus == AnimationStatus.dismissed) {
+        return;
+      }
+      final remaining = minDelay - DateTime.now().difference(startedAt);
+      if (remaining > Duration.zero) {
+        delayTimer = Timer(remaining, () {
+          if (cancelled || !mounted || _isExiting) return;
+          final status = animation?.status;
+          if (status == AnimationStatus.reverse ||
+              status == AnimationStatus.dismissed) {
+            return;
+          }
+          _cancelPendingRouteInit = null;
+          unawaited(action());
+        });
+      } else {
+        _cancelPendingRouteInit = null;
+        unawaited(action());
+      }
+    }
+
+    void cancelAll() {
+      cancelled = true;
+      delayTimer?.cancel();
+      fallbackTimer?.cancel();
+      if (statusListener != null && animation != null) {
+        animation.removeStatusListener(statusListener);
+      }
+    }
+
+    _cancelPendingRouteInit = cancelAll;
+
+    if (animation == null || animation.isCompleted) {
+      WidgetsBinding.instance.addPostFrameCallback((_) => scheduleAction());
+      return;
+    }
+
+    var triggered = false;
+    void trigger() {
+      if (triggered || cancelled) return;
+      triggered = true;
+      fallbackTimer?.cancel();
+      if (statusListener != null) {
+        animation.removeStatusListener(statusListener);
+      }
+      scheduleAction();
+    }
+
+    statusListener = (AnimationStatus status) {
+      if (status == AnimationStatus.completed) {
+        trigger();
+      }
+    };
+    animation.addStatusListener(statusListener);
+    fallbackTimer = Timer(const Duration(milliseconds: 350), trigger);
+  }
 
   @override
   void initState() {
@@ -204,17 +280,16 @@ class _VideoPageState extends State<VideoPage>
       ));
     }
 
-    WidgetsBinding.instance.addPostFrameCallback((_) async {
-      await Future.delayed(const Duration(milliseconds: 200));
-      if (!mounted) {
-        return;
-      }
-      await changeEpisode(
-        1,
-        currentRoad: 0,
-        offset: videoPageController.historyOffset,
-      );
-    });
+    _runAfterRouteTransition(
+      () async {
+        await changeEpisode(
+          1,
+          currentRoad: 0,
+          offset: videoPageController.historyOffset,
+        );
+      },
+      minDelay: const Duration(milliseconds: 200),
+    );
   }
 
   void _flushLocalHistory() {
@@ -261,17 +336,16 @@ class _VideoPageState extends State<VideoPage>
       _revealCurrentEpisode();
     }
 
-    WidgetsBinding.instance.addPostFrameCallback((_) async {
-      await Future.delayed(const Duration(milliseconds: 150));
-      if (!mounted) {
-        return;
-      }
-      await changeEpisode(
-        videoPageController.selectedEpisode.episode,
-        currentRoad: 0,
-        offset: -1,
-      );
-    });
+    _runAfterRouteTransition(
+      () async {
+        await changeEpisode(
+          videoPageController.selectedEpisode.episode,
+          currentRoad: 0,
+          offset: -1,
+        );
+      },
+      minDelay: const Duration(milliseconds: 150),
+    );
   }
 
   void _flushJellyfinStopped() {
@@ -294,18 +368,18 @@ class _VideoPageState extends State<VideoPage>
         : videoPageController.getHistoryOffsetFor(identity);
     _revealCurrentEpisode();
 
-    WidgetsBinding.instance.addPostFrameCallback((_) async {
-      await Future.delayed(_offlinePlayerInitDelay);
-      if (!mounted) {
-        return;
-      }
+    final initialEpisode = videoPageController.selectedEpisode.episode;
+    final initialRoad = videoPageController.selectedEpisode.road;
+    final initialOffset = videoPageController.historyOffset;
 
-      await changeEpisode(
-        videoPageController.selectedEpisode.episode,
-        currentRoad: videoPageController.selectedEpisode.road,
-        offset: videoPageController.historyOffset,
-      );
-    });
+    _runAfterRouteTransition(
+      () => changeEpisode(
+        initialEpisode,
+        currentRoad: initialRoad,
+        offset: initialOffset,
+      ),
+      minDelay: _offlinePlayerInitDelay,
+    );
   }
 
   void _initOnlineMode() {
@@ -331,28 +405,34 @@ class _VideoPageState extends State<VideoPage>
     _revealCurrentEpisode();
 
     _logSubscription = videoPageController.logStream.listen((log) {
-      if (mounted) {
-        setState(() {
-          webviewLogLines.add(log);
-          if (webviewLogLines.length > 100) {
-            webviewLogLines.removeAt(0);
-          }
-        });
+      if (!mounted) return;
+      webviewLogLines.add(log);
+      if (webviewLogLines.length > 100) {
+        webviewLogLines.removeAt(0);
+      }
+      // 调试日志面板未打开时只缓存不触发整页 setState 重建。
+      if (showDebugLog) {
+        setState(() {});
       }
     });
 
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (!mounted) {
-        return;
-      }
-      changeEpisode(videoPageController.selectedEpisode.episode,
-          currentRoad: videoPageController.selectedEpisode.road,
-          offset: videoPageController.historyOffset);
+    final initialEpisode = videoPageController.selectedEpisode.episode;
+    final initialRoad = videoPageController.selectedEpisode.road;
+    final initialOffset = videoPageController.historyOffset;
+
+    _runAfterRouteTransition(() async {
+      await changeEpisode(
+        initialEpisode,
+        currentRoad: initialRoad,
+        offset: initialOffset,
+      );
     });
   }
 
   @override
   void dispose() {
+    _cancelPendingRouteInit?.call();
+    _cancelPendingRouteInit = null;
     _flushLocalHistory();
     _flushJellyfinStopped();
     playerController.tracks.onExternalSubtitleChanged = null;
@@ -400,6 +480,8 @@ class _VideoPageState extends State<VideoPage>
 
   Future<void> changeEpisode(int episode,
       {int currentRoad = 0, int offset = 0}) async {
+    _cancelPendingRouteInit?.call();
+    _cancelPendingRouteInit = null;
     if (!mounted || _isExiting) {
       return;
     }
@@ -459,6 +541,9 @@ class _VideoPageState extends State<VideoPage>
     return PopScope(
       onPopInvokedWithResult: (bool didPop, Object? result) {
         if (didPop) {
+          _cancelPendingRouteInit?.call();
+          _cancelPendingRouteInit = null;
+          videoPageController.cancelAutomaticDanmakuLoad();
           _flushLocalHistory();
           _flushJellyfinStopped();
           setState(() => _isExiting = true);
@@ -488,14 +573,14 @@ class _VideoPageState extends State<VideoPage>
                       : Observer(builder: (_) => _buildPlayerBody(layout)),
                 ),
               ),
-              tabs: hidePanels
+              tabsBuilder: hidePanels
                   ? null
-                  : (videoPageController.isJellyfinMode
+                  : (_) => videoPageController.isJellyfinMode
                       ? _buildJellyfinPanelBody()
-                      : _buildTabBody()),
-              sidePanel: hidePanels
+                      : _buildTabBody(),
+              sidePanelBuilder: hidePanels
                   ? null
-                  : VideoSidePanel(
+                  : (_) => VideoSidePanel(
                       key: _sidePanelKey,
                       fullscreen: videoPageController.isFullscreen,
                       disableAnimations: disableAnimations,
@@ -776,7 +861,6 @@ class _VideoPageState extends State<VideoPage>
 
   Widget _buildTabBody({VoidCallback? onClose}) {
     final colors = Theme.of(context).colorScheme;
-    final int episodeNum = videoPageController.commentsEpisode;
 
     Widget body = ColoredBox(
       color: colors.surface,
@@ -793,10 +877,12 @@ class _VideoPageState extends State<VideoPage>
               controller: tabController,
               children: [
                 episodePanel,
-                EpisodeCommentsSheet(
-                  episode: episodeNum,
-                  selection: videoPageController.selectedEpisode,
-                  videoPageController: videoPageController,
+                Observer(
+                  builder: (_) => EpisodeCommentsSheet(
+                    episode: videoPageController.commentsEpisode,
+                    selection: videoPageController.selectedEpisode,
+                    videoPageController: videoPageController,
+                  ),
                 ),
               ],
             ),

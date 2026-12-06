@@ -93,9 +93,10 @@ abstract class _TimelineController with Store {
       for (int i = 0; i < resBangumiCalendar.length; ++i) {
         resBangumiCalendar[i].addAll(newList[i]);
       }
-      bangumiCalendar.clear();
-      bangumiCalendar.addAll(resBangumiCalendar);
     }
+    bangumiCalendar
+      ..clear()
+      ..addAll(resBangumiCalendar);
   }
 
   @action

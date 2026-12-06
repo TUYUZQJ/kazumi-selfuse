@@ -5,6 +5,7 @@ import 'package:kazumi/modules/danmaku/danmaku_episode_response.dart';
 import 'package:kazumi/modules/danmaku/danmaku_module.dart';
 import 'package:kazumi/modules/danmaku/danmaku_search_response.dart';
 import 'package:kazumi/request/clients/danmaku_client.dart';
+import 'package:kazumi/request/core/network_exception.dart';
 import 'package:kazumi/request/config/api_endpoints.dart';
 import 'package:kazumi/services/logging/logger.dart';
 import 'package:kazumi/services/network/network_connectivity_monitor.dart';
@@ -93,10 +94,17 @@ class DanmakuApi {
   static Future<dynamic> _getPath(
     String path, {
     Map<String, dynamic>? queryParameters,
+    CancelToken? cancelToken,
     DanmakuClient? client,
     ServiceHostRegistry? registry,
   }) async {
     _ensureHooksRegistered();
+    if (cancelToken?.isCancelled ?? false) {
+      throw const NetworkException(
+        type: NetworkExceptionType.cancel,
+        message: '请求已被取消，请重新请求',
+      );
+    }
     final effectiveClient = client ?? _client;
     final generation = _invalidationGeneration;
     final candidates = resolveDanmakuApiCandidates(registry: registry);
@@ -106,17 +114,32 @@ class DanmakuApi {
     Object? lastSelfHostedError;
     StackTrace? lastSelfHostedStack;
     for (final base in ordered) {
+      if (cancelToken?.isCancelled ?? false) {
+        throw const NetworkException(
+          type: NetworkExceptionType.cancel,
+          message: '请求已被取消，请重新请求',
+        );
+      }
       final official = isOfficialDanmakuServer(base);
       try {
         final response = await effectiveClient.get(
           '$base$path',
           queryParameters: queryParameters,
+          cancelToken: cancelToken,
         );
         if (!official && generation == _invalidationGeneration) {
           _activeBaseUrl = base;
         }
         return response;
       } catch (error, stack) {
+        // 请求已被主动取消时立即终止，不再尝试后续候选地址，也不清空当前可用缓存。
+        final isCancelled = (cancelToken?.isCancelled ?? false) ||
+            (error is DioException && error.type == DioExceptionType.cancel) ||
+            (error is NetworkException &&
+                error.type == NetworkExceptionType.cancel);
+        if (isCancelled) {
+          Error.throwWithStackTrace(error, stack);
+        }
         if (generation == _invalidationGeneration && base == _activeBaseUrl) {
           _activeBaseUrl = null;
         }
@@ -145,46 +168,90 @@ class DanmakuApi {
     );
   }
 
-  static Future<int> getDanDanBangumiIDByBgmBangumiID(int bgmBangumiID) async {
+  static Future<int> getDanDanBangumiIDByBgmBangumiID(
+    int bgmBangumiID, {
+    CancelToken? cancelToken,
+    DanmakuClient? client,
+    ServiceHostRegistry? registry,
+  }) async {
     final path = ApiEndpoints.formatUrl(
       ApiEndpoints.dandanAPIInfoByBgmBangumiId,
       [bgmBangumiID],
     );
-    final jsonData = await _getPath(path);
+    final jsonData = await _getPath(
+      path,
+      cancelToken: cancelToken,
+      client: client,
+      registry: registry,
+    );
     return DanmakuEpisodeResponse.fromJson(jsonData).bangumiId;
   }
 
   static Future<DanmakuEpisodeResponse> getDanDanEpisodesByDanDanBangumiID(
-    int bangumiID,
-  ) async {
+    int bangumiID, {
+    CancelToken? cancelToken,
+    DanmakuClient? client,
+    ServiceHostRegistry? registry,
+  }) async {
     final path = ApiEndpoints.dandanAPIInfo + bangumiID.toString();
-    final jsonData = await _getPath(path);
+    final jsonData = await _getPath(
+      path,
+      cancelToken: cancelToken,
+      client: client,
+      registry: registry,
+    );
     return DanmakuEpisodeResponse.fromJson(jsonData);
   }
 
   // v2 episode search avoids the anime search's 25-result cap.
   // Fetch full episode lists separately; search results can truncate them.
-  static Future<DanmakuSearchResponse> searchAnimes(String title) async {
+  static Future<DanmakuSearchResponse> searchAnimes(
+    String title, {
+    CancelToken? cancelToken,
+    DanmakuClient? client,
+    ServiceHostRegistry? registry,
+  }) async {
     final jsonData = await _getPath(
       ApiEndpoints.dandanAPISearchEpisodes,
       queryParameters: {'anime': title, 'v2': 'true'},
+      cancelToken: cancelToken,
+      client: client,
+      registry: registry,
     );
     return DanmakuSearchResponse.fromJson(jsonData);
   }
 
   static Future<List<DanmakuEntry>> getDanDanmaku(
     int bangumiID,
-    int episode,
-  ) async {
+    int episode, {
+    CancelToken? cancelToken,
+    DanmakuClient? client,
+    ServiceHostRegistry? registry,
+  }) async {
     if (bangumiID == 0) {
       return [];
     }
     // Automatic matching relies on an undocumented episode ID convention.
-    return _getComments('$bangumiID${episode.toString().padLeft(4, '0')}');
+    return _getComments(
+      '$bangumiID${episode.toString().padLeft(4, '0')}',
+      cancelToken: cancelToken,
+      client: client,
+      registry: registry,
+    );
   }
 
-  static Future<List<DanmakuEntry>> getDanDanmakuByEpisodeID(int episodeID) =>
-      _getComments(episodeID.toString());
+  static Future<List<DanmakuEntry>> getDanDanmakuByEpisodeID(
+    int episodeID, {
+    CancelToken? cancelToken,
+    DanmakuClient? client,
+    ServiceHostRegistry? registry,
+  }) =>
+      _getComments(
+        episodeID.toString(),
+        cancelToken: cancelToken,
+        client: client,
+        registry: registry,
+      );
 
   static Future<DandanConnectionTestResult> testCredentials({
     required String appId,
@@ -197,10 +264,15 @@ class DanmakuApi {
         cancelToken: cancelToken,
       );
 
-  static Future<List<DanmakuEntry>> _getComments(String episodeID) async {
+  static Future<List<DanmakuEntry>> _getComments(
+    String episodeID, {
+    CancelToken? cancelToken,
+    DanmakuClient? client,
+    ServiceHostRegistry? registry,
+  }) async {
     final endPointPath = '${ApiEndpoints.dandanAPIComment}$episodeID';
     final conversion = DanmakuChConvert.fromValue(
-      GStorage.getSetting(SettingsKeys.danmakuChConvert),
+      GStorage.tryGetSetting(SettingsKeys.danmakuChConvert),
     );
     final jsonData = await _getPath(
       endPointPath,
@@ -208,8 +280,18 @@ class DanmakuApi {
         'withRelated': 'true',
         'chConvert': conversion.value.toString(),
       },
+      cancelToken: cancelToken,
+      client: client,
+      registry: registry,
     );
-    final List<dynamic> comments = jsonData['comments'];
+    if (jsonData['success'] == false && jsonData['comments'] == null) {
+      final errorMessage = (jsonData['errorMessage'] ?? '').toString().trim();
+      throw StateError(
+        errorMessage.isEmpty ? 'Danmaku comment request failed' : errorMessage,
+      );
+    }
+    final List<dynamic> comments =
+        jsonData['comments'] as List<dynamic>? ?? const [];
     return [for (final comment in comments) DanmakuEntry.fromJson(comment)];
   }
 }

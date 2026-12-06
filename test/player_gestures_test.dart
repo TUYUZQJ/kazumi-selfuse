@@ -4,7 +4,6 @@ import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:hive_ce/hive.dart';
-import 'package:kazumi/bean/settings/settings_dropdown_tile.dart';
 import 'package:kazumi/bean/settings/settings_list.dart';
 import 'package:kazumi/pages/player/player_adjustment_hud.dart';
 import 'package:kazumi/pages/player/player_gesture_detector.dart';
@@ -32,13 +31,26 @@ void main() {
       expect(SettingsKeys.doubleTapSeek.group, SettingGroup.player);
       expect(SettingsKeys.doubleTapSeekSeconds.defaultValue, 10);
       expect(SettingsKeys.doubleTapSeekSeconds.group, SettingGroup.player);
+      expect(SettingsKeys.doubleTapSeekSideZoneRatio.defaultValue, 0.4);
+      expect(
+        SettingsKeys.doubleTapSeekSideZoneRatio.group,
+        SettingGroup.player,
+      );
       expect(SettingsKeys.twoFingerTapScreenshot.defaultValue, isFalse);
       expect(SettingsKeys.twoFingerTapScreenshot.group, SettingGroup.player);
 
       expect(SettingsKeys.all, contains(SettingsKeys.doubleTapSeek));
       expect(SettingsKeys.all, contains(SettingsKeys.doubleTapSeekSeconds));
+      expect(
+        SettingsKeys.all,
+        contains(SettingsKeys.doubleTapSeekSideZoneRatio),
+      );
       expect(SettingsKeys.all, contains(SettingsKeys.twoFingerTapScreenshot));
       expect(doubleTapSeekStepOptions, const [5, 10, 15, 30]);
+      expect(kMinDoubleTapSeekSeconds, 2);
+      expect(kMaxDoubleTapSeekSeconds, 60);
+      expect(kMinDoubleTapSeekSideZoneRatio, 0.30);
+      expect(kMaxDoubleTapSeekSideZoneRatio, 0.45);
     });
   });
 
@@ -166,6 +178,123 @@ void main() {
         viewportWidth: 1000,
       );
       expect(fallback, DoubleTapAction.seekForward(10));
+    });
+
+    test(
+        'supports continuous 2~60s custom steps, boundary values, and safe fallback on invalid inputs',
+        () {
+      for (final step in const [2, 3, 12, 27, 45, 60]) {
+        expect(normalizeDoubleTapSeekSeconds(step), step);
+        expect(parseDoubleTapSeekSeconds('$step'), step);
+
+        final left = resolveDoubleTapAction(
+          isDesktop: false,
+          isPip: false,
+          isPanelLocked: false,
+          pointerKind: PointerDeviceKind.touch,
+          doubleTapSeekEnabled: true,
+          doubleTapSeekSeconds: step,
+          localDx: 100,
+          viewportWidth: 1000,
+        );
+        final right = resolveDoubleTapAction(
+          isDesktop: false,
+          isPip: false,
+          isPanelLocked: false,
+          pointerKind: PointerDeviceKind.touch,
+          doubleTapSeekEnabled: true,
+          doubleTapSeekSeconds: step,
+          localDx: 900,
+          viewportWidth: 1000,
+        );
+        expect(left, DoubleTapAction.seekBackward(step));
+        expect(left.seekSeconds, -step);
+        expect(right, DoubleTapAction.seekForward(step));
+        expect(right.seekSeconds, step);
+      }
+
+      // Out-of-range numeric values fall back to default 10s.
+      for (final invalid in const [0, -1, -30, 1, 61, 999]) {
+        expect(normalizeDoubleTapSeekSeconds(invalid), 10);
+        final action = resolveDoubleTapAction(
+          isDesktop: false,
+          isPip: false,
+          isPanelLocked: false,
+          pointerKind: PointerDeviceKind.touch,
+          doubleTapSeekEnabled: true,
+          doubleTapSeekSeconds: invalid,
+          localDx: 900,
+          viewportWidth: 1000,
+        );
+        expect(action, DoubleTapAction.seekForward(10));
+      }
+
+      // Empty / whitespace / non-numeric / out-of-range text falls back to 10s.
+      for (final raw in const [null, '', '   ', '0', '-5', '1', '61', '9999', 'abc']) {
+        expect(parseDoubleTapSeekSeconds(raw), 10);
+      }
+      expect(formatDoubleTapSeekPreview(2), '双击左侧 ← 2s / 双击右侧 → 2s');
+      expect(formatDoubleTapSeekPreview(60), '双击左侧 ← 60s / 双击右侧 → 60s');
+      expect(formatDoubleTapSeekPreview(0), '双击左侧 ← 10s / 双击右侧 → 10s');
+    });
+
+    test('supports adjustable 30%~45% side-zone ratio with safe fallback', () {
+      expect(normalizeDoubleTapSeekSideZoneRatio(0.30), closeTo(0.30, 0.0001));
+      expect(normalizeDoubleTapSeekSideZoneRatio(0.35), closeTo(0.35, 0.0001));
+      expect(normalizeDoubleTapSeekSideZoneRatio(0.45), closeTo(0.45, 0.0001));
+      for (final invalid in const [0.0, -0.2, 0.29, 0.46, 0.8, double.nan, double.infinity]) {
+        expect(
+          normalizeDoubleTapSeekSideZoneRatio(invalid),
+          closeTo(0.40, 0.0001),
+        );
+      }
+      expect(formatDoubleTapZoneSummary(0.30), '左 30% · 中 40% · 右 30%');
+      expect(formatDoubleTapZoneSummary(0.45), '左 45% · 中 10% · 右 45%');
+
+      // With 30% side ratio, dx=350 on width=1000 is center (play/pause), not left seek.
+      expect(
+        resolveDoubleTapAction(
+          isDesktop: false,
+          isPip: false,
+          isPanelLocked: false,
+          pointerKind: PointerDeviceKind.touch,
+          doubleTapSeekEnabled: true,
+          doubleTapSeekSeconds: 12,
+          localDx: 350,
+          viewportWidth: 1000,
+          sideZoneRatio: 0.30,
+        ),
+        DoubleTapAction.playOrPause,
+      );
+      // With 45% side ratio, dx=440 on width=1000 is left seek, dx=500 is still center.
+      expect(
+        resolveDoubleTapAction(
+          isDesktop: false,
+          isPip: false,
+          isPanelLocked: false,
+          pointerKind: PointerDeviceKind.touch,
+          doubleTapSeekEnabled: true,
+          doubleTapSeekSeconds: 12,
+          localDx: 440,
+          viewportWidth: 1000,
+          sideZoneRatio: 0.45,
+        ),
+        DoubleTapAction.seekBackward(12),
+      );
+      expect(
+        resolveDoubleTapAction(
+          isDesktop: false,
+          isPip: false,
+          isPanelLocked: false,
+          pointerKind: PointerDeviceKind.touch,
+          doubleTapSeekEnabled: true,
+          doubleTapSeekSeconds: 12,
+          localDx: 500,
+          viewportWidth: 1000,
+          sideZoneRatio: 0.45,
+        ),
+        DoubleTapAction.playOrPause,
+      );
     });
 
     test('preserves desktop mouse fullscreen, PiP, and locked panel semantics',
@@ -987,18 +1116,18 @@ void main() {
       expect(find.text('双击快进步长'), findsOneWidget);
       expect(find.text('双指点击截图'), findsOneWidget);
 
-      // Step dropdown starts disabled at 10 秒 while doubleTapSeek is OFF.
-      final stepDropdownFinder = find.ancestor(
+      // Step tile starts disabled at 10 秒 while doubleTapSeek is OFF.
+      final stepTileFinder = find.ancestor(
         of: find.text('双击快进步长'),
-        matching: find.byType(SettingsDropdownTile<int>),
+        matching: find.byType(SettingsTile<dynamic>),
       );
       expect(
-        find.descendant(of: stepDropdownFinder, matching: find.text('10 秒')),
+        find.descendant(of: stepTileFinder, matching: find.text('10 秒')),
         findsOneWidget,
       );
-      final stepDropdownBefore =
-          tester.widget<SettingsDropdownTile<int>>(stepDropdownFinder);
-      expect(stepDropdownBefore.enabled, isFalse);
+      final stepTileBefore =
+          tester.widget<SettingsTile<dynamic>>(stepTileFinder);
+      expect(stepTileBefore.enabled, isFalse);
 
       // Enable doubleTapSeek switch.
       final doubleTapTile = find.ancestor(
@@ -1014,35 +1143,46 @@ void main() {
         tester,
         () => doubleTapSwitch.onChanged!(true),
         isDone: () {
-          final currentDropdown = tester.widget<SettingsDropdownTile<int>>(
+          final currentTile = tester.widget<SettingsTile<dynamic>>(
             find.ancestor(
               of: find.text('双击快进步长'),
-              matching: find.byType(SettingsDropdownTile<int>),
+              matching: find.byType(SettingsTile<dynamic>),
             ),
           );
           return GStorage.getSetting(SettingsKeys.doubleTapSeek) == true &&
-              currentDropdown.enabled;
+              currentTile.enabled;
         },
       );
       expect(GStorage.getSetting(SettingsKeys.doubleTapSeek), isTrue);
 
-      // Step dropdown is now enabled and updates to 15s.
-      final stepDropdownAfter = tester.widget<SettingsDropdownTile<int>>(
-        find.ancestor(
-          of: find.text('双击快进步长'),
-          matching: find.byType(SettingsDropdownTile<int>),
-        ),
-      );
-      expect(stepDropdownAfter.enabled, isTrue);
+      // Open the range sheet from the enabled tile and select 15 秒 preset.
+      await tester.ensureVisible(find.text('双击快进步长'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('双击快进步长'));
+      await tester.pumpAndSettle();
+      expect(find.text('双击快进步长与区域'), findsOneWidget);
+
       await invokeRealIoAndWait(
         tester,
-        () => stepDropdownAfter.onChanged(15),
+        () {
+          final chip = tester.widget<ChoiceChip>(
+            find.byKey(const Key('double_tap_seek_preset_15')),
+          );
+          chip.onSelected!(true);
+        },
         isDone: () =>
-            GStorage.getSetting(SettingsKeys.doubleTapSeekSeconds) == 15 &&
-            find.text('15 秒').evaluate().isNotEmpty,
+            GStorage.getSetting(SettingsKeys.doubleTapSeekSeconds) == 15,
       );
       expect(GStorage.getSetting(SettingsKeys.doubleTapSeekSeconds), 15);
-      expect(find.text('15 秒'), findsOneWidget);
+      expect(find.text('双击左侧 ← 15s / 双击右侧 → 15s'), findsOneWidget);
+
+      // Close sheet and verify summary reflects 15 秒.
+      await tester.tap(find.byTooltip('关闭'));
+      await tester.pumpAndSettle();
+      expect(
+        find.descendant(of: stepTileFinder, matching: find.text('15 秒')),
+        findsOneWidget,
+      );
 
       // Toggle twoFingerTapScreenshot ON then back OFF.
       final twoFingerTile = find.ancestor(

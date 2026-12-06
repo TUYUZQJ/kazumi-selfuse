@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:math' as math;
 import 'dart:ui' show PointerDeviceKind;
 
+import 'package:dio/dio.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_modular/flutter_modular.dart';
@@ -18,10 +19,12 @@ import 'package:kazumi/modules/danmaku/danmaku_episode_response.dart';
 import 'package:kazumi/modules/danmaku/danmaku_search_response.dart';
 import 'package:kazumi/modules/danmaku/danmaku_source_memory.dart';
 import 'package:kazumi/navigation.dart';
+import 'package:kazumi/pages/player/controller/jellyfin_danmaku_matcher.dart';
 import 'package:kazumi/pages/player/controller/player_danmaku_controller.dart';
 import 'package:kazumi/request/apis/danmaku_api.dart';
 import 'package:kazumi/request/clients/danmaku_client.dart';
 import 'package:kazumi/request/config/api_endpoints.dart';
+import 'package:kazumi/request/core/network_exception.dart';
 import 'package:kazumi/services/logging/logger.dart';
 import 'package:kazumi/services/storage/storage.dart';
 import 'package:kazumi/utils/dandan_credentials.dart';
@@ -41,6 +44,10 @@ Future<void> showDanmakuSourceSheet(
   required PlayerDanmakuController danmakuController,
   required VoidCallback onBeforeApply,
   VoidCallback? onOpenCredentialsSettings,
+  JellyfinDanmakuTarget? jellyfinTarget,
+  JellyfinDanmakuMemoryStore? jellyfinMemoryStore,
+  JellyfinSearchAnimesFn? searchAnimes,
+  JellyfinFetchAnimeEpisodesFn? fetchEpisodes,
 }) async {
   Widget buildSheet(BuildContext _) => _DanmakuSourceSheet(
         bangumiId: bangumiId,
@@ -50,6 +57,10 @@ Future<void> showDanmakuSourceSheet(
         danmakuController: danmakuController,
         onBeforeApply: onBeforeApply,
         onOpenCredentialsSettings: onOpenCredentialsSettings,
+        jellyfinTarget: jellyfinTarget,
+        jellyfinMemoryStore: jellyfinMemoryStore,
+        searchAnimes: searchAnimes,
+        fetchEpisodes: fetchEpisodes,
       );
 
   if (MediaQuery.orientationOf(context) == Orientation.portrait) {
@@ -101,6 +112,10 @@ class _DanmakuSourceSheet extends StatefulWidget {
     required this.danmakuController,
     required this.onBeforeApply,
     this.onOpenCredentialsSettings,
+    this.jellyfinTarget,
+    this.jellyfinMemoryStore,
+    this.searchAnimes,
+    this.fetchEpisodes,
   });
 
   final int bangumiId;
@@ -110,6 +125,10 @@ class _DanmakuSourceSheet extends StatefulWidget {
   final PlayerDanmakuController danmakuController;
   final VoidCallback onBeforeApply;
   final VoidCallback? onOpenCredentialsSettings;
+  final JellyfinDanmakuTarget? jellyfinTarget;
+  final JellyfinDanmakuMemoryStore? jellyfinMemoryStore;
+  final JellyfinSearchAnimesFn? searchAnimes;
+  final JellyfinFetchAnimeEpisodesFn? fetchEpisodes;
 
   @override
   State<_DanmakuSourceSheet> createState() => _DanmakuSourceSheetState();
@@ -122,8 +141,14 @@ class _DanmakuSourceSheetState extends State<_DanmakuSourceSheet> {
   final _episodeJumpController = TextEditingController();
   final _episodeScrollController = ScrollController();
   late final List<String> _recentKeywords;
+  CancelToken? _requestCancelToken;
 
-  String get _historyKey => 'danmakuSearchHistory_${widget.bangumiId}';
+  JellyfinDanmakuMemoryStore get _jellyfinMemoryStore =>
+      widget.jellyfinMemoryStore ?? widget.danmakuController.jellyfinMemoryStore;
+
+  String get _historyKey => widget.jellyfinTarget != null
+      ? 'danmakuSearchHistory_jf_${widget.jellyfinTarget!.seriesId}'
+      : 'danmakuSearchHistory_${widget.bangumiId}';
 
   _SourceStep _step = _SourceStep.search;
   List<DanmakuSearchAnime> _animes = const [];
@@ -131,20 +156,43 @@ class _DanmakuSourceSheetState extends State<_DanmakuSourceSheet> {
   int? _animeId;
   String? _animeTitle;
   DanmakuSeriesSourceMemory? _rememberedSource;
+  JellyfinDanmakuMemoryEntry? _rememberedJellyfinSource;
   int? _segmentStart;
   String? _error;
   bool _loading = false;
   bool _hasMore = false;
   bool _missingCredentials = false;
 
+  CancelToken _resetRequestCancelToken() {
+    final previous = _requestCancelToken;
+    if (previous != null && !previous.isCancelled) {
+      previous.cancel('superseded');
+    }
+    final next = CancelToken();
+    _requestCancelToken = next;
+    return next;
+  }
+
+  bool _isCancelledError(Object error, CancelToken token) {
+    return token.isCancelled ||
+        (error is DioException && error.type == DioExceptionType.cancel) ||
+        (error is NetworkException && error.type == NetworkExceptionType.cancel);
+  }
+
   @override
   void initState() {
     super.initState();
     _missingCredentials = !isDanmakuServiceReady;
     _recentKeywords = GStorage.getStringListSettingByName(_historyKey).toList();
-    _rememberedSource = widget.bangumiId > 0
-        ? widget.danmakuController.sourceMemory.readForBangumi(widget.bangumiId)
-        : null;
+    if (widget.jellyfinTarget != null) {
+      _rememberedJellyfinSource =
+          _jellyfinMemoryStore.lookup(widget.jellyfinTarget!)?.entry;
+    } else {
+      _rememberedSource = widget.bangumiId > 0
+          ? widget.danmakuController.sourceMemory
+              .readForBangumi(widget.bangumiId)
+          : null;
+    }
   }
 
   void _openCredentialsSettings(BuildContext context) {
@@ -195,6 +243,11 @@ class _DanmakuSourceSheetState extends State<_DanmakuSourceSheet> {
 
   @override
   void dispose() {
+    final token = _requestCancelToken;
+    _requestCancelToken = null;
+    if (token != null && !token.isCancelled) {
+      token.cancel('sheet disposed');
+    }
     _keywordController.dispose();
     _episodeSearchController.dispose();
     _episodeJumpController.dispose();
@@ -209,7 +262,8 @@ class _DanmakuSourceSheetState extends State<_DanmakuSourceSheet> {
       return;
     }
 
-    final recordSearch = !GStorage.getSetting(SettingsKeys.privateMode);
+    final token = _resetRequestCancelToken();
+    final recordSearch = !GStorage.tryGetSetting(SettingsKeys.privateMode);
     setState(() {
       _loading = true;
       _error = null;
@@ -231,8 +285,9 @@ class _DanmakuSourceSheetState extends State<_DanmakuSourceSheet> {
       }));
     }
     try {
-      final response = await DanmakuApi.searchAnimes(keyword);
-      if (!mounted) return;
+      final searchFn = widget.searchAnimes ?? DanmakuApi.searchAnimes;
+      final response = await searchFn(keyword, cancelToken: token);
+      if (!mounted || token.isCancelled) return;
       setState(() {
         _loading = false;
         _animes = response.animes;
@@ -244,13 +299,16 @@ class _DanmakuSourceSheetState extends State<_DanmakuSourceSheet> {
         'Danmaku source search blocked: missing DanDanPlay credentials',
         error: error,
       );
-      if (!mounted) return;
+      if (!mounted || token.isCancelled) return;
       setState(() {
         _loading = false;
         _missingCredentials = true;
         _error = null;
       });
     } catch (error) {
+      if (_isCancelledError(error, token)) {
+        return;
+      }
       KazumiLogger().w('Danmaku source search failed', error: error);
       if (!mounted) return;
       setState(() {
@@ -261,6 +319,7 @@ class _DanmakuSourceSheetState extends State<_DanmakuSourceSheet> {
   }
 
   Future<void> _selectAnime(DanmakuSearchAnime anime) async {
+    final token = _resetRequestCancelToken();
     setState(() {
       _loading = true;
       _error = null;
@@ -273,9 +332,10 @@ class _DanmakuSourceSheetState extends State<_DanmakuSourceSheet> {
       _segmentStart = null;
     });
     try {
-      final response =
-          await DanmakuApi.getDanDanEpisodesByDanDanBangumiID(anime.animeId);
-      if (!mounted) return;
+      final fetchEpisodesFn = widget.fetchEpisodes ??
+          DanmakuApi.getDanDanEpisodesByDanDanBangumiID;
+      final response = await fetchEpisodesFn(anime.animeId, cancelToken: token);
+      if (!mounted || token.isCancelled) return;
       setState(() {
         _loading = false;
         _episodes = response.episodes;
@@ -286,13 +346,16 @@ class _DanmakuSourceSheetState extends State<_DanmakuSourceSheet> {
         'Danmaku episode list blocked: missing DanDanPlay credentials',
         error: error,
       );
-      if (!mounted) return;
+      if (!mounted || token.isCancelled) return;
       setState(() {
         _loading = false;
         _missingCredentials = true;
         _error = null;
       });
     } catch (error) {
+      if (_isCancelledError(error, token)) {
+        return;
+      }
       KazumiLogger().w('Danmaku episode list failed to load', error: error);
       if (!mounted) return;
       setState(() {
@@ -306,6 +369,7 @@ class _DanmakuSourceSheetState extends State<_DanmakuSourceSheet> {
     DanmakuEpisode episode,
     int episodeNumber,
   ) async {
+    final token = _resetRequestCancelToken();
     setState(() => _loading = true);
     try {
       widget.onBeforeApply();
@@ -313,10 +377,29 @@ class _DanmakuSourceSheetState extends State<_DanmakuSourceSheet> {
           .getDanDanmakuByEpisodeID(
         episode.episodeId,
         animeId: _animeId,
+        cancelToken: token,
       );
-      if (!mounted) return;
+      if (!mounted || token.isCancelled) return;
       widget.danmakuController.setDanmakuEnabled(hasDanmakus);
-      if (hasDanmakus &&
+      if (widget.jellyfinTarget != null) {
+        if (hasDanmakus && _animeId != null) {
+          try {
+            await _jellyfinMemoryStore.rememberSelection(
+              target: widget.jellyfinTarget!,
+              animeId: _animeId!,
+              animeTitle: _animeTitle ?? '',
+              episodeId: episode.episodeId,
+              episodeTitle: episode.episodeTitle,
+              sourceEpisodeNumber: episodeNumber,
+            );
+          } catch (error) {
+            KazumiLogger().w(
+              'DanmakuSourceSheet: Jellyfin 弹幕匹配记忆落盘失败',
+              error: error,
+            );
+          }
+        }
+      } else if (hasDanmakus &&
           GStorage.tryGetSetting(SettingsKeys.danmakuRememberSource) &&
           widget.bangumiId > 0 &&
           _animeId != null &&
@@ -342,7 +425,7 @@ class _DanmakuSourceSheetState extends State<_DanmakuSourceSheet> {
           );
         }
       }
-      if (!mounted) return;
+      if (!mounted || token.isCancelled) return;
       KazumiDialog.dismiss(context: context);
       KazumiDialog.showToast(
         message: hasDanmakus ? '已切换弹幕源' : '暂无弹幕',
@@ -352,13 +435,16 @@ class _DanmakuSourceSheetState extends State<_DanmakuSourceSheet> {
         'Danmaku source switch blocked: missing DanDanPlay credentials',
         error: error,
       );
-      if (!mounted) return;
+      if (!mounted || token.isCancelled) return;
       setState(() {
         _loading = false;
         _missingCredentials = true;
         _error = null;
       });
-    } catch (_) {
+    } catch (error) {
+      if (_isCancelledError(error, token)) {
+        return;
+      }
       if (!mounted) return;
       setState(() => _loading = false);
       KazumiDialog.showToast(message: '弹幕源切换失败');
@@ -366,6 +452,15 @@ class _DanmakuSourceSheetState extends State<_DanmakuSourceSheet> {
   }
 
   Future<void> _clearRememberedSource() async {
+    if (widget.jellyfinTarget != null) {
+      await _jellyfinMemoryStore.clearForTarget(widget.jellyfinTarget!);
+      if (!mounted) return;
+      setState(() {
+        _rememberedJellyfinSource = null;
+      });
+      KazumiDialog.showToast(context: context, message: '已清除该条目的弹幕匹配记忆');
+      return;
+    }
     if (widget.bangumiId <= 0) return;
     await widget.danmakuController.sourceMemory
         .clearForBangumi(widget.bangumiId);
@@ -475,7 +570,19 @@ class _DanmakuSourceSheetState extends State<_DanmakuSourceSheet> {
               ),
               if (_rememberedSource != null)
                 _RememberedSourceBanner(
-                  memory: _rememberedSource!,
+                  title: '当前番剧已记忆弹幕源',
+                  subtitle: _rememberedSource!.animeTitle.isNotEmpty
+                      ? _rememberedSource!.animeTitle
+                      : 'ID: ${_rememberedSource!.animeId}',
+                  enabled: !_loading,
+                  onClear: _clearRememberedSource,
+                )
+              else if (_rememberedJellyfinSource != null)
+                _RememberedSourceBanner(
+                  title: '当前条目已记忆弹幕匹配',
+                  subtitle: _rememberedJellyfinSource!.animeTitle.isNotEmpty
+                      ? _rememberedJellyfinSource!.animeTitle
+                      : 'ID: ${_rememberedJellyfinSource!.animeId}',
                   enabled: !_loading,
                   onClear: _clearRememberedSource,
                 ),
@@ -746,12 +853,14 @@ class _DanmakuSourceSheetState extends State<_DanmakuSourceSheet> {
 
 class _RememberedSourceBanner extends StatelessWidget {
   const _RememberedSourceBanner({
-    required this.memory,
+    required this.title,
+    required this.subtitle,
     required this.enabled,
     required this.onClear,
   });
 
-  final DanmakuSeriesSourceMemory memory;
+  final String title;
+  final String subtitle;
   final bool enabled;
   final VoidCallback onClear;
 
@@ -759,8 +868,6 @@ class _RememberedSourceBanner extends StatelessWidget {
   Widget build(BuildContext context) {
     final colors = Theme.of(context).colorScheme;
     final textTheme = Theme.of(context).textTheme;
-    final subtitle =
-        memory.animeTitle.isNotEmpty ? memory.animeTitle : 'ID: ${memory.animeId}';
 
     return Padding(
       padding: const EdgeInsets.fromLTRB(20, 2, 20, 8),
@@ -783,7 +890,7 @@ class _RememberedSourceBanner extends StatelessWidget {
                   mainAxisSize: MainAxisSize.min,
                   children: [
                     Text(
-                      '当前番剧已记忆弹幕源',
+                      title,
                       style: textTheme.labelMedium?.copyWith(
                         color: colors.onSecondaryContainer,
                         fontWeight: FontWeight.w600,

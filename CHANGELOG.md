@@ -140,5 +140,5 @@ Kazumi 自用 fork 的版本记录。上游基线见 `docs/HANDOVER.md` §6.1。
 
 ## 回滚
 
-发布产物全部在 `F:\apk`，格式 `Kazumi-<versionName>+<buildNumber>-arm64.apk`，
+发布产物全部在 `<RELEASE_DIR>`，格式 `Kazumi-<versionName>+<buildNumber>-arm64.apk`，
 SHA256 记录沿用 `docs/HANDOVER.md` §五。回滚 = 装回旧 APK + 把 `update.json` 指回旧版本。

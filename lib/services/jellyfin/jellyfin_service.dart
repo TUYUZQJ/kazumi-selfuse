@@ -996,6 +996,8 @@ class JellyfinService extends ChangeNotifier {
     JellyfinMediaItem item, {
     int? maxHeight = 450,
     int? maxWidth,
+    JellyfinConfig? config,
+    String? baseUrl,
   }) {
     if (!item.hasPrimaryImage) {
       return null;
@@ -1005,6 +1007,8 @@ class JellyfinService extends ChangeNotifier {
       item.primaryImageTag,
       maxHeight: maxHeight,
       maxWidth: maxWidth,
+      config: config,
+      baseUrl: baseUrl,
     );
   }
 
@@ -1013,19 +1017,22 @@ class JellyfinService extends ChangeNotifier {
     String? tag, {
     int? maxHeight = 450,
     int? maxWidth,
+    JellyfinConfig? config,
+    String? baseUrl,
   }) {
     final trimmedId = itemId.trim();
     if (trimmedId.isEmpty) {
       return null;
     }
 
-    final config = loadConfig();
-    if (!config.hasSession) {
+    final resolvedConfig = config ?? loadConfig();
+    if (!resolvedConfig.hasSession) {
       return null;
     }
 
-    final baseUrl = normalizeJellyfinBaseUrl(config.effectiveServerUrl);
-    if (baseUrl == null) {
+    final resolvedBaseUrl =
+        baseUrl ?? normalizeJellyfinBaseUrl(resolvedConfig.effectiveServerUrl);
+    if (resolvedBaseUrl == null) {
       return null;
     }
 
@@ -1034,11 +1041,11 @@ class JellyfinService extends ChangeNotifier {
       if (maxHeight != null) 'maxHeight': '$maxHeight',
       if (maxWidth != null) 'maxWidth': '$maxWidth',
       if (trimmedTag.isNotEmpty) 'tag': trimmedTag,
-      'api_key': config.accessToken,
+      'api_key': resolvedConfig.accessToken,
     };
 
     return Uri.parse(
-      '$baseUrl/Items/$trimmedId/Images/Primary',
+      '$resolvedBaseUrl/Items/$trimmedId/Images/Primary',
     ).replace(queryParameters: query).toString();
   }
 

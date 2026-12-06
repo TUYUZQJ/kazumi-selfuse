@@ -63,4 +63,13 @@ fastlane/.flutter/
 fastlane/.libmpv-android-video-build/
 third_party/*/build/
 *.log
-F:\澶ц偉楸?
+
+# 签名与密钥（不进仓库）
+key.properties
+android/key.properties
+*.jks
+*.keystore
+*.p12
+*.pfx
+*.pk8
+build_secrets.json

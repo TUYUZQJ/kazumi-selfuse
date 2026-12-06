@@ -959,6 +959,7 @@ class JellyfinPlayableItem {
     this.seriesName,
     this.seasonNumber,
     this.episodeNumber,
+    this.productionYear,
     this.coverUrl,
     this.runTimeTicks = 0,
     this.resumePositionTicks = 0,
@@ -971,6 +972,7 @@ class JellyfinPlayableItem {
   final String? seriesName;
   final int? seasonNumber;
   final int? episodeNumber;
+  final int? productionYear;
   final String? coverUrl;
   final int runTimeTicks;
   final int resumePositionTicks;
@@ -987,6 +989,7 @@ class JellyfinPlayableItem {
       seriesName: item.seriesName,
       seasonNumber: item.seasonNumber,
       episodeNumber: item.episodeNumber,
+      productionYear: item.productionYear,
       coverUrl: coverUrl,
       runTimeTicks: item.runTimeTicks,
       resumePositionTicks: item.playbackPositionTicks,

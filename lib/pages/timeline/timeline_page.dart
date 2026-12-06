@@ -1,5 +1,6 @@
 import 'dart:async';
 
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_mobx/flutter_mobx.dart';
 import 'package:flutter_modular/flutter_modular.dart';
@@ -212,10 +213,21 @@ class _TimelinePageState extends State<TimelinePage> {
         return Observer(builder: (context) {
           final loading = _controller.isLoading;
           final failed = _controller.isTimeOut;
-          final watchingIds = _controller.loadWatchingBangumiIds();
-          final calendar = _controller.filterCalendar(watchingIds);
+          final hasRawCalendar = _controller.bangumiCalendar.isNotEmpty;
+          final watchingIds = hasRawCalendar
+              ? _controller.loadWatchingBangumiIds()
+              : const <int>{};
+          final calendar = hasRawCalendar
+              ? _controller.filterCalendar(watchingIds)
+              : const <List<BangumiItem>>[];
+          final dayCounts = List<int>.generate(
+            7,
+            (i) => i < calendar.length ? calendar[i].length : 0,
+            growable: false,
+          );
           final today = DateTime.now();
           final currentSeason = isSameSeason(_controller.selectedDate, today);
+          final todayIndex = currentSeason ? today.weekday - 1 : null;
           final seasonHeader = seasonInAppBar
               ? null
               : _buildSeasonHeader(context,
@@ -226,8 +238,8 @@ class _TimelinePageState extends State<TimelinePage> {
           final weekSelector = Padding(
             padding: inset.copyWith(bottom: weekBottomSpacing),
             child: _TimelineWeekSelector(
-              counts: calendar.map((day) => day.length).toList(),
-              todayIndex: currentSeason ? today.weekday - 1 : null,
+              counts: dayCounts,
+              todayIndex: todayIndex,
               isLoading: loading || failed,
             ),
           );
@@ -301,6 +313,10 @@ class _TimelinePageState extends State<TimelinePage> {
                                 color: capsuleStyle
                                     ? null
                                     : theme.scaffoldBackgroundColor,
+                                counts: dayCounts,
+                                todayIndex: todayIndex,
+                                isLoading: loading || failed,
+                                inset: inset,
                                 child: weekSelector,
                               ),
                             ),
@@ -349,7 +365,9 @@ class _TimelinePageState extends State<TimelinePage> {
                                           _buildDay(
                                             context,
                                             day: day,
-                                            items: calendar[day],
+                                            items: day < calendar.length
+                                                ? calendar[day]
+                                                : const <BangumiItem>[],
                                             watchingIds: watchingIds,
                                             columns: columns,
                                             inset: inset,
@@ -571,11 +589,19 @@ class _WeekHeaderDelegate extends SliverPersistentHeaderDelegate {
   const _WeekHeaderDelegate({
     required this.height,
     this.color,
+    required this.counts,
+    required this.todayIndex,
+    required this.isLoading,
+    required this.inset,
     required this.child,
   });
 
   final double height;
   final Color? color;
+  final List<int> counts;
+  final int? todayIndex;
+  final bool isLoading;
+  final EdgeInsets inset;
   final Widget child;
 
   @override
@@ -593,5 +619,8 @@ class _WeekHeaderDelegate extends SliverPersistentHeaderDelegate {
   bool shouldRebuild(covariant _WeekHeaderDelegate oldDelegate) =>
       oldDelegate.height != height ||
       oldDelegate.color != color ||
-      oldDelegate.child != child;
+      oldDelegate.todayIndex != todayIndex ||
+      oldDelegate.isLoading != isLoading ||
+      oldDelegate.inset != inset ||
+      !listEquals(oldDelegate.counts, counts);
 }

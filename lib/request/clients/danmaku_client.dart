@@ -150,11 +150,24 @@ class DanmakuClient {
         );
         return response.data;
       } on DioException catch (e) {
+        // 已取消的请求直接映射抛出，不再等待重试。
+        if (e.type == DioExceptionType.cancel ||
+            (cancelToken?.isCancelled ?? false)) {
+          throw await NetworkErrorMapper.mapException(e);
+        }
         // 自建服务加一次重试，缓解局域网抖动。
         if (e.type == DioExceptionType.connectionTimeout ||
             e.type == DioExceptionType.receiveTimeout ||
             e.type == DioExceptionType.connectionError) {
           await Future<void>.delayed(const Duration(milliseconds: 500));
+          if (cancelToken?.isCancelled ?? false) {
+            throw await NetworkErrorMapper.mapException(
+              DioException.requestCancelled(
+                requestOptions: e.requestOptions,
+                reason: cancelToken?.cancelError?.error ?? 'cancelled',
+              ),
+            );
+          }
           try {
             final retry = await _dio.get<dynamic>(
               url,

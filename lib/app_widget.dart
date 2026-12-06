@@ -57,18 +57,26 @@ class _AppWidgetState extends State<AppWidget>
 
     try {
       final modes = await FlutterDisplayMode.supported;
-      final storageDisplay = GStorage.getSetting(SettingsKeys.displayMode);
-      DisplayMode selectedMode = DisplayMode.auto;
-      if (storageDisplay != null) {
-        selectedMode = modes.firstWhere(
-          (e) => e.toString() == storageDisplay,
-          orElse: () => DisplayMode.auto,
-        );
+      if (modes.isEmpty) return;
+      DisplayMode? active;
+      try {
+        active = await FlutterDisplayMode.active;
+      } catch (_) {
+        active = null;
       }
-      final preferred = modes.firstWhere(
-        (el) => el == selectedMode,
-        orElse: () => DisplayMode.auto,
+      final storageDisplay = GStorage.getSetting(SettingsKeys.displayMode);
+      final preferred = selectPreferredDisplayMode(
+        modes,
+        storedMode: storageDisplay,
+        activeMode: active,
       );
+      DisplayMode? currentPreferred;
+      try {
+        currentPreferred = await FlutterDisplayMode.preferred;
+      } catch (_) {
+        currentPreferred = null;
+      }
+      if (currentPreferred == preferred) return;
       await FlutterDisplayMode.setPreferredMode(preferred);
     } catch (e) {
       KazumiLogger().e('DisPlay: set preferred mode failed', error: e);
@@ -241,6 +249,7 @@ class _AppWidgetState extends State<AppWidget>
       KazumiLogger()
           .i("AppLifecycleState.resumed: Application moved to foreground");
       await MeteredNetworkService.refresh();
+      await _configurePreferredDisplayMode();
     } else if (state == AppLifecycleState.inactive) {
       KazumiLogger().i("AppLifecycleState.inactive: Application is inactive");
     }
@@ -304,4 +313,58 @@ class _AppWidgetState extends State<AppWidget>
 
     return app;
   }
+}
+
+/// 选择 Android 启动与前台恢复时的目标刷新率模式。
+///
+/// - 用户在「屏幕帧率设置」中显式选过模式（含手动选回「自动」）时，严格按用户配置生效；
+/// - 未手动配置（`storedMode == null`）时，优先匹配当前物理分辨率下最高刷新率（如 120Hz），
+///   避免部分 Android 高刷机型（如 HyperOS/MIUI）在 `preferredDisplayModeId == 0` 时被系统锁在 60Hz。
+@visibleForTesting
+DisplayMode selectPreferredDisplayMode(
+  List<DisplayMode> modes, {
+  String? storedMode,
+  DisplayMode? activeMode,
+}) {
+  if (modes.isEmpty) {
+    return DisplayMode.auto;
+  }
+  final normalizedStored = storedMode?.trim();
+  if (normalizedStored != null && normalizedStored.isNotEmpty) {
+    if (normalizedStored == DisplayMode.auto.toString()) {
+      return DisplayMode.auto;
+    }
+    for (final mode in modes) {
+      if (mode.toString() == normalizedStored) {
+        return mode;
+      }
+    }
+    // 跨设备恢复备份或切换分辨率后旧模式 ID 失效：回退到高刷优选，避免锁回 60Hz。
+  }
+
+  final discreteModes = modes.where(
+    (m) => m != DisplayMode.auto && m.width > 0 && m.height > 0 && m.refreshRate > 0,
+  );
+  if (discreteModes.isEmpty) {
+    return DisplayMode.auto;
+  }
+
+  Iterable<DisplayMode> candidates = discreteModes;
+  if (activeMode != null && activeMode.width > 0 && activeMode.height > 0) {
+    final sameResolution = discreteModes.where(
+      (m) => m.width == activeMode.width && m.height == activeMode.height,
+    );
+    if (sameResolution.isNotEmpty) {
+      candidates = sameResolution;
+    }
+  }
+
+  return candidates.reduce((best, next) {
+    if (next.refreshRate != best.refreshRate) {
+      return next.refreshRate > best.refreshRate ? next : best;
+    }
+    final nextPixels = next.width * next.height;
+    final bestPixels = best.width * best.height;
+    return nextPixels > bestPixels ? next : best;
+  });
 }

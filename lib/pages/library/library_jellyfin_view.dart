@@ -49,6 +49,8 @@ class LibraryJellyfinViewState extends State<LibraryJellyfinView> {
   bool _pendingSilentRefresh = false;
   bool _lastNotifiedLoading = false;
   late _ConfigSignature _lastConfigSignature;
+  String _lastEffectiveServerUrl = '';
+  String _lastAccessToken = '';
 
   bool get isLoading => _loading || _reconnecting;
 
@@ -57,6 +59,8 @@ class LibraryJellyfinViewState extends State<LibraryJellyfinView> {
     super.initState();
     final config = widget.jellyfinService.loadConfig();
     _lastConfigSignature = _ConfigSignature.from(config);
+    _lastEffectiveServerUrl = config.effectiveServerUrl;
+    _lastAccessToken = config.accessToken;
     widget.jellyfinService.addListener(_onServiceChanged);
     widget.playbackReporter.progressRevision.addListener(
       _onProgressRevisionChanged,
@@ -117,9 +121,10 @@ class LibraryJellyfinViewState extends State<LibraryJellyfinView> {
     if (oldWidget.jellyfinService != widget.jellyfinService) {
       oldWidget.jellyfinService.removeListener(_onServiceChanged);
       widget.jellyfinService.addListener(_onServiceChanged);
-      _lastConfigSignature = _ConfigSignature.from(
-        widget.jellyfinService.loadConfig(),
-      );
+      final updatedConfig = widget.jellyfinService.loadConfig();
+      _lastConfigSignature = _ConfigSignature.from(updatedConfig);
+      _lastEffectiveServerUrl = updatedConfig.effectiveServerUrl;
+      _lastAccessToken = updatedConfig.accessToken;
     }
     if (oldWidget.playbackReporter != widget.playbackReporter) {
       oldWidget.playbackReporter.progressRevision.removeListener(
@@ -324,6 +329,8 @@ class LibraryJellyfinViewState extends State<LibraryJellyfinView> {
     }
 
     if (credentialsChanged) {
+      _lastEffectiveServerUrl = config.effectiveServerUrl;
+      _lastAccessToken = config.accessToken;
       widget.tabState.clearJellyfinCache(clearPersisted: true);
       setState(() {
         _groups = const <JellyfinLibraryGroup>[];
@@ -331,8 +338,11 @@ class LibraryJellyfinViewState extends State<LibraryJellyfinView> {
         _failure = null;
       });
       unawaited(_fetchLibraries(force: true));
-    } else {
-      // Session metadata or probe state (active endpoint / latency) may have updated.
+    } else if (_lastEffectiveServerUrl != config.effectiveServerUrl ||
+        _lastAccessToken != config.accessToken) {
+      // 仅当实际生效地址或令牌变更时重建海报墙；纯探活延迟更新由状态栏独立监听。
+      _lastEffectiveServerUrl = config.effectiveServerUrl;
+      _lastAccessToken = config.accessToken;
       setState(() {});
     }
   }
@@ -829,6 +839,9 @@ class LibraryJellyfinViewState extends State<LibraryJellyfinView> {
     final textScaler = MediaQuery.textScalerOf(context);
     final showFilterBar = _groups.length > 1;
     final filterBarHeight = math.max(48.0, 16.0 + textScaler.scale(32.0));
+    final normalizedBaseUrl = config.hasSession
+        ? normalizeJellyfinBaseUrl(config.effectiveServerUrl)
+        : null;
 
     return LayoutBuilder(
       builder: (context, constraints) {
@@ -853,7 +866,13 @@ class LibraryJellyfinViewState extends State<LibraryJellyfinView> {
                   child: Column(
                     crossAxisAlignment: CrossAxisAlignment.stretch,
                     children: [
-                      _buildProbeStatusBar(context, config),
+                      ListenableBuilder(
+                        listenable: widget.jellyfinService,
+                        builder: (context, _) => _buildProbeStatusBar(
+                          context,
+                          widget.jellyfinService.loadConfig(),
+                        ),
+                      ),
                       if (_failure != null) ...[
                         const SizedBox(height: 8),
                         NetworkFailureBanner(
@@ -919,6 +938,8 @@ class LibraryJellyfinViewState extends State<LibraryJellyfinView> {
                           context,
                           visibleGroups[i].items[index],
                           authHeaders,
+                          config: config,
+                          baseUrl: normalizedBaseUrl,
                           tileWidth: metrics.tileWidth,
                         ),
                         childCount: visibleGroups[i].items.length,
@@ -1202,6 +1223,8 @@ class LibraryJellyfinViewState extends State<LibraryJellyfinView> {
     BuildContext context,
     JellyfinMediaItem item,
     Map<String, String> authHeaders, {
+    required JellyfinConfig config,
+    required String? baseUrl,
     required double tileWidth,
   }) {
     final theme = Theme.of(context);
@@ -1209,6 +1232,8 @@ class LibraryJellyfinViewState extends State<LibraryJellyfinView> {
     final coverUrl = widget.jellyfinService.buildPrimaryImageUrl(
       item,
       maxHeight: 450,
+      config: config,
+      baseUrl: baseUrl,
     );
     final typeLabel = item.isSeries
         ? '剧集'

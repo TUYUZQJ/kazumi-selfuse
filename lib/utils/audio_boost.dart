@@ -46,7 +46,8 @@ String audioBoostFilterFor(AudioBoostMode mode, double customDb) {
     case AudioBoostMode.strong:
       return 'loudnorm=I=-16:TP=-1.5:LRA=11';
     case AudioBoostMode.custom:
-      final db = customDb.clamp(kAudioBoostDbMin, kAudioBoostDbMax);
+      final safeDb = customDb.isFinite ? customDb : 0.0;
+      final db = safeDb.clamp(kAudioBoostDbMin, kAudioBoostDbMax);
       if (db <= 0) {
         return '';
       }
@@ -67,5 +68,8 @@ AudioBoostMode resolveAudioBoostMode() {
 /// 读取自定义增益 dB。
 double resolveAudioBoostDb() {
   final raw = GStorage.tryGetSetting(SettingsKeys.audioBoostDb);
-  return raw.clamp(kAudioBoostDbMin, kAudioBoostDbMax);
+  if (!raw.isFinite) {
+    return 0.0;
+  }
+  return raw.clamp(kAudioBoostDbMin, kAudioBoostDbMax).toDouble();
 }

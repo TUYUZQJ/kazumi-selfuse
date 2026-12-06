@@ -27,6 +27,7 @@ import 'package:kazumi/services/video_source/video_source_format.dart';
 import 'package:kazumi/pages/download/download_controller.dart';
 import 'package:kazumi/services/player/audio_controller.dart';
 import 'package:kazumi/utils/async_session.dart';
+import 'package:kazumi/utils/audio_boost.dart';
 import 'package:kazumi/utils/device.dart';
 
 export 'package:kazumi/pages/player/controller/player_models.dart';
@@ -488,6 +489,13 @@ class PlayerController implements Disposable {
     _clearMuteIfNeeded(value);
     _persistDesktopVolume(value);
   }
+
+  /// 将音量增强档位及增益实时应用到当前播放实例（未起播时安全回退为下次播放生效）。
+  Future<bool> applyAudioBoost({
+    AudioBoostMode? mode,
+    double? customDb,
+  }) =>
+      playback.applyAudioBoost(mode: mode, customDb: customDb);
 
   void syncPlaybackState() {
     playback.syncPlaybackState();

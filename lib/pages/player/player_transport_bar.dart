@@ -1,3 +1,5 @@
+import 'dart:math' as math;
+
 import 'package:flutter/material.dart';
 
 enum PlayerTimeLabelPlacement {
@@ -25,6 +27,7 @@ class PlayerTransportBar extends StatelessWidget {
     required this.timePlacement,
     required this.controls,
     required this.fullscreen,
+    this.compactTrailing,
   });
 
   final bool compact;
@@ -35,47 +38,76 @@ class PlayerTransportBar extends StatelessWidget {
   final PlayerTimeLabelPlacement timePlacement;
   final Widget controls;
   final Widget fullscreen;
+  final Widget? compactTrailing;
 
   @override
-  Widget build(BuildContext context) => compact
-      ? Row(children: [
-          playPause,
-          Expanded(child: progressBuilder(sideLabels: false)),
-          const SizedBox(width: 12),
-          timeLabel,
-          fullscreen,
-        ])
-      : Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            if (timePlacement == PlayerTimeLabelPlacement.aboveProgress)
-              Padding(
-                padding: const EdgeInsets.only(left: 10, bottom: 2),
-                child: timeLabel,
+  Widget build(BuildContext context) {
+    if (compact) {
+      // 紧凑竖屏单行底栏限制时间与倍速标签的字号放大上限，并按可用宽度约束时间标签最大占位，
+      // 避免长片（>=1h）或大字号（1.5x~2.0x）下挤扁进度条或触发水平溢出。
+      final clampedScaler = MediaQuery.textScalerOf(context).clamp(
+        minScaleFactor: 1.0,
+        maxScaleFactor: 1.25,
+      );
+      return MediaQuery(
+        data: MediaQuery.of(context).copyWith(textScaler: clampedScaler),
+        child: LayoutBuilder(
+          builder: (context, constraints) {
+            final maxTimeWidth = math.max(
+              72.0,
+              math.min(124.0, constraints.maxWidth * 0.34),
+            );
+            return Row(children: [
+              playPause,
+              Expanded(child: progressBuilder(sideLabels: false)),
+              const SizedBox(width: 6),
+              ConstrainedBox(
+                constraints: BoxConstraints(maxWidth: maxTimeWidth),
+                child: FittedBox(
+                  fit: BoxFit.scaleDown,
+                  alignment: Alignment.centerRight,
+                  child: timeLabel,
+                ),
               ),
-            Padding(
-              padding: const EdgeInsets.symmetric(horizontal: 10),
-              child: progressBuilder(
-                sideLabels:
-                    timePlacement == PlayerTimeLabelPlacement.besideProgress,
-              ),
-            ),
-            Padding(
-                padding: const EdgeInsets.symmetric(horizontal: 10),
-                child: Row(children: [
-                  playPause,
-                  nextEpisode,
-                  if (timePlacement ==
-                      PlayerTimeLabelPlacement.afterPlaybackButtons)
-                    Padding(
-                        padding: const EdgeInsets.only(left: 10),
-                        child: timeLabel),
-                  Expanded(child: controls),
-                  fullscreen,
-                ])),
-            if (timePlacement != PlayerTimeLabelPlacement.aboveProgress)
-              const SizedBox(height: 6),
-          ],
-        );
+              if (compactTrailing != null) compactTrailing!,
+              fullscreen,
+            ]);
+          },
+        ),
+      );
+    }
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        if (timePlacement == PlayerTimeLabelPlacement.aboveProgress)
+          Padding(
+            padding: const EdgeInsets.only(left: 10, bottom: 2),
+            child: timeLabel,
+          ),
+        Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 10),
+          child: progressBuilder(
+            sideLabels:
+                timePlacement == PlayerTimeLabelPlacement.besideProgress,
+          ),
+        ),
+        Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 10),
+            child: Row(children: [
+              playPause,
+              nextEpisode,
+              if (timePlacement ==
+                  PlayerTimeLabelPlacement.afterPlaybackButtons)
+                Padding(
+                    padding: const EdgeInsets.only(left: 10),
+                    child: timeLabel),
+              Expanded(child: controls),
+              fullscreen,
+            ])),
+        if (timePlacement != PlayerTimeLabelPlacement.aboveProgress)
+          const SizedBox(height: 6),
+      ],
+    );
+  }
 }

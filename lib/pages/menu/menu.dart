@@ -82,6 +82,7 @@ class _ScaffoldMenu extends State<ScaffoldMenu> with RouteAware {
   int? _animatingTargetIndex;
   bool _pendingPageSync = false;
   final Set<String> _mountedSwipeTabIds = <String>{};
+  final Map<String, Widget> _cachedSwipeTabWidgets = <String, Widget>{};
   StreamSubscription<void>? _navSettingsSub;
   DateTime? _lastExitPromptAt;
 
@@ -189,6 +190,7 @@ class _ScaffoldMenu extends State<ScaffoldMenu> with RouteAware {
   void didUpdateWidget(covariant ScaffoldMenu oldWidget) {
     super.didUpdateWidget(oldWidget);
     if (oldWidget.tabPageBuilder != widget.tabPageBuilder) {
+      _cachedSwipeTabWidgets.clear();
       if (_useSwipePages) {
         _ensurePageController();
       } else {
@@ -276,12 +278,16 @@ class _ScaffoldMenu extends State<ScaffoldMenu> with RouteAware {
       _pageController = null;
       _pendingPageSync = false;
       _mountedSwipeTabIds.clear();
+      _cachedSwipeTabWidgets.clear();
     } else if (!wasUsingSwipe && willUseSwipe) {
       _pageController = PageController(initialPage: targetIndex);
       _pendingPageSync = false;
     } else if (wasUsingSwipe && willUseSwipe) {
       // 标签增删/重排时延后一帧跳转 PageController，期间避免在旧偏移位误建未访问的重页面。
       _pendingPageSync = true;
+      final activeIds = nextMenu.menuList.map((item) => item.id).toSet();
+      _mountedSwipeTabIds.removeWhere((id) => !activeIds.contains(id));
+      _cachedSwipeTabWidgets.removeWhere((id, _) => !activeIds.contains(id));
     }
 
     setState(() {
@@ -549,11 +555,17 @@ class _ScaffoldMenu extends State<ScaffoldMenu> with RouteAware {
               );
             }
             _mountedSwipeTabIds.add(item.id);
+            // 缓存已构建的标签页 Widget 实例，避免切换标签或覆盖路由触发 setState 时
+            // 级联重建所有已挂载的常驻标签子树。
+            final tabChild = _cachedSwipeTabWidgets.putIfAbsent(
+              item.id,
+              () => pageBuilder(context, item),
+            );
             return _KeepAliveTabPage(
               key: ValueKey<String>('nav-tab-page-${item.id}'),
               isCovered: _isCovered || !isActiveTab,
               isActiveTab: isActiveTab,
-              child: pageBuilder(context, item),
+              child: tabChild,
             );
           },
           childCount: items.length,
@@ -1025,14 +1037,18 @@ class _KeepAliveTabPageState extends State<_KeepAliveTabPage>
   Widget build(BuildContext context) {
     super.build(context);
     // 非当前页向下发布 isCovered = true（停用媒体库骨架屏与我的页后台订阅）、
+    // 关闭后台 Ticker（避免离屏常驻标签内的加载动画持续 60/120fps 空转）、
     // 禁用 Hero（避免多 Tab 同番剧 ID 冲突）并屏蔽后台焦点快捷键抢占。
     return RouteVisibility(
       isCovered: widget.isCovered,
-      child: HeroMode(
-        enabled: widget.isActiveTab,
-        child: ExcludeFocus(
-          excluding: !widget.isActiveTab,
-          child: widget.child,
+      child: TickerMode(
+        enabled: !widget.isCovered,
+        child: HeroMode(
+          enabled: widget.isActiveTab,
+          child: ExcludeFocus(
+            excluding: !widget.isActiveTab,
+            child: widget.child,
+          ),
         ),
       ),
     );

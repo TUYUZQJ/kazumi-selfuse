@@ -42,6 +42,52 @@ android {
         main.java.srcDirs += 'src/main/kotlin'
     }
 
+    // 读取 release 签名配置（key.properties 不进仓库；缺失时默认回退 debug 并告警，
+    // 传入 -PrequireReleaseSigning=true 时强制失败以防静默发 debug 签名包）
+    def keystoreProperties = new Properties()
+    def keystorePropertiesFile = rootProject.file('key.properties')
+    def hasValidReleaseSigning = false
+    def releaseStoreFile = null
+    def releaseKeyAlias = null
+    def releaseKeyPassword = null
+    def releaseStorePassword = null
+    def requireReleaseSigning = (project.findProperty('requireReleaseSigning') ?: 'false').toString().toBoolean()
+    if (keystorePropertiesFile.exists()) {
+        keystorePropertiesFile.withReader('UTF-8') { reader ->
+            keystoreProperties.load(reader)
+        }
+        releaseKeyAlias = keystoreProperties['keyAlias']?.toString()?.trim()
+        releaseKeyPassword = keystoreProperties['keyPassword']?.toString()?.trim()
+        releaseStorePassword = keystoreProperties['storePassword']?.toString()?.trim()
+        def rawStoreFile = keystoreProperties['storeFile']?.toString()?.trim()
+        if (rawStoreFile) {
+            def candidateFile = new File(rawStoreFile)
+            releaseStoreFile = candidateFile.isAbsolute() ? candidateFile : rootProject.file(rawStoreFile)
+        }
+        if (releaseKeyAlias && releaseKeyPassword && releaseStorePassword && releaseStoreFile != null && releaseStoreFile.exists()) {
+            hasValidReleaseSigning = true
+        } else {
+            def msg = "Invalid android/key.properties: missing required keys (keyAlias/keyPassword/storePassword/storeFile) or keystore file not found (${releaseStoreFile})."
+            if (requireReleaseSigning) {
+                throw new GradleException(msg)
+            }
+            logger.warn("WARNING: ${msg} Release build will fall back to debug signing.")
+        }
+    } else if (requireReleaseSigning) {
+        throw new GradleException("Missing android/key.properties while -PrequireReleaseSigning=true.")
+    }
+
+    signingConfigs {
+        if (hasValidReleaseSigning) {
+            release {
+                keyAlias releaseKeyAlias
+                keyPassword releaseKeyPassword
+                storeFile releaseStoreFile
+                storePassword releaseStorePassword
+            }
+        }
+    }
+
     defaultConfig {
         // TODO: Specify your own unique Application ID (https://developer.android.com/studio/build/application-id.html).
         applicationId "com.predidit.kazumi"
@@ -55,9 +101,12 @@ android {
 
     buildTypes {
         release {
-            // TODO: Add your own signing config for the release build.
-            // Signing with the debug keys for now, so `flutter run --release` works.
-            signingConfig signingConfigs.debug
+            // 有有效 key.properties 就用固定 release 密钥（换机/重装系统后可覆盖升级）；
+            // 没有则告警并回退 debug 签名，保证本地能跑 release 构建。
+            if (!hasValidReleaseSigning) {
+                logger.warn("WARNING: android/key.properties missing or invalid; signing release build with debug keystore.")
+            }
+            signingConfig hasValidReleaseSigning ? signingConfigs.release : signingConfigs.debug
         }
     }
 

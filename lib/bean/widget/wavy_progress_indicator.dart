@@ -90,15 +90,18 @@ class _WavyProgressIndicatorState extends State<WavyProgressIndicator>
       child: SizedBox(
         height: widget.height,
         width: double.infinity,
-        child: CustomPaint(
-          painter: _WavyProgressPainter(
-            animation: _controller,
-            value: progress,
-            color: widget.color ?? colors.primary,
-            trackColor: widget.trackColor ?? colors.surfaceContainerHighest,
-            textDirection: Directionality.of(context),
-            reducedMotion:
-                MediaQuery.disableAnimationsOf(context) || !widget.animate,
+        // 高频动画波浪条置于独立图层，避免滚动列表中每帧触发整个视口重绘。
+        child: RepaintBoundary(
+          child: CustomPaint(
+            painter: _WavyProgressPainter(
+              animation: _controller,
+              value: progress,
+              color: widget.color ?? colors.primary,
+              trackColor: widget.trackColor ?? colors.surfaceContainerHighest,
+              textDirection: Directionality.of(context),
+              reducedMotion:
+                  MediaQuery.disableAnimationsOf(context) || !widget.animate,
+            ),
           ),
         ),
       ),
@@ -176,7 +179,8 @@ class _WavyProgressPainter extends CustomPainter {
       final wavelength = (value == null ? 20.0 : 40.0) * scale;
       final phase = animation.value * 4 * 2 * math.pi;
       final length = right - left;
-      final steps = math.max(1, length.ceil());
+      final stepPx = math.max(2.0, 2.0 * scale);
+      final steps = math.max(1, (length / stepPx).ceil());
       for (var i = 0; i <= steps; i++) {
         final px = left + length * i / steps;
         final edge = math.min(

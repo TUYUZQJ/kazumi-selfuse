@@ -64,6 +64,47 @@ class _CollectLibraryViewState extends State<CollectLibraryView>
   CollectSort _sort = CollectSort.recentlyChanged;
   String _query = '';
   bool _searchExpanded = false;
+  List<_CollectEntrySignature>? _cachedSignatures;
+  String? _cachedQueryText;
+  CollectLibraryQuery? _cachedQuery;
+
+  CollectLibraryQuery _resolveQuery() {
+    final current = _cachedQuery;
+    if (current != null &&
+        _cachedQueryText == _query &&
+        _cachedSignatures != null &&
+        _matchesSignatures(_cachedSignatures!, widget.entries)) {
+      return current;
+    }
+    final next = CollectLibraryQuery(widget.entries, _query);
+    _cachedSignatures = _buildSignatures(widget.entries);
+    _cachedQueryText = _query;
+    _cachedQuery = next;
+    return next;
+  }
+
+  static List<_CollectEntrySignature> _buildSignatures(
+    List<CollectedBangumi> entries,
+  ) {
+    return List<_CollectEntrySignature>.generate(
+      entries.length,
+      (i) => _CollectEntrySignature.fromEntry(entries[i]),
+      growable: false,
+    );
+  }
+
+  static bool _matchesSignatures(
+    List<_CollectEntrySignature> cached,
+    List<CollectedBangumi> current,
+  ) {
+    if (cached.length != current.length) return false;
+    for (var i = 0; i < cached.length; i++) {
+      if (!cached[i].matches(current[i])) {
+        return false;
+      }
+    }
+    return true;
+  }
 
   // The tapped tab while a tap animates, otherwise the dominant page so swipes
   // update mid-gesture. Tab switches rebuild nothing but its listeners.
@@ -151,7 +192,7 @@ class _CollectLibraryViewState extends State<CollectLibraryView>
 
   @override
   Widget build(BuildContext context) {
-    final query = CollectLibraryQuery(widget.entries, _query);
+    final query = _resolveQuery();
     final platform = Theme.of(context).platform;
     final mobile =
         platform == TargetPlatform.android || platform == TargetPlatform.iOS;
@@ -517,5 +558,81 @@ class _CollectLibraryViewState extends State<CollectLibraryView>
       icon: searching ? Icons.search_off_rounded : Icons.video_library_outlined,
       title: title,
     );
+  }
+}
+
+class _CollectEntrySignature {
+  const _CollectEntrySignature({
+    required this.bangumiItem,
+    required this.id,
+    required this.type,
+    required this.time,
+    required this.name,
+    required this.nameCn,
+    required this.airDate,
+    required this.ratingScore,
+    required this.coverUrl,
+    required this.alias,
+  });
+
+  factory _CollectEntrySignature.fromEntry(CollectedBangumi entry) {
+    final item = entry.bangumiItem;
+    return _CollectEntrySignature(
+      bangumiItem: item,
+      id: item.id,
+      type: entry.type,
+      time: entry.time,
+      name: item.name,
+      nameCn: item.nameCn,
+      airDate: item.airDate,
+      ratingScore: item.ratingScore,
+      coverUrl: item.images['large'] ?? '',
+      alias: List<String>.of(item.alias, growable: false),
+    );
+  }
+
+  final Object bangumiItem;
+  final int id;
+  final int type;
+  final DateTime time;
+  final String name;
+  final String nameCn;
+  final String airDate;
+  final double ratingScore;
+  final String coverUrl;
+  final List<String> alias;
+
+  bool matches(CollectedBangumi entry) {
+    final item = entry.bangumiItem;
+    if (entry.type != type || entry.time != time) return false;
+    if (!identical(bangumiItem, item)) {
+      if (item.id != id ||
+          item.name != name ||
+          item.nameCn != nameCn ||
+          item.airDate != airDate ||
+          item.ratingScore != ratingScore ||
+          (item.images['large'] ?? '') != coverUrl) {
+        return false;
+      }
+      if (item.alias.length != alias.length) return false;
+      for (var i = 0; i < alias.length; i++) {
+        if (item.alias[i] != alias[i]) return false;
+      }
+      return true;
+    }
+    // 同一 BangumiItem 实例也可能原地修改别名/评分/标题，逐字段核验避免缓存陈旧。
+    if (item.id != id ||
+        item.name != name ||
+        item.nameCn != nameCn ||
+        item.airDate != airDate ||
+        item.ratingScore != ratingScore ||
+        (item.images['large'] ?? '') != coverUrl ||
+        item.alias.length != alias.length) {
+      return false;
+    }
+    for (var i = 0; i < alias.length; i++) {
+      if (item.alias[i] != alias[i]) return false;
+    }
+    return true;
   }
 }

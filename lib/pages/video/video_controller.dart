@@ -1,10 +1,13 @@
 import 'dart:async';
+import 'package:dio/dio.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter_modular/flutter_modular.dart';
 import 'package:kazumi/modules/jellyfin/jellyfin_models.dart';
 import 'package:kazumi/modules/player/playback_memory_models.dart';
 import 'package:kazumi/modules/roads/road_module.dart';
+import 'package:kazumi/pages/player/controller/jellyfin_danmaku_matcher.dart';
 import 'package:kazumi/pages/player/controller/player_audio_preference.dart';
+import 'package:kazumi/pages/player/controller/player_danmaku_controller.dart';
 import 'package:kazumi/pages/video/video_playback_args.dart';
 import 'package:kazumi/plugins/plugins.dart';
 import 'package:kazumi/pages/history/history_controller.dart';
@@ -163,6 +166,7 @@ abstract class _VideoPageController with Store implements Disposable {
   final AsyncSessionOwner _playbackSessions = AsyncSessionOwner();
   final AsyncSessionOwner _danmakuSessions = AsyncSessionOwner();
   final AsyncSessionOwner _commentSessions = AsyncSessionOwner();
+  CancelToken? _danmakuCancelToken;
 
   @observable
   bool isPip = false;
@@ -204,6 +208,26 @@ abstract class _VideoPageController with Store implements Disposable {
   }
 
   bool get hasBangumiContext => !isLocalFileMode && !isJellyfinMode;
+
+  /// 是否支持弹幕能力（在线番剧、离线番剧及 Jellyfin 均支持，纯本地文件除外）。
+  bool get supportsDanmaku => !isLocalFileMode;
+
+  /// 当前正在播放的 Jellyfin 弹幕匹配目标元数据。
+  JellyfinDanmakuTarget? get currentJellyfinDanmakuTarget {
+    if (!isJellyfinMode) {
+      return null;
+    }
+    final item = currentJellyfinItem;
+    if (item == null) {
+      return null;
+    }
+    return JellyfinDanmakuTarget.fromPlayableItem(
+      item,
+      fallbackSeriesTitle: title,
+      fallbackSeriesId: _jellyfinArgs?.seriesId,
+      fallbackEpisodeIndex: selectedEpisode.episode,
+    );
+  }
   bool get hasNextOrPrevEpisode => !isLocalFileMode && roadList.isNotEmpty;
   String? get localFileUri => _localFileArgs?.uri;
   String? get localFilePath => _localFileArgs?.filePath;
@@ -649,7 +673,7 @@ abstract class _VideoPageController with Store implements Disposable {
       road: currentRoad,
     );
     _beginEpisodeSwitch(selection);
-    _danmakuSessions.cancel();
+    _cancelDanmakuRequest();
     playerController.danmaku.finishDanmakuLoad();
     _videoSourceService?.cancel();
 
@@ -860,6 +884,12 @@ abstract class _VideoPageController with Store implements Disposable {
       seriesTitle: title,
       isMovie: item.isMovie,
     );
+    final jellyfinDanmakuTarget = JellyfinDanmakuTarget.fromPlayableItem(
+      item,
+      fallbackSeriesTitle: title,
+      fallbackSeriesId: _jellyfinArgs?.seriesId,
+      fallbackEpisodeIndex: episode,
+    );
 
     jellyfinTranscodeState.value = jellyfinTranscodeState.value.copyWith(
       isTranscoding: false,
@@ -892,7 +922,7 @@ abstract class _VideoPageController with Store implements Disposable {
       bangumiId: 0,
       pluginName: '',
       episode: episode,
-      danmakuEpisodeNumber: 0,
+      danmakuEpisodeNumber: jellyfinDanmakuTarget.episodeNumber,
       httpHeaders: resolved.httpHeaders,
       adBlockerEnabled: false,
       episodeTitle: item.episodeLabel,
@@ -929,7 +959,7 @@ abstract class _VideoPageController with Store implements Disposable {
         bangumiId: 0,
         pluginName: '',
         episode: episode,
-        danmakuEpisodeNumber: 0,
+        danmakuEpisodeNumber: jellyfinDanmakuTarget.episodeNumber,
         httpHeaders: resolved.httpHeaders,
         adBlockerEnabled: false,
         episodeTitle: item.episodeLabel,
@@ -965,6 +995,14 @@ abstract class _VideoPageController with Store implements Disposable {
         jfSession,
         position: Duration(seconds: effectiveOffset),
         isPaused: !playerController.playback.autoPlay,
+      );
+      // 异步匹配并加载弹幕：匹配失败或断网绝不影响视频正常播放。
+      unawaited(
+        _loadJellyfinDanmaku(
+          playerController,
+          jellyfinDanmakuTarget,
+          session,
+        ),
       );
     } else if (session.isActive) {
       _playbackSessions.cancel();
@@ -1242,8 +1280,115 @@ abstract class _VideoPageController with Store implements Disposable {
     );
   }
 
-  void cancelAutomaticDanmakuLoad() {
+  /// 异步且可取消地加载 Jellyfin 播放弹幕，切集、退出或手动选源时立即中止在途请求。
+  Future<void> _loadJellyfinDanmaku(
+    PlayerController playerController,
+    JellyfinDanmakuTarget target,
+    AsyncSession session,
+  ) async {
+    _cancelDanmakuRequest();
+    final danmakuSession = _danmakuSessions.begin();
+    final cancelToken = CancelToken();
+    _danmakuCancelToken = cancelToken;
+    playerController.danmaku.beginDanmakuLoad();
+    try {
+      final result = await playerController.danmaku.fetchJellyfinDanmaku(
+        target,
+        cancelToken: cancelToken,
+      );
+      if (session.isStale ||
+          danmakuSession.isStale ||
+          cancelToken.isCancelled ||
+          result.isCancelled) {
+        return;
+      }
+      switch (result.status) {
+        case JellyfinDanmakuMatchStatus.matched:
+          final bool enableDanmaku =
+              GStorage.tryGetSetting(SettingsKeys.danmakuEnabledByDefault);
+          playerController.danmaku.applyDanmakuLoad(
+            DanmakuLoadResult.success(
+              danmakus: result.danmakus,
+              bangumiID: result.animeId,
+            ),
+            enableDanmaku: enableDanmaku,
+          );
+          break;
+        case JellyfinDanmakuMatchStatus.empty:
+          playerController.danmaku.applyUnavailableDanmakuLoad(
+            DanmakuLoadResult.empty(bangumiID: result.animeId),
+          );
+          break;
+        case JellyfinDanmakuMatchStatus.needsManual:
+          playerController.danmaku.applyUnavailableDanmakuLoad(
+            DanmakuLoadResult.empty(bangumiID: 0),
+          );
+          KazumiDialog.showToast(message: '匹配到多个弹幕候选，可手动选择');
+          break;
+        case JellyfinDanmakuMatchStatus.notFound:
+          playerController.danmaku.applyUnavailableDanmakuLoad(
+            DanmakuLoadResult.empty(bangumiID: 0),
+          );
+          KazumiDialog.showToast(message: '未匹配到弹幕，可手动选择');
+          break;
+        case JellyfinDanmakuMatchStatus.missingCredentials:
+          playerController.danmaku.applyUnavailableDanmakuLoad(
+            DanmakuLoadResult.missingCredentials(bangumiID: 0),
+          );
+          _showMissingDandanCredentialsToast();
+          break;
+        case JellyfinDanmakuMatchStatus.failed:
+          playerController.danmaku.applyUnavailableDanmakuLoad(
+            DanmakuLoadResult.failed(bangumiID: 0),
+          );
+          KazumiDialog.showToast(message: '弹幕加载失败，可手动选择');
+          break;
+        case JellyfinDanmakuMatchStatus.cancelled:
+          break;
+      }
+    } catch (e) {
+      if (session.isActive &&
+          danmakuSession.isActive &&
+          !cancelToken.isCancelled) {
+        playerController.danmaku.finishDanmakuLoad(disableDanmaku: true);
+        if (e is DandanCredentialsMissingException) {
+          _showMissingDandanCredentialsToast();
+        } else {
+          KazumiDialog.showToast(message: '弹幕加载失败，可手动选择');
+        }
+      }
+      KazumiLogger().w(
+        'VideoPageController: Jellyfin 弹幕加载异常',
+        error: e,
+      );
+    } finally {
+      if (identical(_danmakuCancelToken, cancelToken)) {
+        _danmakuCancelToken = null;
+      }
+    }
+  }
+
+  /// 仅供测试验证 Jellyfin 弹幕加载与取消生命周期。
+  @visibleForTesting
+  Future<void> triggerJellyfinDanmakuLoadForTest(
+    PlayerController playerController,
+    JellyfinDanmakuTarget target,
+  ) {
+    final session = _playbackSessions.begin();
+    return _loadJellyfinDanmaku(playerController, target, session);
+  }
+
+  void _cancelDanmakuRequest() {
     _danmakuSessions.cancel();
+    final token = _danmakuCancelToken;
+    _danmakuCancelToken = null;
+    if (token != null && !token.isCancelled) {
+      token.cancel('danmaku load cancelled');
+    }
+  }
+
+  void cancelAutomaticDanmakuLoad() {
+    _cancelDanmakuRequest();
   }
 
   String? _getLocalVideoPath(
@@ -1422,7 +1567,7 @@ abstract class _VideoPageController with Store implements Disposable {
     jellyfinTranscodeState.dispose();
     unawaited(fullscreen.close());
     _playbackSessions.cancel();
-    _danmakuSessions.cancel();
+    _cancelDanmakuRequest();
     _commentSessions.cancel();
     _logSubscription?.cancel();
     _logSubscription = null;

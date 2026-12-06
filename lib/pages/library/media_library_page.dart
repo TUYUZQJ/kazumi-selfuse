@@ -63,11 +63,18 @@ class _MediaLibraryPageState extends State<MediaLibraryPage> {
   late Listenable _bodyListenable;
   // 懒加载：只有访问过的分段才真正构建（媒体库首开曾一次性 init 5 个重页面）
   final Set<MediaLibrarySegment> _visitedSegments = <MediaLibrarySegment>{};
-  bool _jellyfinLoading = false;
-  bool _localBusy = false;
-  bool _mangaBusy = false;
-  bool _mangaServerLoading = false;
-  bool _neosekaiLoading = false;
+  // 加载/忙碌状态仅影响 AppBar 按钮，使用 ValueNotifier 合并进 _headerListenable，
+  // 避免任何分段加载态切换都触发整个媒体库与所有已挂载 IndexedStack 子页面重建。
+  final ValueNotifier<bool> _jellyfinLoading = ValueNotifier<bool>(false);
+  final ValueNotifier<bool> _localBusy = ValueNotifier<bool>(false);
+  final ValueNotifier<bool> _mangaBusy = ValueNotifier<bool>(false);
+  final ValueNotifier<bool> _mangaServerLoading = ValueNotifier<bool>(false);
+  final ValueNotifier<bool> _neosekaiLoading = ValueNotifier<bool>(false);
+
+  // 缓存分段标签测量结果，避免 LayoutBuilder 每次重建重复创建/排版 4-5 个 TextPainter。
+  _SegmentWidthCacheKey? _segmentWidthCacheKey;
+  double _cachedRequiredWidth = 0.0;
+  double _cachedWidestSegment = 0.0;
 
   MangaLibraryController get _mangaController {
     final provided = widget.mangaLibraryController;
@@ -145,6 +152,11 @@ class _MediaLibraryPageState extends State<MediaLibraryPage> {
 
   @override
   void dispose() {
+    _jellyfinLoading.dispose();
+    _localBusy.dispose();
+    _mangaBusy.dispose();
+    _mangaServerLoading.dispose();
+    _neosekaiLoading.dispose();
     _ownedMangaController?.dispose();
     _ownedMangaServerService?.dispose();
     _ownedNeoSekaiService?.dispose();
@@ -158,6 +170,11 @@ class _MediaLibraryPageState extends State<MediaLibraryPage> {
         _mangaController,
         _mangaServerService,
         _neosekaiService,
+        _jellyfinLoading,
+        _localBusy,
+        _mangaBusy,
+        _mangaServerLoading,
+        _neosekaiLoading,
       ]);
 
   /// 主体仅关心分段切换与 NeoSekai 开关，避免服务状态变更（如 Jellyfin 探测/漫画扫描进度）
@@ -168,113 +185,109 @@ class _MediaLibraryPageState extends State<MediaLibraryPage> {
       ]);
 
   void _onJellyfinLoadingChanged(bool loading) {
-    if (!mounted || _jellyfinLoading == loading) return;
-    setState(() => _jellyfinLoading = loading);
+    if (!mounted || _jellyfinLoading.value == loading) return;
+    _jellyfinLoading.value = loading;
   }
 
   void _onLocalBusyChanged(bool busy) {
-    if (!mounted || _localBusy == busy) return;
-    setState(() => _localBusy = busy);
+    if (!mounted || _localBusy.value == busy) return;
+    _localBusy.value = busy;
   }
 
   void _onMangaBusyChanged(bool busy) {
-    if (!mounted || _mangaBusy == busy) return;
-    setState(() => _mangaBusy = busy);
+    if (!mounted || _mangaBusy.value == busy) return;
+    _mangaBusy.value = busy;
   }
 
   void _onMangaServerLoadingChanged(bool loading) {
-    if (!mounted || _mangaServerLoading == loading) return;
-    setState(() => _mangaServerLoading = loading);
+    if (!mounted || _mangaServerLoading.value == loading) return;
+    _mangaServerLoading.value = loading;
   }
 
   void _onNeoSekaiLoadingChanged(bool loading) {
-    if (!mounted || _neosekaiLoading == loading) return;
-    setState(() => _neosekaiLoading = loading);
+    if (!mounted || _neosekaiLoading.value == loading) return;
+    _neosekaiLoading.value = loading;
   }
 
   List<Widget> _buildAppBarActions(
     MediaLibrarySegment segment, {
     required bool neosekaiEnabled,
   }) {
-    final isJellyfin = segment == MediaLibrarySegment.jellyfin;
-    final isLocal = segment == MediaLibrarySegment.local;
-    final isManga = segment == MediaLibrarySegment.manga;
-    final isMangaServer = segment == MediaLibrarySegment.mangaServer;
-    final isNeoSekai = segment == MediaLibrarySegment.neosekai;
-    final isJellyfinConfigured = widget.jellyfinService.isConfigured;
-    final hasLocalItems = widget.localHistoryController.items.isNotEmpty;
-    final hasMangaSources = _mangaController.totalSourceCount > 0;
-    final hasMangaServers = _mangaServerService.hasServers;
-
-    return <Widget>[
-      if (isJellyfin) ...[
-        if (isJellyfinConfigured)
+    // 仅查询当前激活分段对应的服务状态，避免非当前分段重复触发 loadConfig/loadProfiles。
+    return switch (segment) {
+      MediaLibrarySegment.jellyfin => <Widget>[
+          if (widget.jellyfinService.isConfigured)
+            IconButton(
+              tooltip: '刷新媒体库',
+              icon: const Icon(Icons.refresh_rounded),
+              onPressed: _jellyfinLoading.value
+                  ? null
+                  : () => _jellyfinKey.currentState?.refresh(force: true),
+            ),
           IconButton(
-            tooltip: '刷新媒体库',
-            icon: const Icon(Icons.refresh_rounded),
-            onPressed: _jellyfinLoading
-                ? null
-                : () => _jellyfinKey.currentState?.refresh(force: true),
+            tooltip: 'Jellyfin 设置',
+            icon: const Icon(Icons.settings_outlined),
+            onPressed: () => _jellyfinKey.currentState?.openSettings(),
           ),
-        IconButton(
-          tooltip: 'Jellyfin 设置',
-          icon: const Icon(Icons.settings_outlined),
-          onPressed: () => _jellyfinKey.currentState?.openSettings(),
-        ),
-      ] else if (isLocal && hasLocalItems)
-        IconButton(
-          tooltip: '清空记录',
-          icon: const Icon(Icons.delete_sweep_outlined),
-          onPressed: _localBusy
-              ? null
-              : () => _localKey.currentState?.confirmClearAll(),
-        )
-      else if (isManga) ...[
-        if (hasMangaSources)
+        ],
+      MediaLibrarySegment.local => <Widget>[
+          if (widget.localHistoryController.items.isNotEmpty)
+            IconButton(
+              tooltip: '清空记录',
+              icon: const Icon(Icons.delete_sweep_outlined),
+              onPressed: _localBusy.value
+                  ? null
+                  : () => _localKey.currentState?.confirmClearAll(),
+            ),
+        ],
+      MediaLibrarySegment.manga => <Widget>[
+          if (_mangaController.totalSourceCount > 0)
+            IconButton(
+              tooltip: '重新扫描漫画',
+              icon: const Icon(Icons.refresh_rounded),
+              onPressed: _mangaBusy.value || _mangaController.isScanning
+                  ? null
+                  : () => _mangaKey.currentState?.refresh(),
+            ),
           IconButton(
-            tooltip: '重新扫描漫画',
-            icon: const Icon(Icons.refresh_rounded),
-            onPressed: _mangaBusy || _mangaController.isScanning
+            tooltip: '管理漫画来源',
+            icon: const Icon(Icons.folder_copy_outlined),
+            onPressed: _mangaBusy.value
                 ? null
-                : () => _mangaKey.currentState?.refresh(),
+                : () => _mangaKey.currentState?.openSourceManager(),
           ),
-        IconButton(
-          tooltip: '管理漫画来源',
-          icon: const Icon(Icons.folder_copy_outlined),
-          onPressed: _mangaBusy
-              ? null
-              : () => _mangaKey.currentState?.openSourceManager(),
-        ),
-      ] else if (isMangaServer) ...[
-        if (hasMangaServers)
+        ],
+      MediaLibrarySegment.mangaServer => <Widget>[
+          if (_mangaServerService.hasServers)
+            IconButton(
+              tooltip: '刷新远程书库',
+              icon: const Icon(Icons.refresh_rounded),
+              onPressed: _mangaServerLoading.value
+                  ? null
+                  : () => _mangaServerKey.currentState?.refresh(force: true),
+            ),
           IconButton(
-            tooltip: '刷新远程书库',
-            icon: const Icon(Icons.refresh_rounded),
-            onPressed: _mangaServerLoading
-                ? null
-                : () => _mangaServerKey.currentState?.refresh(force: true),
+            tooltip: '漫画服务器设置',
+            icon: const Icon(Icons.settings_outlined),
+            onPressed: () => _mangaServerKey.currentState?.openSettings(),
           ),
-        IconButton(
-          tooltip: '漫画服务器设置',
-          icon: const Icon(Icons.settings_outlined),
-          onPressed: () => _mangaServerKey.currentState?.openSettings(),
-        ),
-      ] else if (isNeoSekai) ...[
-        if (neosekaiEnabled)
+        ],
+      MediaLibrarySegment.neosekai => <Widget>[
+          if (neosekaiEnabled)
+            IconButton(
+              tooltip: '刷新 NeoSekai',
+              icon: const Icon(Icons.refresh_rounded),
+              onPressed: _neosekaiLoading.value
+                  ? null
+                  : () => _neosekaiKey.currentState?.refresh(force: true),
+            ),
           IconButton(
-            tooltip: '刷新 NeoSekai',
-            icon: const Icon(Icons.refresh_rounded),
-            onPressed: _neosekaiLoading
-                ? null
-                : () => _neosekaiKey.currentState?.refresh(force: true),
+            tooltip: 'NeoSekai 源设置',
+            icon: const Icon(Icons.settings_outlined),
+            onPressed: () => _neosekaiKey.currentState?.openSettings(),
           ),
-        IconButton(
-          tooltip: 'NeoSekai 源设置',
-          icon: const Icon(Icons.settings_outlined),
-          onPressed: () => _neosekaiKey.currentState?.openSettings(),
-        ),
-      ],
-    ];
+        ],
+    };
   }
 
   @override
@@ -406,35 +419,51 @@ class _MediaLibraryPageState extends State<MediaLibraryPage> {
                             Theme.of(context).textTheme.labelLarge;
                         final textDirection = Directionality.of(context);
                         final locale = Localizations.maybeLocaleOf(context);
-                        var requiredWidth = 0.0;
-                        var widestSegment = 0.0;
-                        for (final definition in definitions) {
-                          final painter = TextPainter(
-                            text: TextSpan(
-                              text: definition.label,
-                              style: labelStyle,
-                            ),
-                            textDirection: textDirection,
-                            textScaler: textScaler,
-                            locale: locale,
-                            maxLines: 1,
-                          )..layout();
-                          final labelWidth = painter.width.ceilToDouble();
-                          painter.dispose();
-                          final segmentWidth = math.max(
-                            segmentMinWidth,
-                            labelWidth +
-                                (showIcons
-                                    ? segmentIconSize + segmentIconGap
-                                    : 0) +
-                                segmentPadding * 2,
-                          );
-                          requiredWidth += segmentWidth;
-                          widestSegment = math.max(widestSegment, segmentWidth);
-                        }
+                        final cacheKey = _SegmentWidthCacheKey(
+                          textScaler: textScaler,
+                          labelStyle: labelStyle,
+                          textDirection: textDirection,
+                          locale: locale,
+                          neosekaiEnabled: neosekaiEnabled,
+                          showIcons: showIcons,
+                        );
                         final gapWidth =
                             (definitions.length - 1) * segmentGap;
-                        requiredWidth += gapWidth;
+                        if (_segmentWidthCacheKey != cacheKey) {
+                          var measuredRequired = 0.0;
+                          var measuredWidest = 0.0;
+                          for (final definition in definitions) {
+                            final painter = TextPainter(
+                              text: TextSpan(
+                                text: definition.label,
+                                style: labelStyle,
+                              ),
+                              textDirection: textDirection,
+                              textScaler: textScaler,
+                              locale: locale,
+                              maxLines: 1,
+                            )..layout();
+                            final labelWidth = painter.width.ceilToDouble();
+                            painter.dispose();
+                            final segmentWidth = math.max(
+                              segmentMinWidth,
+                              labelWidth +
+                                  (showIcons
+                                      ? segmentIconSize + segmentIconGap
+                                      : 0) +
+                                  segmentPadding * 2,
+                            );
+                            measuredRequired += segmentWidth;
+                            measuredWidest =
+                                math.max(measuredWidest, segmentWidth);
+                          }
+                          measuredRequired += gapWidth;
+                          _segmentWidthCacheKey = cacheKey;
+                          _cachedRequiredWidth = measuredRequired;
+                          _cachedWidestSegment = measuredWidest;
+                        }
+                        final requiredWidth = _cachedRequiredWidth;
+                        final widestSegment = _cachedWidestSegment;
                         final availableWidth = math.max(
                           0.0,
                           constraints.maxWidth - horizontalInset * 2,
@@ -579,4 +608,42 @@ class _MediaLibraryPageState extends State<MediaLibraryPage> {
       },
     );
   }
+}
+
+class _SegmentWidthCacheKey {
+  const _SegmentWidthCacheKey({
+    required this.textScaler,
+    required this.labelStyle,
+    required this.textDirection,
+    required this.locale,
+    required this.neosekaiEnabled,
+    required this.showIcons,
+  });
+
+  final TextScaler textScaler;
+  final TextStyle? labelStyle;
+  final TextDirection textDirection;
+  final Locale? locale;
+  final bool neosekaiEnabled;
+  final bool showIcons;
+
+  @override
+  bool operator ==(Object other) =>
+      other is _SegmentWidthCacheKey &&
+      other.textScaler == textScaler &&
+      other.labelStyle == labelStyle &&
+      other.textDirection == textDirection &&
+      other.locale == locale &&
+      other.neosekaiEnabled == neosekaiEnabled &&
+      other.showIcons == showIcons;
+
+  @override
+  int get hashCode => Object.hash(
+        textScaler,
+        labelStyle,
+        textDirection,
+        locale,
+        neosekaiEnabled,
+        showIcons,
+      );
 }

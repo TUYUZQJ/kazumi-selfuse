@@ -70,8 +70,45 @@ class _PlayerProgressBarState extends State<PlayerProgressBar> {
       milliseconds:
           (widget.total.inMilliseconds * fraction.clamp(0.0, 1.0)).round());
 
+  TextPainter? _positionPainter;
+  String? _positionPainterText;
+  TextScaler? _positionPainterScaler;
+
+  TextPainter? _totalPainter;
+  String? _totalPainterText;
+  TextScaler? _totalPainterScaler;
+
+  TextPainter _resolveCachedPainter({
+    required bool isTotal,
+    required String text,
+    required TextScaler textScaler,
+  }) {
+    if (isTotal) {
+      if (_totalPainter != null &&
+          _totalPainterText == text &&
+          _totalPainterScaler == textScaler) {
+        return _totalPainter!;
+      }
+      _totalPainter?.dispose();
+      _totalPainterText = text;
+      _totalPainterScaler = textScaler;
+      return _totalPainter = _layoutLabel(text, textScaler);
+    }
+    if (_positionPainter != null &&
+        _positionPainterText == text &&
+        _positionPainterScaler == textScaler) {
+      return _positionPainter!;
+    }
+    _positionPainter?.dispose();
+    _positionPainterText = text;
+    _positionPainterScaler = textScaler;
+    return _positionPainter = _layoutLabel(text, textScaler);
+  }
+
   @override
   void dispose() {
+    _positionPainter?.dispose();
+    _totalPainter?.dispose();
     // The recognizer goes away without reporting an end, and disposal runs
     // inside a frame, so the drag is closed right after it.
     if (_dragFraction != null) {
@@ -139,15 +176,28 @@ class _PlayerProgressBarState extends State<PlayerProgressBar> {
     final color = Theme.of(context).colorScheme.primary;
     // Both labels take the width of the total time, the longest one, so the
     // track stays put while the position label changes.
-    final labelSize = widget.sideLabels
-        ? _measureLabel(durationToString(widget.total), textScaler)
+    final totalText = widget.sideLabels ? durationToString(widget.total) : null;
+    final totalPainter = totalText != null
+        ? _resolveCachedPainter(
+            isTotal: true,
+            text: totalText,
+            textScaler: textScaler,
+          )
         : null;
+    final labelSize = totalPainter?.size;
     final inset = labelSize == null ? 0.0 : labelSize.width + _labelGap;
     final height = math.max(_minTouchHeight, labelSize?.height ?? 0);
     final dragFraction = _dragFraction;
     final current = dragFraction ?? _fractionOf(widget.progress);
     final position =
         dragFraction == null ? widget.progress : _timeAt(dragFraction);
+    final positionPainter = totalPainter != null
+        ? _resolveCachedPainter(
+            isTotal: false,
+            text: durationToString(position),
+            textScaler: textScaler,
+          )
+        : null;
     return LayoutBuilder(builder: (context, constraints) {
       final track = _Track(width: constraints.maxWidth, inset: inset);
       return OverlayPortal.overlayChildLayoutBuilder(
@@ -199,9 +249,11 @@ class _PlayerProgressBarState extends State<PlayerProgressBar> {
                       labels: labelSize == null
                           ? null
                           : (
-                              position: durationToString(position),
-                              total: durationToString(widget.total),
+                              position: _positionPainterText!,
+                              total: totalText!,
                             ),
+                      positionPainter: positionPainter,
+                      totalPainter: totalPainter,
                     ),
                   ),
                 ),
@@ -316,6 +368,8 @@ class _ProgressPainter extends CustomPainter {
     required this.color,
     required this.textScaler,
     required this.labels,
+    this.positionPainter,
+    this.totalPainter,
   });
 
   final double inset;
@@ -325,6 +379,8 @@ class _ProgressPainter extends CustomPainter {
   final Color color;
   final TextScaler textScaler;
   final ({String position, String total})? labels;
+  final TextPainter? positionPainter;
+  final TextPainter? totalPainter;
 
   @override
   void paint(Canvas canvas, Size size) {
@@ -351,13 +407,39 @@ class _ProgressPainter extends CustomPainter {
     }
     final labels = this.labels;
     if (labels != null) {
-      _paintLabel(canvas, labels.position, 0, centerY);
-      _paintLabel(canvas, labels.total, size.width, centerY, alignEnd: true);
+      _paintLabel(
+        canvas,
+        labels.position,
+        0,
+        centerY,
+        cached: positionPainter,
+      );
+      _paintLabel(
+        canvas,
+        labels.total,
+        size.width,
+        centerY,
+        alignEnd: true,
+        cached: totalPainter,
+      );
     }
   }
 
-  void _paintLabel(Canvas canvas, String text, double x, double centerY,
-      {bool alignEnd = false}) {
+  void _paintLabel(
+    Canvas canvas,
+    String text,
+    double x,
+    double centerY, {
+    bool alignEnd = false,
+    TextPainter? cached,
+  }) {
+    if (cached != null) {
+      cached.paint(
+        canvas,
+        Offset(alignEnd ? x - cached.width : x, centerY - cached.height / 2),
+      );
+      return;
+    }
     final painter = _layoutLabel(text, textScaler);
     painter.paint(canvas,
         Offset(alignEnd ? x - painter.width : x, centerY - painter.height / 2));

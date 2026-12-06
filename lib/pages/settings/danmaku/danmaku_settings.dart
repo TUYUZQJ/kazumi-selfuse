@@ -7,6 +7,7 @@ import 'package:kazumi/bean/settings/settings_detail_scaffold.dart';
 import 'package:kazumi/bean/settings/settings_list.dart';
 import 'package:kazumi/pages/settings/danmaku/danmaku_ch_convert_tile.dart';
 import 'package:kazumi/pages/settings/danmaku/dandan_credentials_settings_page.dart';
+import 'package:kazumi/pages/player/controller/jellyfin_danmaku_matcher.dart';
 import 'package:kazumi/pages/settings/danmaku/danmaku_server_settings_page.dart';
 import 'package:kazumi/repositories/danmaku_source_memory_repository.dart';
 import 'package:kazumi/services/storage/storage.dart';
@@ -37,6 +38,8 @@ class _DanmakuSettingsPageState extends State<DanmakuSettingsPage> {
   late bool pauseOnDanmakuEdit;
   final DanmakuSourceMemoryRepository _sourceMemoryRepository =
       DanmakuSourceMemoryRepository();
+  final JellyfinDanmakuMemoryStore _jellyfinMemoryStore =
+      JellyfinDanmakuMemoryStore();
 
   late bool danmakuBiliBiliSource;
   late bool danmakuGamerSource;
@@ -204,6 +207,45 @@ class _DanmakuSettingsPageState extends State<DanmakuSettingsPage> {
     }
   }
 
+  Future<void> _clearJellyfinDanmakuMatchMemory() async {
+    final count = _jellyfinMemoryStore.count();
+    if (count == 0) {
+      KazumiDialog.showToast(
+        context: context,
+        message: '暂无可清除的弹幕匹配记忆',
+      );
+      return;
+    }
+    final confirmed = await KazumiDialog.show<bool>(
+          context: context,
+          builder: (dialogContext) => AlertDialog(
+            title: const Text('清除弹幕匹配记忆'),
+            content: Text('确定清除全部 $count 条 Jellyfin 媒体库弹幕匹配记忆吗？清除后下次播放将重新自动匹配或手动选择。'),
+            actions: [
+              TextButton(
+                onPressed: () =>
+                    KazumiDialog.dismiss(context: dialogContext, popWith: false),
+                child: const Text('取消'),
+              ),
+              TextButton(
+                onPressed: () =>
+                    KazumiDialog.dismiss(context: dialogContext, popWith: true),
+                child: const Text('清除'),
+              ),
+            ],
+          ),
+        ) ??
+        false;
+    if (!confirmed) return;
+    await _jellyfinMemoryStore.clearAll();
+    if (!mounted) return;
+    setState(() {});
+    KazumiDialog.showToast(
+      context: context,
+      message: '已清除弹幕匹配记忆',
+    );
+  }
+
   Future<void> resetDanmakuSettings() async {
     final bool shouldReset = await KazumiDialog.show<bool>(
           builder: (context) => AlertDialog(
@@ -282,6 +324,7 @@ class _DanmakuSettingsPageState extends State<DanmakuSettingsPage> {
   @override
   Widget build(BuildContext context) {
     final rememberedCount = _sourceMemoryRepository.count();
+    final jellyfinMemoryCount = _jellyfinMemoryStore.count();
     final dandanCredentialsStatus = switch (resolveDandanCredentials().source) {
       DandanCredentialsSource.runtime => '已配置（运行时）',
       DandanCredentialsSource.compileTime => '已配置（编译期内置）',
@@ -376,6 +419,18 @@ class _DanmakuSettingsPageState extends State<DanmakuSettingsPage> {
                 ),
                 trailing: const Icon(Icons.chevron_right_rounded),
                 onPressed: (_) => _showRememberedDanmakuSourcesDialog(),
+              ),
+              SettingsTile(
+                key: const Key('clear_jellyfin_danmaku_memory_tile'),
+                leading: Icons.delete_sweep_rounded,
+                title: const Text('清除弹幕匹配记忆'),
+                description: Text(
+                  jellyfinMemoryCount == 0
+                      ? '暂无 Jellyfin 媒体库弹幕匹配记忆'
+                      : '已记忆 $jellyfinMemoryCount 条 Jellyfin 弹幕匹配，点击清除',
+                ),
+                trailing: const Icon(Icons.chevron_right_rounded),
+                onPressed: (_) => _clearJellyfinDanmakuMatchMemory(),
               ),
             ],
           ),

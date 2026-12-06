@@ -1,9 +1,11 @@
 // ignore_for_file: library_private_types_in_public_api
 
 import 'package:canvas_danmaku/canvas_danmaku.dart' as canvas;
+import 'package:dio/dio.dart';
 import 'package:kazumi/modules/danmaku/danmaku_episode_response.dart';
 import 'package:kazumi/modules/danmaku/danmaku_module.dart';
 import 'package:kazumi/pages/download/download_controller.dart';
+import 'package:kazumi/pages/player/controller/jellyfin_danmaku_matcher.dart';
 import 'package:kazumi/repositories/danmaku_source_memory_repository.dart';
 import 'package:kazumi/request/apis/danmaku_api.dart';
 import 'package:kazumi/request/clients/danmaku_client.dart';
@@ -20,6 +22,7 @@ class PlayerDanmakuController extends _PlayerDanmakuController
     required super.isLocalPlayback,
     required super.downloadController,
     super.memoryRepository,
+    super.jellyfinMatcher,
     super.resolveDefaultBangumiId,
     super.fetchByAnimeAndEpisode,
     super.fetchByEpisodeId,
@@ -28,8 +31,28 @@ class PlayerDanmakuController extends _PlayerDanmakuController
   });
 
   @override
-  Future<bool> getDanDanmakuByEpisodeID(int episodeID, {int? animeId}) {
-    return _loadDanDanmakuByEpisodeID(episodeID, animeId: animeId);
+  Future<bool> getDanDanmakuByEpisodeID(
+    int episodeID, {
+    int? animeId,
+    CancelToken? cancelToken,
+  }) {
+    return _loadDanDanmakuByEpisodeID(
+      episodeID,
+      animeId: animeId,
+      cancelToken: cancelToken,
+    );
+  }
+
+  /// Jellyfin 媒体库弹幕记忆仓库（供手动面板与设置页共用）。
+  JellyfinDanmakuMemoryStore get jellyfinMemoryStore =>
+      _jellyfinMatcher.memoryStore;
+
+  /// 为 Jellyfin 播放条目异步自动匹配并拉取弹幕（可取消，不影响番剧链路）。
+  Future<JellyfinDanmakuMatchResult> fetchJellyfinDanmaku(
+    JellyfinDanmakuTarget target, {
+    CancelToken? cancelToken,
+  }) {
+    return _jellyfinMatcher.matchAndLoad(target, cancelToken: cancelToken);
   }
 }
 
@@ -171,6 +194,7 @@ abstract class _PlayerDanmakuController with Store {
     required this.isLocalPlayback,
     required this.downloadController,
     IDanmakuSourceMemoryRepository? memoryRepository,
+    JellyfinDanmakuMatcher? jellyfinMatcher,
     Future<int> Function(int bgmBangumiId)? resolveDefaultBangumiId,
     Future<List<DanmakuEntry>> Function(int animeId, int episode)?
         fetchByAnimeAndEpisode,
@@ -178,12 +202,14 @@ abstract class _PlayerDanmakuController with Store {
     Future<DanmakuEpisodeResponse> Function(int animeId)? fetchAnimeEpisodes,
     bool Function()? isRememberSourceEnabled,
   })  : _memoryRepository = memoryRepository ?? DanmakuSourceMemoryRepository(),
+        _jellyfinMatcher = jellyfinMatcher ?? JellyfinDanmakuMatcher(),
         _resolveDefaultBangumiId = resolveDefaultBangumiId ??
             DanmakuApi.getDanDanBangumiIDByBgmBangumiID,
         _fetchByAnimeAndEpisode =
             fetchByAnimeAndEpisode ?? DanmakuApi.getDanDanmaku,
         _fetchByEpisodeId =
             fetchByEpisodeId ?? DanmakuApi.getDanDanmakuByEpisodeID,
+        _usesDefaultFetchByEpisodeId = fetchByEpisodeId == null,
         _fetchAnimeEpisodes = fetchAnimeEpisodes ??
             DanmakuApi.getDanDanEpisodesByDanDanBangumiID,
         _isRememberSourceEnabled =
@@ -192,10 +218,12 @@ abstract class _PlayerDanmakuController with Store {
   final bool Function() isLocalPlayback;
   final DownloadController downloadController;
   final IDanmakuSourceMemoryRepository _memoryRepository;
+  final JellyfinDanmakuMatcher _jellyfinMatcher;
   final Future<int> Function(int bgmBangumiId) _resolveDefaultBangumiId;
   final Future<List<DanmakuEntry>> Function(int animeId, int episode)
       _fetchByAnimeAndEpisode;
   final Future<List<DanmakuEntry>> Function(int episodeId) _fetchByEpisodeId;
+  final bool _usesDefaultFetchByEpisodeId;
   final Future<DanmakuEpisodeResponse> Function(int animeId)
       _fetchAnimeEpisodes;
   final bool Function() _isRememberSourceEnabled;
@@ -218,6 +246,7 @@ abstract class _PlayerDanmakuController with Store {
 
   int bangumiID = 0;
   int _scheduledDanmakuGeneration = 0;
+  int _danmakuLoadEpoch = 0;
 
   int get scheduledDanmakuGeneration => _scheduledDanmakuGeneration;
 
@@ -272,6 +301,7 @@ abstract class _PlayerDanmakuController with Store {
 
   @action
   void beginDanmakuLoad() {
+    _danmakuLoadEpoch++;
     danDanmakus.clear();
     danmakuLoading = true;
   }
@@ -578,23 +608,41 @@ abstract class _PlayerDanmakuController with Store {
   Future<bool> _loadDanDanmakuByEpisodeID(
     int episodeID, {
     int? animeId,
+    CancelToken? cancelToken,
   }) async {
+    if (cancelToken?.isCancelled ?? false) {
+      return false;
+    }
+    final epoch = ++_danmakuLoadEpoch;
     KazumiLogger().i('PlayerController: attempting to get danmaku $episodeID');
     runInAction(() => danmakuLoading = true);
     try {
       clearAndInvalidateScheduledDanmakus();
       danDanmakus.clear();
-      final res = await _fetchByEpisodeId(episodeID);
+      final res = _usesDefaultFetchByEpisodeId
+          ? await DanmakuApi.getDanDanmakuByEpisodeID(
+              episodeID,
+              cancelToken: cancelToken,
+            )
+          : await _fetchByEpisodeId(episodeID);
+      if ((cancelToken?.isCancelled ?? false) || epoch != _danmakuLoadEpoch) {
+        return false;
+      }
       if (animeId != null && animeId > 0) {
         bangumiID = animeId;
       }
       addDanmakus(res);
       return res.isNotEmpty;
     } catch (e) {
+      if ((cancelToken?.isCancelled ?? false) || epoch != _danmakuLoadEpoch) {
+        return false;
+      }
       KazumiLogger().w('PlayerController: failed to get danmaku', error: e);
       rethrow;
     } finally {
-      runInAction(() => danmakuLoading = false);
+      if (epoch == _danmakuLoadEpoch) {
+        runInAction(() => danmakuLoading = false);
+      }
     }
   }
 

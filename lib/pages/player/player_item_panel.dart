@@ -13,7 +13,8 @@ import 'package:kazumi/modules/jellyfin/jellyfin_models.dart';
 import 'package:kazumi/pages/player/player_adjustment_hud.dart';
 import 'package:kazumi/pages/player/player_gesture_policy.dart';
 import 'package:kazumi/pages/player/danmaku_destination_sheet.dart';
-import 'package:kazumi/pages/player/controller/player_aspect_ratio.dart';
+import 'package:kazumi/pages/player/player_settings_sheet.dart';
+import 'package:kazumi/pages/player/player_volume_sheet.dart';
 import 'package:kazumi/pages/player/controller/player_decode_mode.dart';
 import 'package:kazumi/pages/player/controller/player_super_resolution.dart';
 import 'package:kazumi/bean/widget/embedded_native_control_area.dart';
@@ -28,6 +29,7 @@ import 'package:flutter/services.dart';
 import 'package:kazumi/services/player/remote.dart';
 import 'package:kazumi/bean/appbar/drag_to_move_bar.dart' as dtb;
 import 'package:kazumi/pages/settings/danmaku/danmaku_settings_sheet.dart';
+import 'package:kazumi/utils/audio_boost.dart';
 import 'package:kazumi/utils/constants.dart';
 import 'package:kazumi/utils/device.dart';
 import 'package:kazumi/services/player/timed_shutdown_service.dart';
@@ -128,7 +130,8 @@ class _PlayerItemPanelState extends State<PlayerItemPanel> {
   String? _cachedDanmakuColorHex;
   late Widget _cachedDanmakuOnIcon;
   late final Widget _cachedDanmakuOffIcon;
-  late final Widget _cachedDanmakuSettingsIcon;
+  AudioBoostMode _audioBoostMode = AudioBoostMode.off;
+  StreamSubscription<void>? _audioBoostSubscription;
 
   static const double _danmakuIconSize = 24.0;
   static const double _loadingIndicatorStrokeWidth = 2.0;
@@ -137,6 +140,8 @@ class _PlayerItemPanelState extends State<PlayerItemPanel> {
   void dispose() {
     widget.panelVisibilityController
         .removeStatusListener(_handlePanelVisibilityStatus);
+    _audioBoostSubscription?.cancel();
+    _audioBoostSubscription = null;
     textFieldFocus.removeListener(_onDanmakuEditFocusChanged);
     textController.dispose();
     textFieldFocus.dispose();
@@ -395,13 +400,16 @@ class _PlayerItemPanelState extends State<PlayerItemPanel> {
         height: _danmakuIconSize,
       ),
     );
-
-    _cachedDanmakuSettingsIcon = RepaintBoundary(
-      child: SvgPicture.asset(
-        'assets/images/danmaku_setting.svg',
-        height: _danmakuIconSize,
-      ),
-    );
+    _audioBoostMode = resolveAudioBoostMode();
+    _audioBoostSubscription = GStorage.tryWatchSettings(const [
+      SettingsKeys.audioBoostMode,
+    ]).listen((_) {
+      if (!mounted) return;
+      final nextMode = resolveAudioBoostMode();
+      if (nextMode != _audioBoostMode) {
+        setState(() => _audioBoostMode = nextMode);
+      }
+    });
   }
 
   @override
@@ -711,6 +719,112 @@ class _PlayerItemPanelState extends State<PlayerItemPanel> {
     );
   }
 
+  Future<void> _handleEnterPip() async {
+    if (isDesktop()) {
+      if (videoPageController.isPip) {
+        await PipUtils.exitDesktopPIPWindow();
+      } else {
+        await PipUtils.enterDesktopPIPWindow(
+          width: playerController.debug.playerWidth,
+          height: playerController.debug.playerHeight,
+        );
+      }
+      videoPageController.isPip = !videoPageController.isPip;
+      return;
+    }
+    await widget.enterAndroidPictureInPicture();
+  }
+
+  void _handleCastVideo() {
+    // Renderers fetch the URL themselves: they cannot reach
+    // a file on this device or send the rule's Referer.
+    if (playerController.isLocalPlayback) {
+      KazumiDialog.showToast(message: '暂不支持离线视频');
+      return;
+    }
+    if (playerController.referer.isNotEmpty) {
+      KazumiDialog.showToast(message: '暂不支持该规则');
+      return;
+    }
+    final needRestart = playerController.playback.playing;
+    playerController.pause();
+    RemotePlay()
+        .castVideo(
+          playerController.videoUrl,
+          title: playerController.mediaTitle,
+        )
+        .whenComplete(() {
+      if (mounted && needRestart) {
+        playerController.play();
+      }
+    });
+  }
+
+  Future<void> _openVolumeSheet() async {
+    final hold = widget.acquirePlayerPanelHold();
+    widget.onMenuVisibilityChanged(true);
+    try {
+      await showPlayerVolumeSheet(
+        context: context,
+        playerController: playerController,
+      );
+    } finally {
+      widget.onMenuVisibilityChanged(false);
+      // Android 进入画中画时会先卸载 PlayerItemPanel 而保留 PlayerItem，
+      // 必须始终 release()，避免面板锁定句柄永久泄漏。
+      hold.release();
+      if (mounted) {
+        final nextMode = resolveAudioBoostMode();
+        if (nextMode != _audioBoostMode) {
+          setState(() => _audioBoostMode = nextMode);
+        }
+      }
+    }
+  }
+
+  Future<void> _openSettingsSheet({
+    required bool compact,
+    int initialTabIndex = 0,
+  }) async {
+    final hold = widget.acquirePlayerPanelHold();
+    widget.onMenuVisibilityChanged(true);
+    try {
+      final showPip = (isDesktop() &&
+              (compact || !videoPageController.isFullscreen)) ||
+          Platform.isAndroid;
+      await showPlayerSettingsSheet(
+        context: context,
+        playerController: playerController,
+        videoPageController: videoPageController,
+        setPlaybackSpeed: widget.setPlaybackSpeed,
+        handleSuperResolutionChange: widget.handleSuperResolutionChange,
+        handleDecodeModeChange: widget.handleDecodeModeChange,
+        handleJellyfinTranscodeQualityChange:
+            widget.handleJellyfinTranscodeQualityChange,
+        showTrackSubtitleSheet: () =>
+            widget.showTrackSubtitleSheet(initialTabIndex: 0),
+        pickExternalSubtitle: widget.pickExternalSubtitle,
+        showDanmakuSettings: _showDanmakuSettings,
+        showDanmakuSwitch: widget.showDanmakuSwitch,
+        showVideoInfo: widget.showVideoInfo,
+        showSyncPlayPanel: widget.showSyncPlayPanel,
+        openVolumeSheet: () => unawaited(_openVolumeSheet()),
+        pauseForTimedShutdown: widget.pauseForTimedShutdown,
+        onEnterPip: showPip ? () => unawaited(_handleEnterPip()) : null,
+        onCastVideo:
+            !videoPageController.isLocalFileMode ? _handleCastVideo : null,
+        onLaunchExternalPlayer:
+            !(videoPageController.isLocalFileMode && Platform.isAndroid)
+                ? playerController.launchExternalPlayer
+                : null,
+        initialTabIndex: initialTabIndex,
+      );
+    } finally {
+      widget.onMenuVisibilityChanged(false);
+      hold.release();
+    }
+  }
+
   List<Widget> _choiceItems<T>(
     Iterable<T> values, {
     required String Function(T) label,
@@ -726,13 +840,6 @@ class _PlayerItemPanelState extends State<PlayerItemPanel> {
           ),
       ];
 
-  List<Widget> get _aspectRatioItems => _choiceItems(
-        PlayerAspectRatio.values,
-        label: (value) => value.label,
-        selected: (value) => value == playerController.panel.aspectRatioMode,
-        onSelected: (value) => playerController.panel.aspectRatioMode = value,
-      );
-
   List<Widget> get _speedItems => _choiceItems(
         defaultPlaySpeedList,
         label: (value) => '${value}x',
@@ -740,141 +847,107 @@ class _PlayerItemPanelState extends State<PlayerItemPanel> {
         onSelected: widget.setPlaybackSpeed,
       );
 
-  List<Widget> get _superResolutionItems => _choiceItems(
-        SuperResolutionMode.values,
-        label: (value) => value.label,
-        selected: (value) =>
-            value == playerController.playback.superResolutionMode,
-        onSelected: widget.handleSuperResolutionChange,
+  Widget _menuButton({
+    Key? key,
+    required Widget child,
+    required List<Widget> items,
+    String? tooltip,
+    bool compactButton = false,
+  }) =>
+      PlayerPanelHoldMenuAnchor(
+        acquirePlayerPanelHold: widget.acquirePlayerPanelHold,
+        onVisibilityChanged: widget.onMenuVisibilityChanged,
+        builder: (context, toggle) => tooltip == null
+            ? TextButton(
+                key: key,
+                onPressed: toggle,
+                style: compactButton
+                    ? TextButton.styleFrom(
+                        minimumSize: const Size(36, 40),
+                        padding: const EdgeInsets.symmetric(horizontal: 6),
+                        tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                      )
+                    : null,
+                child: child,
+              )
+            : IconButton(
+                key: key,
+                onPressed: toggle,
+                icon: child,
+                tooltip: tooltip,
+              ),
+        menuChildren: items,
       );
 
-  List<Widget> _buildDecodeModeItems(
-    BuildContext context,
-    PlayerDecodeState decodeState,
-  ) {
-    final theme = Theme.of(context);
-    final colors = theme.colorScheme;
-    return [
-      for (final mode in PlayerDecodeMode.values)
-        KazumiMenuItem(
-          onPressed: decodeState.switching
-              ? null
-              : () => unawaited(widget.handleDecodeModeChange(mode)),
-          label: mode.label,
-          selected: mode == decodeState.mode,
-        ),
-      const Divider(height: 1),
-      ConstrainedBox(
-        constraints: const BoxConstraints(minWidth: 168),
-        child: Padding(
-          padding: const EdgeInsets.fromLTRB(16, 8, 16, 10),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            mainAxisSize: MainAxisSize.min,
+  Widget _buildVolumeButton(BuildContext context) {
+    final boostActive = _audioBoostMode != AudioBoostMode.off;
+    final colors = Theme.of(context).colorScheme;
+    return Observer(
+      builder: (context) {
+        final volume = playerController.playback.volume;
+        final isMuted = playerController.muted || volume <= 0;
+        final iconData = isMuted
+            ? Icons.volume_off_rounded
+            : (volume < 45
+                ? Icons.volume_down_rounded
+                : Icons.volume_up_rounded);
+        final tooltip = boostActive
+            ? '音量与音量增强（${_audioBoostMode.label}）'
+            : '音量与音量增强';
+        return IconButton(
+          key: const Key('player_volume_button'),
+          color: Colors.white,
+          tooltip: tooltip,
+          onPressed: () => unawaited(_openVolumeSheet()),
+          icon: Stack(
+            clipBehavior: Clip.none,
             children: [
-              Text(
-                '当前解码器',
-                style: theme.textTheme.labelSmall?.copyWith(
-                  color: colors.onSurfaceVariant,
-                ),
+              Icon(
+                iconData,
+                color: boostActive ? colors.primaryContainer : Colors.white,
               ),
-              const SizedBox(height: 2),
-              Text(
-                decodeState.actualDecoderLabel,
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-                style: theme.textTheme.bodySmall?.copyWith(
-                  color: colors.onSurface,
-                  fontWeight: FontWeight.w500,
+              if (boostActive)
+                Positioned(
+                  right: -2,
+                  top: -2,
+                  child: Container(
+                    key: const Key('player_volume_boost_badge'),
+                    width: 7,
+                    height: 7,
+                    decoration: BoxDecoration(
+                      color: colors.primary,
+                      shape: BoxShape.circle,
+                      border: Border.all(color: Colors.black54, width: 1),
+                    ),
+                  ),
                 ),
-              ),
             ],
           ),
-        ),
-      ),
-    ];
-  }
-
-  List<Widget> _buildJellyfinTranscodeItems(
-    JellyfinTranscodeState transcodeState,
-  ) {
-    return [
-      for (final tier in JellyfinTranscodeQuality.values)
-        KazumiMenuItem(
-          onPressed: transcodeState.switching
-              ? null
-              : () =>
-                  unawaited(widget.handleJellyfinTranscodeQualityChange(tier)),
-          label: tier.label,
-          selected: tier == transcodeState.quality,
-        ),
-    ];
-  }
-
-  Widget _buildWideQualityOrDecodeSlot() {
-    if (videoPageController.hasBangumiContext) {
-      return _menuButton(
-        child: const Text('超分辨率', style: TextStyle(color: Colors.white)),
-        items: _superResolutionItems,
-      );
-    }
-    return ValueListenableBuilder<JellyfinTranscodeState>(
-      valueListenable: videoPageController.jellyfinTranscodeState,
-      builder: (context, transcodeState, _) {
-        final showTranscode =
-            videoPageController.isJellyfinMode && transcodeState.isTranscoding;
-        return ValueListenableBuilder<PlayerDecodeState>(
-          valueListenable: playerController.playback.decodeState,
-          builder: (context, decodeState, _) {
-            return Row(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                if (showTranscode)
-                  _menuButton(
-                    child: Text(
-                      transcodeState.switching
-                          ? '切换中…'
-                          : transcodeState.quality.shortLabel,
-                      style: const TextStyle(color: Colors.white),
-                    ),
-                    items: _buildJellyfinTranscodeItems(transcodeState),
-                  ),
-                _menuButton(
-                  child: Text(
-                    decodeState.switching
-                        ? '切换中…'
-                        : decodeState.mode.buttonLabel,
-                    style: const TextStyle(color: Colors.white),
-                  ),
-                  items: _buildDecodeModeItems(context, decodeState),
-                ),
-              ],
-            );
-          },
         );
       },
     );
   }
 
-  Widget _menuButton(
-          {required Widget child,
-          required List<Widget> items,
-          String? tooltip}) =>
-      PlayerPanelHoldMenuAnchor(
-        acquirePlayerPanelHold: widget.acquirePlayerPanelHold,
-        onVisibilityChanged: widget.onMenuVisibilityChanged,
-        builder: (context, toggle) => tooltip == null
-            ? TextButton(onPressed: toggle, child: child)
-            : IconButton(onPressed: toggle, icon: child, tooltip: tooltip),
-        menuChildren: items,
-      );
-
-  Widget get _danmakuSettingsButton => IconButton(
-        onPressed: _showDanmakuSettings,
-        color: Colors.white,
-        icon: _cachedDanmakuSettingsIcon,
-        tooltip: '弹幕设置',
-      );
+  Widget _buildSpeedButton({bool compact = false}) {
+    return Observer(
+      builder: (context) {
+        final speed = playerController.playback.playerSpeed;
+        final label = speed == 1 ? '倍速' : '${speed}x';
+        return _menuButton(
+          key: const Key('player_speed_button'),
+          compactButton: compact,
+          child: Text(
+            label,
+            style: TextStyle(
+              color: Colors.white,
+              fontSize: compact ? 12 : null,
+            ),
+          ),
+          items: _speedItems,
+        );
+      },
+    );
+  }
 
   Widget get _desktopDanmakuControls => LayoutBuilder(
         builder: (context, constraints) => Center(
@@ -882,7 +955,6 @@ class _PlayerItemPanelState extends State<PlayerItemPanel> {
             mainAxisAlignment: MainAxisAlignment.center,
             children: [
               _buildDanmakuToggleButton(context),
-              _danmakuSettingsButton,
               if (constraints.maxWidth > 600)
                 _danmakuEditBarrier(_danmakuTextField),
             ],
@@ -890,55 +962,27 @@ class _PlayerItemPanelState extends State<PlayerItemPanel> {
         ),
       );
 
-  Widget get _syncPlayMenuItem => KazumiMenuItem(
-        onPressed: widget.showSyncPlayPanel,
-        label: '一起看',
-      );
-
-  Widget get _danmakuSettingsMenuItem => KazumiMenuItem(
-        onPressed: _showDanmakuSettings,
-        label: '弹幕设置',
-      );
-
   Widget get _wideControls => Row(children: [
-        if (!videoPageController.hasBangumiContext)
+        if (!videoPageController.supportsDanmaku)
           const Spacer()
         else ...[
           if (isDesktop()) Expanded(child: _desktopDanmakuControls),
           if (!isDesktop()) ...[
             _buildDanmakuToggleButton(context),
-            if (playerController.danmaku.danmakuOn) ...[
-              _danmakuSettingsButton,
-              Expanded(child: _danmakuEditBarrier(_danmakuTextField)),
-            ] else
+            if (playerController.danmaku.danmakuOn)
+              Expanded(child: _danmakuEditBarrier(_danmakuTextField))
+            else
               const Spacer(),
           ],
         ],
+        _buildVolumeButton(context),
+        _buildSpeedButton(),
         IconButton(
+          key: const Key('player_track_subtitle_button'),
           color: Colors.white,
           icon: const Icon(Icons.subtitles_rounded),
-          tooltip: '字幕与外挂字幕',
+          tooltip: '音轨与字幕',
           onPressed: () => widget.showTrackSubtitleSheet(initialTabIndex: 0),
-        ),
-        IconButton(
-          color: Colors.white,
-          icon: const Icon(Icons.audiotrack_rounded),
-          tooltip: '音轨切换',
-          onPressed: () => widget.showTrackSubtitleSheet(initialTabIndex: 1),
-        ),
-        _buildWideQualityOrDecodeSlot(),
-        _menuButton(
-          child: Text(
-              playerController.playback.playerSpeed == 1
-                  ? '倍速'
-                  : '${playerController.playback.playerSpeed}x',
-              style: const TextStyle(color: Colors.white)),
-          items: _speedItems,
-        ),
-        _menuButton(
-          child: const Icon(Icons.aspect_ratio_rounded, color: Colors.white),
-          tooltip: '视频比例',
-          items: _aspectRatioItems,
         ),
         if (widget.onToggleSidePanel != null)
           IconButton(
@@ -1008,6 +1052,8 @@ class _PlayerItemPanelState extends State<PlayerItemPanel> {
                       ),
                     )),
             controls: compact ? const SizedBox.shrink() : _wideControls,
+            compactTrailing:
+                compact ? _buildSpeedButton(compact: true) : null,
             fullscreen: _buildFullscreenButton(compact),
           ),
         ),
@@ -1087,192 +1133,32 @@ class _PlayerItemPanelState extends State<PlayerItemPanel> {
                   onCapture: widget.handleScreenShot,
                   onReview: widget.showScreenshotCandidates,
                 ),
-              if ((isDesktop() &&
-                      (compact || !videoPageController.isFullscreen)) ||
-                  Platform.isAndroid)
+              // 桌面端处于画中画小窗时保留一键退出入口，避免在超矮窗口中翻找设置面板。
+              if (isDesktop() && videoPageController.isPip)
                 IconButton(
-                  onPressed: () async {
-                    if (isDesktop()) {
-                      if (videoPageController.isPip) {
-                        await PipUtils.exitDesktopPIPWindow();
-                      } else {
-                        await PipUtils.enterDesktopPIPWindow(
-                          width: playerController.debug.playerWidth,
-                          height: playerController.debug.playerHeight,
-                        );
-                      }
-                      videoPageController.isPip = !videoPageController.isPip;
-                      return;
-                    }
-                    await widget.enterAndroidPictureInPicture();
-                  },
-                  tooltip: '画中画',
+                  key: const Key('player_exit_pip_button'),
+                  onPressed: () => unawaited(_handleEnterPip()),
+                  tooltip: '退出画中画',
                   icon: const Icon(
-                    Icons.picture_in_picture,
+                    Icons.picture_in_picture_alt_rounded,
                     color: Colors.white,
                   ),
                 ),
-              if (compact && videoPageController.hasBangumiContext)
+              if (compact && videoPageController.supportsDanmaku)
                 _buildDanmakuToggleButton(context),
-              if (compact)
-                IconButton(
-                  color: Colors.white,
-                  icon: const Icon(Icons.subtitles_rounded),
-                  tooltip: '音轨与字幕',
-                  onPressed: () =>
-                      widget.showTrackSubtitleSheet(initialTabIndex: 0),
-                ),
+              if (compact) _buildVolumeButton(context),
               if (videoPageController.hasBangumiContext)
                 PlayerPanelHoldCollectButton(
                   acquirePlayerPanelHold: widget.acquirePlayerPanelHold,
                   bangumiItem: videoPageController.bangumiItem,
                 ),
-              ValueListenableBuilder<JellyfinTranscodeState>(
-                valueListenable: videoPageController.jellyfinTranscodeState,
-                builder: (context, transcodeState, _) =>
-                    ValueListenableBuilder<PlayerDecodeState>(
-                  valueListenable: playerController.playback.decodeState,
-                  builder: (context, decodeState, _) {
-                    final showTranscode = videoPageController.isJellyfinMode &&
-                        transcodeState.isTranscoding;
-                    return PlayerPanelHoldMenuAnchor(
-                      acquirePlayerPanelHold: widget.acquirePlayerPanelHold,
-                      onVisibilityChanged: widget.onMenuVisibilityChanged,
-                      builder: (context, toggle) {
-                        return IconButton(
-                          onPressed: toggle,
-                          tooltip: '更多选项',
-                          icon: const Icon(
-                            Icons.more_vert,
-                            color: Colors.white,
-                          ),
-                        );
-                      },
-                      menuChildren: [
-                        if (compact) ...[
-                          SubmenuButton(
-                              menuChildren: _aspectRatioItems,
-                              child: const Text('视频比例')),
-                          SubmenuButton(
-                              menuChildren: _speedItems,
-                              child: const Text('倍速')),
-                          if (videoPageController.hasBangumiContext)
-                            SubmenuButton(
-                                menuChildren: _superResolutionItems,
-                                child: const Text('超分辨率'))
-                          else ...[
-                            if (showTranscode)
-                              SubmenuButton(
-                                menuChildren: _buildJellyfinTranscodeItems(
-                                    transcodeState),
-                                child: Text(
-                                    '转码档位 (${transcodeState.quality.shortLabel})'),
-                              ),
-                            SubmenuButton(
-                              menuChildren:
-                                  _buildDecodeModeItems(context, decodeState),
-                              child: Text('解码方式 (${decodeState.mode.label})'),
-                            ),
-                          ],
-                          if (videoPageController.hasBangumiContext)
-                            _syncPlayMenuItem,
-                        ],
-                  KazumiMenuItem(
-                    onPressed: () =>
-                        widget.showTrackSubtitleSheet(initialTabIndex: 0),
-                    label: '音轨与字幕',
-                  ),
-                  KazumiMenuItem(
-                    onPressed: () => unawaited(widget.pickExternalSubtitle()),
-                    label: '加载外挂字幕文件',
-                  ),
-                  if (videoPageController.hasBangumiContext)
-                    KazumiMenuItem(
-                      onPressed: widget.showDanmakuSwitch,
-                      label: '弹幕切换',
-                    ),
-                  if (compact && videoPageController.hasBangumiContext)
-                    _danmakuSettingsMenuItem,
-                  KazumiMenuItem(
-                    onPressed: widget.showVideoInfo,
-                    label: '视频详情',
-                  ),
-                  if (!videoPageController.isLocalFileMode)
-                    KazumiMenuItem(
-                      onPressed: () {
-                        // Renderers fetch the URL themselves: they cannot reach
-                        // a file on this device or send the rule's Referer.
-                        if (playerController.isLocalPlayback) {
-                          KazumiDialog.showToast(message: '暂不支持离线视频');
-                          return;
-                        }
-                        if (playerController.referer.isNotEmpty) {
-                          KazumiDialog.showToast(message: '暂不支持该规则');
-                          return;
-                        }
-                        final needRestart = playerController.playback.playing;
-                        playerController.pause();
-                        RemotePlay()
-                            .castVideo(playerController.videoUrl,
-                                title: playerController.mediaTitle)
-                            .whenComplete(() {
-                          if (mounted && needRestart) {
-                            playerController.play();
-                          }
-                        });
-                      },
-                      label: '远程投屏',
-                    ),
-                  if (!(videoPageController.isLocalFileMode &&
-                      Platform.isAndroid))
-                    KazumiMenuItem(
-                      onPressed: playerController.launchExternalPlayer,
-                      label: '外部播放',
-                    ),
-                  SubmenuButton(
-                    menuChildren: [
-                      KazumiMenuItem(
-                        onPressed: TimedShutdownService().cancel,
-                        label: '不开启',
-                        selected: !TimedShutdownService().isActive,
-                      ),
-                      for (final int minutes in [15, 30, 60])
-                        KazumiMenuItem(
-                          onPressed: () {
-                            TimedShutdownService().start(minutes,
-                                onExpired: widget.pauseForTimedShutdown);
-                            KazumiDialog.showToast(
-                                message:
-                                    '已设置 ${TimedShutdownService().formatMinutesToDisplay(minutes)} 后定时关闭');
-                          },
-                          label: '$minutes 分钟',
-                          selected:
-                              TimedShutdownService().setMinutes == minutes,
-                        ),
-                      KazumiMenuItem(
-                        onPressed: () {
-                          TimedShutdownService.showCustomTimerDialog(
-                            onExpired: widget.pauseForTimedShutdown,
-                          );
-                        },
-                        label: '自定义',
-                      ),
-                    ],
-                    child: ValueListenableBuilder<int>(
-                      valueListenable:
-                          TimedShutdownService().remainingSecondsNotifier,
-                      builder: (context, remainingSeconds, _) => Text(
-                        remainingSeconds > 0
-                            ? "定时关闭 (${TimedShutdownService().formatRemainingTime()})"
-                            : "定时关闭",
-                      ),
-                    ),
-                  ),
-                  if (!compact && videoPageController.hasBangumiContext)
-                    _syncPlayMenuItem,
-                ],
-                    );
-                  },
+              IconButton(
+                key: const Key('player_settings_button'),
+                onPressed: () => unawaited(_openSettingsSheet(compact: compact)),
+                tooltip: '播放设置与更多',
+                icon: const Icon(
+                  Icons.more_vert,
+                  color: Colors.white,
                 ),
               ),
             ],

@@ -387,72 +387,99 @@ class _CollectEntryMenu extends StatelessWidget {
   final bool showStatusLabel;
   final bool compact;
 
+  Future<void> _openMenu(BuildContext context) async {
+    final callback = onChanged;
+    if (callback == null) return;
+    final box = context.findRenderObject() as RenderBox?;
+    final overlay =
+        Overlay.maybeOf(context)?.context.findRenderObject() as RenderBox?;
+    if (box == null || overlay == null) return;
+    final topLeft = box.localToGlobal(Offset.zero, ancestor: overlay);
+    final bottomRight = box.localToGlobal(
+      box.size.bottomRight(Offset.zero),
+      ancestor: overlay,
+    );
+    final position = RelativeRect.fromRect(
+      Rect.fromPoints(topLeft, bottomRight),
+      Offset.zero & overlay.size,
+    );
+    final colors = Theme.of(context).colorScheme;
+    final currentType = CollectType.fromValue(entry.type);
+    final selected = await showMenu<CollectType>(
+      context: context,
+      position: position,
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(showStatusLabel ? 16 : 20),
+      ),
+      items: <PopupMenuEntry<CollectType>>[
+        for (final status
+            in CollectType.values.where((type) => type.isCollected))
+          PopupMenuItem<CollectType>(
+            value: status,
+            enabled: status != currentType,
+            child: Row(
+              children: [
+                Expanded(child: Text(status.label)),
+                if (status == currentType)
+                  Icon(Icons.check_rounded, size: 18, color: colors.primary),
+              ],
+            ),
+          ),
+        const PopupMenuDivider(),
+        PopupMenuItem<CollectType>(
+          value: CollectType.none,
+          child: Text(
+            '取消收藏',
+            style: TextStyle(color: colors.error),
+          ),
+        ),
+      ],
+    );
+    if (selected != null && selected != currentType) {
+      callback(selected);
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
     final colors = Theme.of(context).colorScheme;
     final type = CollectType.fromValue(entry.type);
     final title = CollectLibraryQuery.titleOf(entry);
-    return KazumiMenuButton(
-      enabled: onChanged != null,
-      style: MenuStyle(
-        shape: WidgetStatePropertyAll(RoundedRectangleBorder(
-          borderRadius: BorderRadius.circular(showStatusLabel ? 16 : 20),
-        )),
-      ),
-      menuChildren: [
-        for (final status
-            in CollectType.values.where((type) => type.isCollected))
-          KazumiMenuItem(
-            selected: status == type,
-            onPressed: onChanged == null || status == type
-                ? null
-                : () => onChanged!(status),
-            label: status.label,
-          ),
-        const Divider(indent: 16, endIndent: 16),
-        KazumiMenuItem(
-          onPressed:
-              onChanged == null ? null : () => onChanged!(CollectType.none),
-          label: '取消收藏',
-          destructive: true,
-        ),
-      ],
-      builder: (context, toggle) {
-        return showStatusLabel
-            ? Tooltip(
-                message: '调整《$title》的观看状态',
-                child: FilledButton.tonalIcon(
-                  style: FilledButton.styleFrom(
-                    visualDensity: VisualDensity.standard,
-                    tapTargetSize: MaterialTapTargetSize.padded,
-                    minimumSize: const Size(0, 40),
-                    padding: const EdgeInsetsDirectional.fromSTEB(16, 0, 12, 0),
-                  ),
-                  onPressed: toggle,
-                  iconAlignment: IconAlignment.end,
-                  icon: const Icon(Icons.expand_more_rounded, size: 18),
-                  label: Text(type.label),
-                ),
-              )
-            : IconButton(
-                tooltip: '管理《$title》 · ${type.label}',
-                onPressed: toggle,
-                padding: compact ? EdgeInsets.zero : null,
-                constraints: compact
-                    ? const BoxConstraints(minWidth: 36, minHeight: 36)
-                    : null,
-                style: IconButton.styleFrom(
-                  foregroundColor: colors.onSurfaceVariant,
-                  minimumSize:
-                      compact ? const Size(36, 36) : const Size(48, 48),
-                  tapTargetSize: compact
-                      ? MaterialTapTargetSize.shrinkWrap
-                      : MaterialTapTargetSize.padded,
-                  visualDensity: VisualDensity.standard,
-                ),
-                icon: const Icon(Icons.more_horiz_rounded, size: 20),
-              );
-      },
-    );
+    final VoidCallback? onPressed =
+        onChanged == null ? null : () => _openMenu(context);
+    // 懒创建弹窗菜单，避免视口内每张卡片都常驻 MenuAnchor 与 7 个菜单项子树。
+    return showStatusLabel
+        ? Tooltip(
+            message: '调整《$title》的观看状态',
+            child: FilledButton.tonalIcon(
+              style: FilledButton.styleFrom(
+                visualDensity: VisualDensity.standard,
+                tapTargetSize: MaterialTapTargetSize.padded,
+                minimumSize: const Size(0, 40),
+                padding: const EdgeInsetsDirectional.fromSTEB(16, 0, 12, 0),
+              ),
+              onPressed: onPressed,
+              iconAlignment: IconAlignment.end,
+              icon: const Icon(Icons.expand_more_rounded, size: 18),
+              label: Text(type.label),
+            ),
+          )
+        : IconButton(
+            tooltip: '管理《$title》 · ${type.label}',
+            onPressed: onPressed,
+            padding: compact ? EdgeInsets.zero : null,
+            constraints: compact
+                ? const BoxConstraints(minWidth: 36, minHeight: 36)
+                : null,
+            style: IconButton.styleFrom(
+              foregroundColor: colors.onSurfaceVariant,
+              minimumSize: compact ? const Size(36, 36) : const Size(48, 48),
+              tapTargetSize: compact
+                  ? MaterialTapTargetSize.shrinkWrap
+                  : MaterialTapTargetSize.padded,
+              visualDensity: VisualDensity.standard,
+            ),
+            icon: const Icon(Icons.more_horiz_rounded, size: 20),
+          );
   }
 }

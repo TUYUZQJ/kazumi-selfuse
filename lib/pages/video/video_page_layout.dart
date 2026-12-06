@@ -11,6 +11,8 @@ class VideoPageLayout extends StatelessWidget {
     required this.playerBuilder,
     this.tabs,
     this.sidePanel,
+    this.tabsBuilder,
+    this.sidePanelBuilder,
   });
 
   final bool fullscreen;
@@ -19,14 +21,20 @@ class VideoPageLayout extends StatelessWidget {
       playerBuilder;
   final Widget? tabs;
   final Widget? sidePanel;
+  final WidgetBuilder? tabsBuilder;
+  final WidgetBuilder? sidePanelBuilder;
 
   @override
   Widget build(BuildContext context) {
     return LayoutBuilder(builder: (context, constraints) {
+      final bool hasTabs = tabs != null || tabsBuilder != null;
+      final bool hasSidePanelSource =
+          sidePanel != null || sidePanelBuilder != null;
       final bool systemBarsHidden =
           fullscreen || isPip || constraints.maxWidth > constraints.maxHeight;
-      final bool fillsWindow = tabs == null || systemBarsHidden;
-      final bool hasSidePanel = fillsWindow && !isPip && sidePanel != null;
+      final bool fillsWindow = !hasTabs || systemBarsHidden;
+      final bool hasSidePanel =
+          fillsWindow && !isPip && hasSidePanelSource;
       return SafeArea(
         top: !systemBarsHidden,
         bottom: !systemBarsHidden && fillsWindow,
@@ -52,10 +60,11 @@ class VideoPageLayout extends StatelessWidget {
                     ),
                   ),
                 ),
-                if (!fillsWindow) Expanded(child: tabs!),
+                if (!fillsWindow)
+                  Expanded(child: tabs ?? tabsBuilder!(context)),
               ],
             ),
-            if (hasSidePanel) sidePanel!,
+            if (hasSidePanel) sidePanel ?? sidePanelBuilder!(context),
           ],
         ),
       );

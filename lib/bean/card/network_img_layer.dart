@@ -121,9 +121,9 @@ class _NetworkImgLayerState extends State<NetworkImgLayer> {
       memCacheHeight: memCacheHeight,
       fit: widget.fit,
       fadeOutDuration:
-          widget.fadeOutDuration ?? const Duration(milliseconds: 120),
+          widget.fadeOutDuration ?? const Duration(milliseconds: 80),
       fadeInDuration:
-          widget.fadeInDuration ?? const Duration(milliseconds: 120),
+          widget.fadeInDuration ?? const Duration(milliseconds: 80),
       filterQuality: widget.filterQuality,
       color: widget.color,
       colorBlendMode: widget.colorBlendMode,
@@ -212,9 +212,16 @@ class _NetworkImgLayerState extends State<NetworkImgLayer> {
                     : 'assets/images/loading.png',
                 width: width,
                 height: height,
-                cacheWidth: width.cacheSize(context),
+                cacheWidth: _bucketedPlaceholderCacheWidth(context, width),
               ),
             ),
     );
+  }
+
+  int? _bucketedPlaceholderCacheWidth(BuildContext context, double width) {
+    final raw = width.cacheSize(context);
+    if (raw == null || raw <= 0) return null;
+    // 将占位图解码宽度对齐到 64px 档位，避免不同卡片尺寸反复解码多份相同资源。
+    return (((raw + 63) ~/ 64) * 64).clamp(64, 512);
   }
 }

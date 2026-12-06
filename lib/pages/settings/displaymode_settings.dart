@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_displaymode/flutter_displaymode.dart';
 
+import 'package:kazumi/app_widget.dart';
 import 'package:kazumi/bean/settings/settings_list.dart';
 import 'package:kazumi/bean/settings/settings_detail_scaffold.dart';
 import 'package:kazumi/bean/widget/loading_indicator.dart';
@@ -31,15 +32,40 @@ class _SetDisplayModeState extends State<SetDisplayMode> {
       modes = await FlutterDisplayMode.supported;
       if (modes.isEmpty) return;
 
-      final res = _getDisplayModeType(modes);
-      preferred = modes.firstWhere(
-        (el) => el == res,
-        orElse: () => modes.first,
+      try {
+        active = await FlutterDisplayMode.active;
+      } on PlatformException catch (_) {
+        active = null;
+      } on MissingPluginException catch (_) {
+        active = null;
+      }
+
+      // 仅读取当前生效/配置模式用于展示，绝不在打开设置页时覆盖默认高刷或写入持久化配置。
+      DisplayMode? currentPreferred;
+      try {
+        currentPreferred = await FlutterDisplayMode.preferred;
+      } on PlatformException catch (_) {
+        currentPreferred = null;
+      } on MissingPluginException catch (_) {
+        currentPreferred = null;
+      }
+
+      final storedMode = GStorage.getSetting(SettingsKeys.displayMode);
+      final resolved = selectPreferredDisplayMode(
+        modes,
+        storedMode: storedMode,
+        activeMode: active,
       );
-      await FlutterDisplayMode.setPreferredMode(preferred!);
-      preferred = await FlutterDisplayMode.preferred;
-      active = await FlutterDisplayMode.active;
-      await GStorage.putSetting(SettingsKeys.displayMode, preferred.toString());
+      if (storedMode == null || storedMode.trim().isEmpty) {
+        preferred = modes.contains(currentPreferred) &&
+                currentPreferred != DisplayMode.auto
+            ? currentPreferred
+            : resolved;
+      } else {
+        preferred = modes.contains(resolved)
+            ? resolved
+            : (modes.contains(currentPreferred) ? currentPreferred : modes.first);
+      }
     } on PlatformException catch (_) {
       // Device does not support display mode switching.
     } on MissingPluginException catch (_) {
@@ -51,24 +77,23 @@ class _SetDisplayModeState extends State<SetDisplayMode> {
     }
   }
 
-  Future<void> fetchAll() async {
-    preferred = await FlutterDisplayMode.preferred;
-    active = await FlutterDisplayMode.active;
-    await GStorage.putSetting(SettingsKeys.displayMode, preferred.toString());
+  Future<void> fetchAll({DisplayMode? fallbackPreferred}) async {
+    try {
+      preferred = await FlutterDisplayMode.preferred;
+    } on PlatformException catch (_) {
+      preferred = fallbackPreferred ?? preferred;
+    } on MissingPluginException catch (_) {
+      preferred = fallbackPreferred ?? preferred;
+    }
+    try {
+      active = await FlutterDisplayMode.active;
+    } on PlatformException catch (_) {} on MissingPluginException catch (_) {}
+    final selected = fallbackPreferred ?? preferred;
+    if (selected != null) {
+      await GStorage.putSetting(SettingsKeys.displayMode, selected.toString());
+    }
     if (!mounted) return;
     setState(() {});
-  }
-
-  DisplayMode _getDisplayModeType(List<DisplayMode> modes) {
-    final value = GStorage.getSetting(SettingsKeys.displayMode);
-    DisplayMode f = DisplayMode.auto;
-    if (value != null) {
-      f = modes.firstWhere(
-        (e) => e.toString() == value,
-        orElse: () => DisplayMode.auto,
-      );
-    }
-    return f;
   }
 
   @override
@@ -100,8 +125,9 @@ class _SetDisplayModeState extends State<SetDisplayMode> {
                             const Duration(milliseconds: 100),
                           );
                           if (!mounted) return;
-                          await fetchAll();
-                        } on PlatformException catch (_) {}
+                          await fetchAll(fallbackPreferred: newMode);
+                        } on PlatformException catch (_) {
+                        } on MissingPluginException catch (_) {}
                       },
                       tiles: modes
                           .map((e) => SettingsTile<DisplayMode>.radioTile(

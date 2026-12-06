@@ -14,6 +14,7 @@ class PlayerTapGestureLayer extends StatefulWidget {
     required this.isPanelLocked,
     required this.doubleTapSeekEnabled,
     required this.doubleTapSeekSeconds,
+    this.sideZoneRatio = doubleTapSeekSideZoneRatio,
     required this.onTap,
     required this.onDoubleTapAction,
     this.onLongPressStart,
@@ -26,6 +27,7 @@ class PlayerTapGestureLayer extends StatefulWidget {
   final bool isPanelLocked;
   final bool doubleTapSeekEnabled;
   final int doubleTapSeekSeconds;
+  final double sideZoneRatio;
   final void Function(PointerDeviceKind? pointerKind) onTap;
   final void Function(DoubleTapAction action) onDoubleTapAction;
   final GestureLongPressStartCallback? onLongPressStart;
@@ -101,6 +103,7 @@ class _PlayerTapGestureLayerState extends State<PlayerTapGestureLayer> {
                   doubleTapSeekSeconds: widget.doubleTapSeekSeconds,
                   localDx: localPosition?.dx ?? (constraints.maxWidth / 2),
                   viewportWidth: constraints.maxWidth,
+                  sideZoneRatio: widget.sideZoneRatio,
                 );
                 if (action.kind != DoubleTapActionKind.none) {
                   widget.onDoubleTapAction(action);

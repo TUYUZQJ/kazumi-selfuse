@@ -13,15 +13,20 @@ BoxConstraints _adaptiveBottomSheetConstraints(
   required double compactLandscapeMaxHeightFactor,
 }) {
   final size = MediaQuery.sizeOf(context);
+  final bottomInset = MediaQuery.viewInsetsOf(context).bottom;
+  final availableHeight = math.max(0.0, size.height - bottomInset);
   final isLandscape = size.width > size.height;
   final useFullWidth = !isLandscape && size.width < 600;
   final maxWidth =
       useFullWidth ? size.width : math.min(size.width * 0.72, 640.0);
   final useExpandedLandscapeHeight = isLandscape && size.height < 600;
-  final maxHeight = size.height *
-      (useExpandedLandscapeHeight
-          ? compactLandscapeMaxHeightFactor
-          : maxHeightFactor);
+  final maxHeight = math.min(
+    availableHeight,
+    size.height *
+        (useExpandedLandscapeHeight
+            ? compactLandscapeMaxHeightFactor
+            : maxHeightFactor),
+  );
 
   return BoxConstraints(
     maxWidth: maxWidth,
@@ -55,6 +60,8 @@ ModalBottomSheetRoute<T> adaptiveBottomSheetRoute<T>({
   return ModalBottomSheetRoute<T>(
     builder: (context) => _MaterialSheetSurface(
       showDragHandle: enableDrag,
+      maxHeightFactor: maxHeightFactor,
+      compactLandscapeMaxHeightFactor: compactLandscapeMaxHeightFactor,
       child: Builder(builder: builder),
     ),
     capturedThemes: InheritedTheme.capture(
@@ -70,11 +77,8 @@ ModalBottomSheetRoute<T> adaptiveBottomSheetRoute<T>({
     elevation: 0,
     shape: const RoundedRectangleBorder(),
     clipBehavior: Clip.none,
-    constraints: _adaptiveBottomSheetConstraints(
-      context,
-      maxHeightFactor: maxHeightFactor,
-      compactLandscapeMaxHeightFactor: compactLandscapeMaxHeightFactor,
-    ),
+    // 放宽路由层静态约束，由内部 _MaterialSheetSurface 随 MediaQuery 实时响应横竖屏切换。
+    constraints: const BoxConstraints(maxWidth: double.infinity),
     modalBarrierColor: Theme.of(context).bottomSheetTheme.modalBarrierColor,
     enableDrag: enableDrag,
     showDragHandle: false,
@@ -111,10 +115,14 @@ Future<T?> showAdaptiveBottomSheet<T>({
 class _MaterialSheetSurface extends StatefulWidget {
   const _MaterialSheetSurface({
     required this.showDragHandle,
+    required this.maxHeightFactor,
+    required this.compactLandscapeMaxHeightFactor,
     required this.child,
   });
 
   final bool showDragHandle;
+  final double maxHeightFactor;
+  final double compactLandscapeMaxHeightFactor;
   final Widget child;
 
   @override
@@ -159,7 +167,16 @@ class _MaterialSheetSurfaceState extends State<_MaterialSheetSurface>
     final colors = theme.colorScheme;
 
     final background = colors.surface;
-    final surface = Material(
+    final dynamicConstraints = _adaptiveBottomSheetConstraints(
+      context,
+      maxHeightFactor: widget.maxHeightFactor,
+      compactLandscapeMaxHeightFactor: widget.compactLandscapeMaxHeightFactor,
+    );
+    final bottomInset = MediaQuery.viewInsetsOf(context).bottom;
+    final compactHandle = dynamicConstraints.maxHeight < 260;
+    final surface = ConstrainedBox(
+      constraints: dynamicConstraints,
+      child: Material(
       color: background,
       elevation: 0,
       shape: _materialSheetShape,
@@ -170,69 +187,83 @@ class _MaterialSheetSurfaceState extends State<_MaterialSheetSurface>
         ),
         child: SafeArea(
           top: false,
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: [
-              if (widget.showDragHandle)
-                Semantics(
-                  label: MaterialLocalizations.of(context)
-                      .modalBarrierDismissLabel,
-                  onDismiss: () => Navigator.of(context).maybePop(),
-                  child: Padding(
-                    padding: const EdgeInsets.symmetric(vertical: 22),
-                    child: Center(
-                      child: Container(
-                        width: 32,
-                        height: 4,
-                        decoration: BoxDecoration(
-                          color: colors.onSurfaceVariant,
-                          borderRadius: BorderRadius.circular(2),
+          child: MediaQuery.removeViewInsets(
+            context: context,
+            removeBottom: true,
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                if (widget.showDragHandle)
+                  Semantics(
+                    label: MaterialLocalizations.of(context)
+                        .modalBarrierDismissLabel,
+                    onDismiss: () => Navigator.of(context).maybePop(),
+                    child: Padding(
+                      padding: EdgeInsets.symmetric(
+                        vertical: compactHandle ? 8 : 22,
+                      ),
+                      child: Center(
+                        child: Container(
+                          width: 32,
+                          height: 4,
+                          decoration: BoxDecoration(
+                            color: colors.onSurfaceVariant,
+                            borderRadius: BorderRadius.circular(2),
+                          ),
                         ),
                       ),
                     ),
-                  ),
-                )
-              else
-                const SizedBox(height: 16),
-              Flexible(child: widget.child),
-            ],
+                  )
+                else
+                  SizedBox(height: compactHandle ? 8 : 16),
+                Flexible(child: widget.child),
+              ],
+            ),
           ),
         ),
       ),
+      ),
     );
 
-    return Stack(
-      clipBehavior: Clip.none,
-      alignment: Alignment.topCenter,
-      children: [
-        // Cover the bottom gap during spring overshoot.
-        Positioned(
-          left: 0,
-          right: 0,
-          bottom: -400,
-          height: 450,
-          child: ColoredBox(color: background),
+    return Padding(
+      padding: EdgeInsets.only(bottom: bottomInset),
+      child: ConstrainedBox(
+        constraints: BoxConstraints(maxWidth: dynamicConstraints.maxWidth),
+        child: Stack(
+          clipBehavior: Clip.none,
+          alignment: Alignment.topCenter,
+          children: [
+            // Cover the bottom gap during spring overshoot when keyboard is closed.
+            if (bottomInset == 0)
+              Positioned(
+                left: 0,
+                right: 0,
+                bottom: -400,
+                height: 450,
+                child: ColoredBox(color: background),
+              ),
+            AnimatedBuilder(
+              animation: _entrance,
+              child: surface,
+              builder: (context, child) {
+                final value = _entrance.value;
+                if (value == 1.0 || (!_entrance.isAnimating && value >= 1.0)) {
+                  return child!;
+                }
+                final opacity = value.clamp(0.0, 1.0);
+                final content = opacity < 1.0
+                    ? Opacity(opacity: opacity, child: child)
+                    : child!;
+                return Transform.translate(
+                  offset: Offset(0, (1 - value) * 200),
+                  child: content,
+                );
+              },
+            ),
+          ],
         ),
-        AnimatedBuilder(
-          animation: _entrance,
-          child: surface,
-          builder: (context, child) {
-            final value = _entrance.value;
-            if (value == 1.0 || (!_entrance.isAnimating && value >= 1.0)) {
-              return child!;
-            }
-            final opacity = value.clamp(0.0, 1.0);
-            final content = opacity < 1.0
-                ? Opacity(opacity: opacity, child: child)
-                : child!;
-            return Transform.translate(
-              offset: Offset(0, (1 - value) * 200),
-              child: content,
-            );
-          },
-        ),
-      ],
+      ),
     );
   }
 }

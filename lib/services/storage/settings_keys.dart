@@ -697,6 +697,12 @@ class SettingsKeys {
     10,
     group: SettingGroup.player,
   );
+  /// 触屏双击左右快进/快退的侧区宽度占比（0.30 ~ 0.45，默认 0.40）。
+  static const doubleTapSeekSideZoneRatio = SettingKey<double>(
+    'doubleTapSeekSideZoneRatio',
+    0.4,
+    group: SettingGroup.player,
+  );
   static const twoFingerTapScreenshot = SettingKey<bool>(
     'twoFingerTapScreenshot',
     false,
@@ -875,6 +881,12 @@ class SettingsKeys {
   /// Jellyfin 媒体库本地紧凑缓存（仅用于冷启动首屏秒开，不纳入 SettingsKeys.all 跨设备备份）。
   static const jellyfinLibraryCache = SettingKey<String>(
     'jellyfinLibraryCache',
+    '',
+    group: SettingGroup.jellyfin,
+  );
+  /// Jellyfin 弹幕匹配记忆缓存（JSON 映射表，不纳入 SettingsKeys.all 跨设备备份）。
+  static const jellyfinDanmakuMatchMemory = SettingKey<String>(
+    'jellyfinDanmakuMatchMemory',
     '',
     group: SettingGroup.jellyfin,
   );
@@ -1086,6 +1098,7 @@ class SettingsKeys {
     brightnessVolumeGesture,
     doubleTapSeek,
     doubleTapSeekSeconds,
+    doubleTapSeekSideZoneRatio,
     twoFingerTapScreenshot,
     historySyncDeviceId,
     historySyncSequence,
@@ -1108,6 +1121,8 @@ class SettingsKeys {
     preferredAudioLanguages,
     audioSelectionMode,
     rememberManualAudioSelection,
+    audioBoostMode,
+    audioBoostDb,
     playerDecodeMode,
     jellyfinServerUrl,
     jellyfinUsername,

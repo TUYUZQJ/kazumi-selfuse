@@ -1,12 +1,12 @@
 {
-    "schemaVersion":  1,
-    "versionName":  "2.9.6",
-    "buildNumber":  20906,
-    "minSupportedVersion":  "2.4.0+20400",
-    "apkUrl":  "https://github.com/TUYUZQJ/kazumi-selfuse/releases/download/v2.9.6/Kazumi-2.9.6.20906-arm64.apk",
-    "fileSize":  34065627,
-    "sha256":  "0ed34c0ae338e40ea0f6708a5eb41be12c8d2c09d04381100f05e7cf55b2e1ba",
-    "publishedAt":  "2026-12-06",
-    "changelog":  "1. 更新体系收口：彻底移除上游 GitHub 更新检查，全部走自建 update.json\n2. 关于页「更新日志」改为「更新设置」入口；手动/启动检查统一到自建更新\n3. 修复从仓库源更新提示「文件不存在」：GitHub 资产名 + 被改写成 . 导致的 404，现已自动兼容\n4. 错误提示细分四类：清单不可达 / apkUrl 非法 / APK 404 / SHA256 校验失败\n5. 首次引导页更新步骤文案统一到自建语境（自建源 / GitHub 源识别 + 格式校验 + 可留空跳过）",
-    "downloadPageUrl":  "https://github.com/TUYUZQJ/kazumi-selfuse/releases"
+    "schemaVersion": 1,
+    "versionName": "2.9.9",
+    "buildNumber": 20909,
+    "minSupportedVersion": "2.4.0+20400",
+    "apkUrl": "https://github.com/TUYUZQJ/kazumi-selfuse/releases/download/v2.9.9/Kazumi-2.9.9.20909-arm64.apk",
+    "fileSize": 34168963,
+    "sha256": "06d31583b9af488648906250605ec429821d92cbd8c3103280902cf9a42f5252",
+    "publishedAt": "2026-12-06",
+    "changelog": "1. 弹幕凭据改为混淆注入：包内不再出现明文 AppId/AppSecret，弹幕开箱可用\n2. 服务主机身份校验：Jellyfin 比对 ServerId、漫画服务器比对实例指纹，派生地址不再把账号密码发给别的机器\n3. 更新源跨源比对：不会被「较旧但可达」的源挡住升级\n4. 同类型换网（Wi-Fi 换网段）会触发重新探测\n5. 主机探测并发上限 5，离开页面自动取消\n6. 弹幕自建 token 改走 Header，全链路脱敏\n7. 左右滑动切换导航（可关）、我的服务主机、双审修复的 18 项阻断级/中风险问题",
+    "downloadPageUrl": "https://github.com/TUYUZQJ/kazumi-selfuse/releases"
 }

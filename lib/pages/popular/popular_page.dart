@@ -62,7 +62,8 @@ class _PopularPageState extends State<PopularPage> {
     popularController.scrollOffset = scrollController.offset;
     if (scrollController.position.pixels >=
             scrollController.position.maxScrollExtent - 200 &&
-        !popularController.isLoadingMore) {
+        !popularController.isLoadingMore &&
+        !popularController.isTimeOut) {
       KazumiLogger()
           .i('PopularPageController: Fetching next recommendation batch');
       if (popularController.currentTag != '') {
@@ -115,15 +116,11 @@ class _PopularPageState extends State<PopularPage> {
               buildSliverAppBar(capsuleStyle: capsuleStyle),
               SliverToBoxAdapter(
                 child: Observer(
-                  builder: (_) => AnimatedOpacity(
-                    opacity: popularController.isLoadingMore ? 1.0 : 0.0,
-                    duration: const Duration(milliseconds: 300),
-                    child: popularController.isLoadingMore
-                        ? (wavyProgress
-                            ? const WavyProgressIndicator()
-                            : const LinearProgressIndicator(minHeight: 4))
-                        : const SizedBox(height: 4),
-                  ),
+                  builder: (_) => popularController.isLoadingMore
+                      ? (wavyProgress
+                          ? const WavyProgressIndicator()
+                          : const LinearProgressIndicator(minHeight: 4))
+                      : const SizedBox(height: 4),
                 ),
               ),
               SliverPadding(
@@ -150,11 +147,11 @@ class _PopularPageState extends State<PopularPage> {
                       ),
                     );
                   }
-                  return contentGrid(
-                    (popularController.currentTag == '')
-                        ? popularController.trendList
-                        : popularController.bangumiList,
-                  );
+                  final items = (popularController.currentTag == ''
+                          ? popularController.trendList
+                          : popularController.bangumiList)
+                      .toList(growable: false);
+                  return contentGrid(items);
                 }),
               ),
             ],
@@ -188,8 +185,9 @@ class _PopularPageState extends State<PopularPage> {
             ((crossAxisExtent - crossAxisSpacing * (crossCount - 1)) /
                     crossCount)
                 .clamp(0.0, double.infinity);
+        final double cardHeight = cardWidth / 0.65;
         final double mainAxisExtent =
-            cardWidth / 0.65 + MediaQuery.textScalerOf(context).scale(42.0);
+            cardHeight + MediaQuery.textScalerOf(context).scale(42.0);
         return SliverGrid(
           gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
             // 行间距
@@ -203,7 +201,11 @@ class _PopularPageState extends State<PopularPage> {
           delegate: SliverChildBuilderDelegate(
             (BuildContext context, int index) {
               return bangumiList.isNotEmpty
-                  ? BangumiCardV(bangumiItem: bangumiList[index])
+                  ? BangumiCardV(
+                      bangumiItem: bangumiList[index],
+                      cardWidth: cardWidth,
+                      cardHeight: cardHeight,
+                    )
                   : null;
             },
             childCount: bangumiList.isNotEmpty ? bangumiList.length : 10,
@@ -215,9 +217,86 @@ class _PopularPageState extends State<PopularPage> {
 
   Widget buildSliverAppBar({required bool capsuleStyle}) {
     final theme = Theme.of(context);
+    final headlineStyle = theme.textTheme.headlineMedium!.copyWith(
+      fontWeight: FontWeight.w700,
+      fontSize: 28,
+    );
+    final iconColor = theme.iconTheme.color;
+
+    Widget buildTagMenu({
+      required Widget Function(String label) titleBuilder,
+    }) {
+      return Observer(
+        builder: (_) {
+          final currentTag = popularController.currentTag;
+          final label = currentTag.isEmpty ? '热门番组' : currentTag;
+          return KazumiMenuButton(
+            animated: true,
+            style: const MenuStyle(
+              maximumSize: WidgetStatePropertyAll(Size(240, 350)),
+            ),
+            menuChildren: [
+              for (final tag in _allTags)
+                KazumiMenuItem(
+                  label: tag.isEmpty ? '热门番组' : tag,
+                  selected: tag == currentTag,
+                  onPressed: () => _selectTag(tag),
+                ),
+            ],
+            builder: (context, toggle) => InkWell(
+              borderRadius: BorderRadius.circular(8),
+              onTap: toggle,
+              child: titleBuilder(label),
+            ),
+          );
+        },
+      );
+    }
+
     if (capsuleStyle) {
       final collapsedHeight = CapsuleAppBar.extentOf(context);
       final expandedHeight = collapsedHeight + 24;
+      final actions = buildActions(capsuleStyle: true);
+      final titleMenu = buildTagMenu(
+        titleBuilder: (label) => LayoutBuilder(
+          builder: (context, constraints) {
+            final settings = context
+                .dependOnInheritedWidgetOfExactType<FlexibleSpaceBarSettings>();
+            final current = settings?.currentExtent ?? expandedHeight;
+            final minExt = settings?.minExtent ?? collapsedHeight;
+            final maxExt = settings?.maxExtent ?? expandedHeight;
+            final denom = maxExt - minExt;
+            final expansion = denom > 0
+                ? ((current - minExt) / denom).clamp(0.0, 1.0)
+                : 1.0;
+            // 用 GPU Transform.scale 代替逐像素改变 fontSize，避免滚动时每帧重排字体与字形图集。
+            final scale = lerpDouble(20 / 28, 1.0, expansion)!;
+            return Transform.scale(
+              scale: scale,
+              alignment: Alignment.centerLeft,
+              child: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Flexible(
+                    child: Text(
+                      label,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: headlineStyle,
+                    ),
+                  ),
+                  const SizedBox(width: 4),
+                  Icon(
+                    Icons.keyboard_arrow_down,
+                    size: 28,
+                    color: iconColor,
+                  ),
+                ],
+              ),
+            );
+          },
+        ),
+      );
       return SliverAppBar(
         pinned: true,
         stretch: true,
@@ -227,68 +306,10 @@ class _PopularPageState extends State<PopularPage> {
         elevation: 0,
         scrolledUnderElevation: 0,
         automaticallyImplyLeading: false,
-        flexibleSpace: LayoutBuilder(
-          builder: (context, constraints) {
-            final available =
-                constraints.maxHeight - MediaQuery.paddingOf(context).top;
-            final expansion =
-                ((available - collapsedHeight) /
-                        (expandedHeight - collapsedHeight))
-                    .clamp(0.0, 1.0);
-            final fontSize = lerpDouble(20, 28, expansion)!;
-            final fontWeight =
-                expansion > .5 ? FontWeight.w700 : FontWeight.w500;
-            return CapsuleAppBar(
-              context,
-              actions: buildActions(capsuleStyle: true),
-              title: Observer(
-                builder: (_) {
-                  final currentTag = popularController.currentTag;
-                  final isTrend = currentTag.isEmpty;
-                  return KazumiMenuButton(
-                    animated: true,
-                    style: const MenuStyle(
-                      maximumSize: WidgetStatePropertyAll(Size(240, 350)),
-                    ),
-                    menuChildren: [
-                      for (final tag in _allTags)
-                        KazumiMenuItem(
-                          label: tag.isEmpty ? '热门番组' : tag,
-                          selected: tag == currentTag,
-                          onPressed: () => _selectTag(tag),
-                        ),
-                    ],
-                    builder: (context, toggle) => InkWell(
-                      borderRadius: BorderRadius.circular(8),
-                      onTap: toggle,
-                      child: Row(
-                        mainAxisSize: MainAxisSize.min,
-                        children: [
-                          Flexible(
-                            child: Text(
-                              isTrend ? '热门番组' : currentTag,
-                              maxLines: 1,
-                              overflow: TextOverflow.ellipsis,
-                              style: theme.textTheme.headlineMedium!.copyWith(
-                                fontWeight: fontWeight,
-                                fontSize: fontSize,
-                              ),
-                            ),
-                          ),
-                          const SizedBox(width: 4),
-                          Icon(
-                            Icons.keyboard_arrow_down,
-                            size: fontSize,
-                            color: theme.iconTheme.color,
-                          ),
-                        ],
-                      ),
-                    ),
-                  );
-                },
-              ),
-            );
-          },
+        flexibleSpace: CapsuleAppBar(
+          context,
+          actions: actions,
+          title: titleMenu,
         ),
       );
     }
@@ -305,72 +326,55 @@ class _PopularPageState extends State<PopularPage> {
       title: null,
       flexibleSpace: SafeArea(
         child: dtb.DragToMoveArea(
-          child: Observer(
-            builder: (_) {
-              final currentTag = popularController.currentTag;
-              final bool isTrend = currentTag.isEmpty;
-              final menuChildren = [
-                for (final tag in _allTags)
-                  KazumiMenuItem(
-                    label: tag.isEmpty ? '热门番组' : tag,
-                    selected: tag == currentTag,
-                    onPressed: () => _selectTag(tag),
-                  ),
-              ];
-              return LayoutBuilder(
-                builder: (context, constraints) {
-                  const double maxExtent = 96;
-                  const double minExtent = kToolbarHeight;
-                  final t = (1 -
-                      ((constraints.maxHeight - minExtent) /
-                              (maxExtent - minExtent))
-                          .clamp(0.0, 1.0));
-                  // 字重收缩后为 w500，展开时为 w700
-                  final fontWeight = t < 0.5 ? FontWeight.w700 : FontWeight.w500;
-                  final fontSize = lerpDouble(28, 20, t)!;
-                  return Align(
-                    alignment: Alignment.centerLeft,
-                    child: Padding(
-                      padding: const EdgeInsets.fromLTRB(16, 4, 104, 4),
-                      child: SizedBox(
-                        height: 44,
-                        child: KazumiMenuButton(
-                          animated: true,
-                          style: const MenuStyle(
-                            maximumSize: WidgetStatePropertyAll(Size(240, 350)),
-                          ),
-                          menuChildren: menuChildren,
-                          builder: (context, toggle) => InkWell(
-                            borderRadius: BorderRadius.circular(8),
-                            onTap: toggle,
-                            child: Row(
-                              mainAxisSize: MainAxisSize.min,
-                              children: [
-                                Flexible(
-                                  child: Text(
-                                    isTrend ? '热门番组' : currentTag,
-                                    maxLines: 1,
-                                    overflow: TextOverflow.ellipsis,
-                                    style:
-                                        theme.textTheme.headlineMedium!.copyWith(
-                                      fontWeight: fontWeight,
-                                      fontSize: fontSize,
-                                    ),
-                                  ),
-                                ),
-                                const SizedBox(width: 4),
-                                Icon(Icons.keyboard_arrow_down,
-                                    size: fontSize, color: theme.iconTheme.color),
-                              ],
+          child: Align(
+            alignment: Alignment.centerLeft,
+            child: Padding(
+              padding: const EdgeInsets.fromLTRB(16, 4, 104, 4),
+              child: SizedBox(
+                height: 44,
+                child: buildTagMenu(
+                  titleBuilder: (label) => LayoutBuilder(
+                    builder: (context, constraints) {
+                      final settings = context
+                          .dependOnInheritedWidgetOfExactType<
+                            FlexibleSpaceBarSettings
+                          >();
+                      final minExt = settings?.minExtent ?? kToolbarHeight;
+                      final maxExt = settings?.maxExtent ?? 96.0;
+                      final current = settings?.currentExtent ?? maxExt;
+                      final denom = maxExt - minExt;
+                      final t = denom > 0
+                          ? (1.0 - ((current - minExt) / denom).clamp(0.0, 1.0))
+                          : 0.0;
+                      final scale = lerpDouble(1.0, 20 / 28, t)!;
+                      return Transform.scale(
+                        scale: scale,
+                        alignment: Alignment.centerLeft,
+                        child: Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            Flexible(
+                              child: Text(
+                                label,
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: headlineStyle,
+                              ),
                             ),
-                          ),
+                            const SizedBox(width: 4),
+                            Icon(
+                              Icons.keyboard_arrow_down,
+                              size: 28,
+                              color: iconColor,
+                            ),
+                          ],
                         ),
-                      ),
-                    ),
-                  );
-                },
-              );
-            },
+                      );
+                    },
+                  ),
+                ),
+              ),
+            ),
           ),
         ),
       ),
