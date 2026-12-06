@@ -126,6 +126,7 @@ void main() {
     tearDown(() async {
       await box.close();
       await Hive.deleteBoxFromDisk('testPlaybackMemory');
+      await Hive.close();
       if (await tempDir.exists()) {
         await tempDir.delete(recursive: true);
       }
@@ -709,10 +710,11 @@ void main() {
 
     test('Verification 4 & 5: manual selection of track 3 persists per-video and inherits to Ep 2 of same series, unless rememberManualSelection is off', () async {
       final tempDir = await Directory.systemTemp.createTemp('kazumi_audio_mem_');
-      Hive.init(tempDir.path);
-      final memBox = await Hive.openBox<String>('testAudioSelectionMemory');
+      Box<String>? memBox;
       var now = 2000;
       try {
+        Hive.init(tempDir.path);
+        memBox = await Hive.openBox<String>('testAudioSelectionMemory');
         final repo = PlaybackMemoryRepository(
           box: memBox,
           isPrivateMode: () => false,
@@ -801,8 +803,11 @@ void main() {
         expect(memoryDisabled?.track.id, '1');
         expect(memoryDisabled?.source, AudioSelectionSource.originalFirst);
       } finally {
-        await memBox.close();
+        if (memBox != null && memBox.isOpen) {
+          await memBox.close();
+        }
         await Hive.deleteBoxFromDisk('testAudioSelectionMemory');
+        await Hive.close();
         if (await tempDir.exists()) {
           await tempDir.delete(recursive: true);
         }

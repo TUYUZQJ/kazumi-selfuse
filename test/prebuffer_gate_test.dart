@@ -462,7 +462,10 @@ void main() {
 
       // Reach 4.0s since last growth with ahead=2s >= 1.5s -> periodic timer releases.
       fakeNow = fakeNow.add(const Duration(milliseconds: 500));
-      await Future<void>.delayed(const Duration(milliseconds: 25));
+      final stallDeadline = DateTime.now().add(const Duration(seconds: 2));
+      while (gate.active && DateTime.now().isBefore(stallDeadline)) {
+        await Future<void>.delayed(const Duration(milliseconds: 10));
+      }
 
       expect(gate.active, isFalse);
       expect(gate.lastReleaseReason, PrebufferReleaseReason.stalledWithBuffer);
@@ -488,7 +491,10 @@ void main() {
 
       // Advance to 8s (computeHardTimeout(5s) == 8s).
       fakeNow = fakeNow.add(const Duration(seconds: 1));
-      await Future<void>.delayed(const Duration(milliseconds: 25));
+      final timeoutDeadline = DateTime.now().add(const Duration(seconds: 2));
+      while (gate.active && DateTime.now().isBefore(timeoutDeadline)) {
+        await Future<void>.delayed(const Duration(milliseconds: 10));
+      }
 
       expect(gate.active, isFalse);
       expect(gate.lastReleaseReason, PrebufferReleaseReason.hardTimeout);

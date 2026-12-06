@@ -8,15 +8,27 @@ import 'package:kazumi/bean/dialog/dialog_helper.dart';
 import 'package:kazumi/bean/widget/embedded_native_control_area.dart';
 import 'package:kazumi/navigation.dart';
 import 'package:kazumi/pages/menu/route_visibility.dart';
+import 'package:kazumi/pages/menu/tab_swipe_bridge.dart';
 import 'package:kazumi/pages/router.dart';
 import 'package:kazumi/services/storage/feature_flags.dart';
 import 'package:kazumi/services/storage/storage.dart';
 import 'package:kazumi/utils/constants.dart';
 
+/// 供 [ScaffoldMenu] 在启用左右滑动切换时按标签构建页面内容。
+typedef TabPageBuilder = Widget Function(
+  BuildContext context,
+  MenuRouteItem item,
+);
+
 class ScaffoldMenu extends StatefulWidget {
-  const ScaffoldMenu({super.key, required this.location});
+  const ScaffoldMenu({
+    super.key,
+    required this.location,
+    this.tabPageBuilder,
+  });
 
   final String location;
+  final TabPageBuilder? tabPageBuilder;
 
   /// Lets shortcuts inside the outlet use the same tab transition and selection
   /// state as the bottom bar / navigation rail.
@@ -60,9 +72,14 @@ class ScaffoldMenu extends StatefulWidget {
 
 class _ScaffoldMenu extends State<ScaffoldMenu> with RouteAware {
   final _outletKey = GlobalKey<RouterOutletState>();
+  final _swipeViewportKey = GlobalKey();
   late MenuRoute _activeMenu = resolveActiveMenuRoute();
   late String _currentLocation = widget.location;
   late int _selectedIndex = _activeMenu.indexForPath(widget.location);
+  late bool _swipeEnabled =
+      GStorage.tryGetSetting(SettingsKeys.navigationSwipe);
+  PageController? _pageController;
+  int? _animatingTargetIndex;
   StreamSubscription<void>? _navSettingsSub;
   DateTime? _lastExitPromptAt;
 
@@ -70,11 +87,38 @@ class _ScaffoldMenu extends State<ScaffoldMenu> with RouteAware {
   /// other pages cover it, so it publishes that state for its subtree.
   bool _isCovered = false;
 
+  bool get _useSwipePages => _swipeEnabled && widget.tabPageBuilder != null;
+
+  PageController _ensurePageController() {
+    final safeIndex = _selectedIndex.clamp(0, _activeMenu.menuList.length - 1);
+    return _pageController ??= PageController(initialPage: safeIndex);
+  }
+
+  void _scheduleSyncPageController() {
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted || !_useSwipePages) {
+        return;
+      }
+      final activeController = _pageController;
+      if (activeController != null && activeController.positions.length == 1) {
+        final target = _selectedIndex.clamp(0, _activeMenu.menuList.length - 1);
+        if (activeController.page?.round() != target) {
+          activeController.jumpToPage(target);
+        }
+      }
+    });
+  }
+
   @override
   void initState() {
     super.initState();
-    _navSettingsSub = GStorage.watchSettings([SettingsKeys.navigationTabs])
-        .listen((_) => _onNavigationSettingsChanged());
+    if (_useSwipePages) {
+      _ensurePageController();
+    }
+    _navSettingsSub = GStorage.tryWatchSettings([
+      SettingsKeys.navigationTabs,
+      SettingsKeys.navigationSwipe,
+    ]).listen((_) => _onNavigationSettingsChanged());
     if (_activeMenu.exactIndexForPath(_currentLocation) == null) {
       _scheduleFallbackToFirstTab();
     }
@@ -83,11 +127,24 @@ class _ScaffoldMenu extends State<ScaffoldMenu> with RouteAware {
   @override
   void didUpdateWidget(covariant ScaffoldMenu oldWidget) {
     super.didUpdateWidget(oldWidget);
+    if (oldWidget.tabPageBuilder != widget.tabPageBuilder) {
+      if (_useSwipePages) {
+        _ensurePageController();
+      } else {
+        _pageController?.dispose();
+        _pageController = null;
+        _animatingTargetIndex = null;
+      }
+    }
     if (oldWidget.location != widget.location) {
+      _animatingTargetIndex = null;
       _currentLocation = widget.location;
       final exact = _activeMenu.exactIndexForPath(widget.location);
       if (exact != null) {
         _selectedIndex = exact;
+        if (_useSwipePages) {
+          _scheduleSyncPageController();
+        }
       } else {
         _selectedIndex = 0;
         _scheduleFallbackToFirstTab();
@@ -107,6 +164,8 @@ class _ScaffoldMenu extends State<ScaffoldMenu> with RouteAware {
   @override
   void dispose() {
     _navSettingsSub?.cancel();
+    _pageController?.dispose();
+    _pageController = null;
     rootRouteObserver.unsubscribe(this);
     super.dispose();
   }
@@ -120,7 +179,11 @@ class _ScaffoldMenu extends State<ScaffoldMenu> with RouteAware {
         return;
       }
       final fallbackPath = _activeMenu.fullPathForIndex(0);
-      _outletKey.currentState?.navigate(fallbackPath);
+      if (_useSwipePages) {
+        _scheduleSyncPageController();
+      } else {
+        _outletKey.currentState?.navigate(fallbackPath);
+      }
       setState(() {
         _selectedIndex = 0;
         _currentLocation = fallbackPath;
@@ -133,20 +196,42 @@ class _ScaffoldMenu extends State<ScaffoldMenu> with RouteAware {
       return;
     }
     final nextMenu = resolveActiveMenuRoute();
+    final nextSwipe = GStorage.tryGetSetting(SettingsKeys.navigationSwipe);
+    final wasUsingSwipe = _useSwipePages;
+    final willUseSwipe = nextSwipe && widget.tabPageBuilder != null;
     final nextIndex = nextMenu.exactIndexForPath(_currentLocation);
-    if (nextIndex != null) {
-      setState(() {
-        _activeMenu = nextMenu;
-        _selectedIndex = nextIndex;
+    final targetIndex = nextIndex ?? 0;
+    final targetPath = nextIndex != null
+        ? _currentLocation
+        : nextMenu.fullPathForIndex(0);
+
+    _animatingTargetIndex = null;
+    if (wasUsingSwipe && !willUseSwipe) {
+      _pageController?.dispose();
+      _pageController = null;
+    } else if (!wasUsingSwipe && willUseSwipe) {
+      _pageController = PageController(initialPage: targetIndex);
+    }
+
+    setState(() {
+      _activeMenu = nextMenu;
+      _swipeEnabled = nextSwipe;
+      _selectedIndex = targetIndex;
+      _currentLocation = targetPath;
+    });
+
+    if (willUseSwipe) {
+      // 延后到下一帧同步 PageController，确保 PageView 已按新的 childCount 与
+      // maxScrollExtent 完成布局，避免增删/重排标签后 jumpToPage 越界回弹。
+      _scheduleSyncPageController();
+    } else if (wasUsingSwipe || nextIndex == null) {
+      // 从滑屏模式切回 RouterOutlet 或当前标签被隐藏时，同步 RouterOutlet 路由。
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (!mounted || _useSwipePages) {
+          return;
+        }
+        _outletKey.currentState?.navigate(targetPath);
       });
-    } else {
-      final fallbackPath = nextMenu.fullPathForIndex(0);
-      setState(() {
-        _activeMenu = nextMenu;
-        _selectedIndex = 0;
-        _currentLocation = fallbackPath;
-      });
-      _outletKey.currentState?.navigate(fallbackPath);
     }
   }
 
@@ -163,13 +248,29 @@ class _ScaffoldMenu extends State<ScaffoldMenu> with RouteAware {
     setState(() => _isCovered = value);
   }
 
+  void _onSwipePageChanged(int index) {
+    if (index < 0 || index >= _activeMenu.menuList.length) {
+      return;
+    }
+    if (_animatingTargetIndex != null && index != _animatingTargetIndex) {
+      return;
+    }
+    final targetPath = _activeMenu.fullPathForIndex(index);
+    if (index == _selectedIndex && _currentLocation == targetPath) {
+      return;
+    }
+    _lastExitPromptAt = null;
+    setState(() {
+      _selectedIndex = index;
+      _currentLocation = targetPath;
+    });
+  }
+
   void _selectDestination(int index) {
     _lastExitPromptAt = null;
     if (index < 0 || index >= _activeMenu.menuList.length) {
       return;
     }
-    final outlet = _outletKey.currentState;
-    if (outlet == null) return;
 
     // 从全屏页面（如 NeoSekai 作品详情、阅读器）返回后，根导航栈里可能残留
     // 路由，导致 RouterOutlet 的实际显示与 _selectedIndex 不一致：底栏指示器
@@ -180,6 +281,42 @@ class _ScaffoldMenu extends State<ScaffoldMenu> with RouteAware {
     }
 
     final targetPath = _activeMenu.fullPathForIndex(index);
+    if (_useSwipePages) {
+      final previousIndex = _selectedIndex;
+      final controller = _ensurePageController();
+      setState(() {
+        _selectedIndex = index;
+        _currentLocation = targetPath;
+      });
+      if (controller.hasClients) {
+        final disableAnimations = MediaQuery.disableAnimationsOf(context);
+        // 相邻 Tab 使用平滑滑动过渡；跨多页点击直接跳转，避免把中间未访问的重页面全部初始化。
+        if (!disableAnimations && (index - previousIndex).abs() == 1) {
+          _animatingTargetIndex = index;
+          unawaited(
+            controller
+                .animateToPage(
+                  index,
+                  duration: const Duration(milliseconds: 240),
+                  curve: Curves.easeOutCubic,
+                )
+                .whenComplete(() {
+                  if (_animatingTargetIndex == index) {
+                    _animatingTargetIndex = null;
+                  }
+                }),
+          );
+        } else {
+          _animatingTargetIndex = null;
+          controller.jumpToPage(index);
+        }
+      }
+      return;
+    }
+
+    final outlet = _outletKey.currentState;
+    if (outlet == null) return;
+
     outlet.navigate(targetPath);
     setState(() {
       _selectedIndex = index;
@@ -275,11 +412,13 @@ class _ScaffoldMenu extends State<ScaffoldMenu> with RouteAware {
   }
 
   Widget _outlet(BuildContext context, {BorderRadius? borderRadius}) {
-    final Widget child = NotificationListener<NavigationNotification>(
-      // A non-poppable outlet must not override the shell's PopScope state.
-      onNotification: (notification) => !notification.canHandlePop,
-      child: RouterOutlet(key: _outletKey),
-    );
+    final Widget child = _useSwipePages
+        ? _buildSwipeViewport(context)
+        : NotificationListener<NavigationNotification>(
+            // A non-poppable outlet must not override the shell's PopScope state.
+            onNotification: (notification) => !notification.canHandlePop,
+            child: RouterOutlet(key: _outletKey),
+          );
     if (borderRadius == null) {
       return child;
     }
@@ -289,6 +428,50 @@ class _ScaffoldMenu extends State<ScaffoldMenu> with RouteAware {
         borderRadius: borderRadius,
       ),
       child: ClipRRect(borderRadius: borderRadius, child: child),
+    );
+  }
+
+  Widget _buildSwipeViewport(BuildContext context) {
+    final controller = _ensurePageController();
+    final items = _activeMenu.menuList;
+    final safeIndex = _selectedIndex.clamp(0, items.length - 1);
+    final pageBuilder = widget.tabPageBuilder!;
+
+    return KeyedSubtree(
+      key: _swipeViewportKey,
+      child: TabSwipeHost(
+        controller: controller,
+        pageCount: items.length,
+        // 采用 ClampingScrollPhysics：首尾页不循环越界，与内层横向 Scrollable
+        // 通过 GestureArena 协作（内层优先），全屏内层 TabBarView 仅在首尾边界交接。
+        child: PageView.custom(
+          controller: controller,
+          physics: const ClampingScrollPhysics(),
+          onPageChanged: _onSwipePageChanged,
+          childrenDelegate: SliverChildBuilderDelegate(
+            (context, index) {
+              final item = items[index];
+              final isActiveTab = index == safeIndex;
+              return _KeepAliveTabPage(
+                key: ValueKey<String>('nav-tab-page-${item.id}'),
+                isCovered: _isCovered || !isActiveTab,
+                isActiveTab: isActiveTab,
+                child: pageBuilder(context, item),
+              );
+            },
+            childCount: items.length,
+            findChildIndexCallback: (key) {
+              if (key is ValueKey<String> &&
+                  key.value.startsWith('nav-tab-page-')) {
+                final id = key.value.substring('nav-tab-page-'.length);
+                final idx = items.indexWhere((item) => item.id == id);
+                return idx >= 0 ? idx : null;
+              }
+              return null;
+            },
+          ),
+        ),
+      ),
     );
   }
 
@@ -694,6 +877,45 @@ class _ScaffoldMenu extends State<ScaffoldMenu> with RouteAware {
             ),
           ),
         ],
+      ),
+    );
+  }
+}
+
+class _KeepAliveTabPage extends StatefulWidget {
+  const _KeepAliveTabPage({
+    super.key,
+    required this.isCovered,
+    required this.isActiveTab,
+    required this.child,
+  });
+
+  final bool isCovered;
+  final bool isActiveTab;
+  final Widget child;
+
+  @override
+  State<_KeepAliveTabPage> createState() => _KeepAliveTabPageState();
+}
+
+class _KeepAliveTabPageState extends State<_KeepAliveTabPage>
+    with AutomaticKeepAliveClientMixin {
+  @override
+  bool get wantKeepAlive => true;
+
+  @override
+  Widget build(BuildContext context) {
+    super.build(context);
+    // 非当前页向下发布 isCovered = true（停用媒体库骨架屏与我的页后台订阅）、
+    // 禁用 Hero（避免多 Tab 同番剧 ID 冲突）并屏蔽后台焦点快捷键抢占。
+    return RouteVisibility(
+      isCovered: widget.isCovered,
+      child: HeroMode(
+        enabled: widget.isActiveTab,
+        child: ExcludeFocus(
+          excluding: !widget.isActiveTab,
+          child: widget.child,
+        ),
       ),
     );
   }

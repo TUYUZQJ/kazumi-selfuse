@@ -130,6 +130,13 @@ const List<_SettingsGroup> _settingsGroups = [
         icon: Icons.language_rounded,
         path: '/settings/proxy',
       ),
+      _SettingsCategory(
+        label: '我的服务主机',
+        description: '统一管理局域网 / Tailscale 主机，供四项服务自动派生',
+        mobileDescription: '统一管理局域网 / Tailscale 主机',
+        icon: Icons.dns_rounded,
+        path: '/settings/service-hosts',
+      ),
     ],
   ),
   _SettingsGroup(

@@ -59,10 +59,33 @@ class _JellyfinSettingsPageState extends State<JellyfinSettingsPage> {
     }
     _usernameController.text = config.username;
     _passwordController.text = config.password;
+    widget.jellyfinService.hostRegistry.addListener(_onServiceHostsChanged);
+  }
+
+  @override
+  void didUpdateWidget(covariant JellyfinSettingsPage oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.jellyfinService.hostRegistry !=
+        widget.jellyfinService.hostRegistry) {
+      oldWidget.jellyfinService.hostRegistry.removeListener(
+        _onServiceHostsChanged,
+      );
+      widget.jellyfinService.hostRegistry.addListener(_onServiceHostsChanged);
+    }
+  }
+
+  void _onServiceHostsChanged() {
+    if (mounted) {
+      setState(() {
+        _previewActiveUrl = null;
+        _hasPreviewActiveOverride = false;
+      });
+    }
   }
 
   @override
   void dispose() {
+    widget.jellyfinService.hostRegistry.removeListener(_onServiceHostsChanged);
     for (final entry in _urlEntries) {
       entry.dispose();
     }
@@ -170,6 +193,11 @@ class _JellyfinSettingsPageState extends State<JellyfinSettingsPage> {
     context.pushNamed('/jellyfin/');
   }
 
+  void _openServiceHosts() {
+    if (_busy) return;
+    context.pushNamed('/settings/service-hosts');
+  }
+
   Future<void> _probeAllUrls() async {
     if (_busy) return;
     final urls = <String>[];
@@ -204,7 +232,7 @@ class _JellyfinSettingsPageState extends State<JellyfinSettingsPage> {
     setState(() {
       _action = _JellyfinSettingsAction.probing;
       _failed = false;
-      _message = '正在并发探测候选地址（超时 2 秒）…';
+      _message = '正在并发探测候选地址（超时 3 秒）…';
     });
     try {
       final report = await widget.jellyfinService.probeServerUrls(
@@ -289,7 +317,9 @@ class _JellyfinSettingsPageState extends State<JellyfinSettingsPage> {
         final results = widget.jellyfinService.lastProbeResults;
         if (results.isNotEmpty) {
           String? reachableUrl;
-          for (final url in normalizeJellyfinServerUrls(urls)) {
+          for (final url in widget.jellyfinService.resolveCandidateServerUrls(
+            urls,
+          )) {
             if (results[url]?.isReachable == true) {
               reachableUrl = url;
               break;
@@ -333,7 +363,7 @@ class _JellyfinSettingsPageState extends State<JellyfinSettingsPage> {
         _syncUrlEntries(savedConfig.candidateServerUrls);
       }
       if (_previewActiveUrl != null &&
-          !savedConfig.candidateServerUrls.contains(_previewActiveUrl)) {
+          !savedConfig.allCandidateServerUrls.contains(_previewActiveUrl)) {
         _previewActiveUrl = null;
         _hasPreviewActiveOverride = false;
       }
@@ -430,7 +460,7 @@ class _JellyfinSettingsPageState extends State<JellyfinSettingsPage> {
     final effectiveServerUrl = config.effectiveServerUrl.trim().isNotEmpty
         ? config.effectiveServerUrl.trim()
         : config.normalizedBaseUrl;
-    final candidateCount = config.candidateServerUrls.length;
+    final candidateCount = config.allCandidateServerUrls.length;
     final username = config.username.trim();
 
     return TonalCard(
@@ -528,6 +558,9 @@ class _JellyfinSettingsPageState extends State<JellyfinSettingsPage> {
             : (config.activeServerUrl.isNotEmpty
                 ? config.activeServerUrl
                 : null);
+        final derivedUrls = widget.jellyfinService.deriveServerUrlsFromHosts(
+          _collectNonEmptyUrls(),
+        );
         return PopScope(
           canPop: !_busy,
           child: SettingsDetailScaffold(
@@ -559,6 +592,8 @@ class _JellyfinSettingsPageState extends State<JellyfinSettingsPage> {
                           entries: _urlEntries,
                           activeServerUrl: activeServerUrl,
                           probeResults: widget.jellyfinService.lastProbeResults,
+                          derivedServerUrls: derivedUrls,
+                          onManageServiceHosts: _openServiceHosts,
                           probing: isProbing || isTesting,
                           enabled: !_busy,
                           onAdd: _addUrlEntry,
@@ -568,8 +603,16 @@ class _JellyfinSettingsPageState extends State<JellyfinSettingsPage> {
                               _moveUrlEntry(index, index + 1),
                           onProbeAll: _probeAllUrls,
                           onChanged: () {
-                            if (_message != null && !_busy) {
-                              setState(() => _message = null);
+                            if (!_busy &&
+                                (_message != null ||
+                                    widget.jellyfinService.hostRegistry
+                                        .enabledHosts.isNotEmpty ||
+                                    derivedUrls.isNotEmpty)) {
+                              setState(() {
+                                if (_message != null) {
+                                  _message = null;
+                                }
+                              });
                             }
                           },
                         ),

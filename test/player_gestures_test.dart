@@ -926,10 +926,44 @@ void main() {
       await GStorage.init();
     });
 
+    Future<void> invokeRealIoAndWait(
+      WidgetTester tester,
+      void Function() action, {
+      required bool Function() isDone,
+      Duration timeout = const Duration(seconds: 5),
+    }) async {
+      await tester.runAsync(() async {
+        action();
+      });
+      final deadline = DateTime.now().add(timeout);
+      while (true) {
+        await tester.pump();
+        if (isDone()) {
+          break;
+        }
+        if (DateTime.now().isAfter(deadline)) {
+          fail('Timed out after $timeout waiting for real Hive IO to complete');
+        }
+        await tester.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 10)),
+        );
+      }
+      await tester.pumpAndSettle();
+    }
+
     tearDownAll(() async {
       await Hive.close();
       PathProviderPlatform.instance = originalPaths;
-      await tempDir.delete(recursive: true);
+      for (var attempt = 0; attempt < 5; attempt++) {
+        if (!await tempDir.exists()) break;
+        try {
+          await tempDir.delete(recursive: true);
+          break;
+        } on FileSystemException {
+          if (attempt == 4) rethrow;
+          await Future<void>.delayed(const Duration(milliseconds: 50));
+        }
+      }
     });
 
     testWidgets(
@@ -976,11 +1010,20 @@ void main() {
       );
       expect(doubleTapSwitch.value, isFalse);
 
-      await tester.runAsync(() async {
-        doubleTapSwitch.onChanged!(true);
-        await Future<void>.delayed(const Duration(milliseconds: 20));
-      });
-      await tester.pumpAndSettle();
+      await invokeRealIoAndWait(
+        tester,
+        () => doubleTapSwitch.onChanged!(true),
+        isDone: () {
+          final currentDropdown = tester.widget<SettingsDropdownTile<int>>(
+            find.ancestor(
+              of: find.text('双击快进步长'),
+              matching: find.byType(SettingsDropdownTile<int>),
+            ),
+          );
+          return GStorage.getSetting(SettingsKeys.doubleTapSeek) == true &&
+              currentDropdown.enabled;
+        },
+      );
       expect(GStorage.getSetting(SettingsKeys.doubleTapSeek), isTrue);
 
       // Step dropdown is now enabled and updates to 15s.
@@ -991,11 +1034,13 @@ void main() {
         ),
       );
       expect(stepDropdownAfter.enabled, isTrue);
-      await tester.runAsync(() async {
-        stepDropdownAfter.onChanged(15);
-        await Future<void>.delayed(const Duration(milliseconds: 20));
-      });
-      await tester.pumpAndSettle();
+      await invokeRealIoAndWait(
+        tester,
+        () => stepDropdownAfter.onChanged(15),
+        isDone: () =>
+            GStorage.getSetting(SettingsKeys.doubleTapSeekSeconds) == 15 &&
+            find.text('15 秒').evaluate().isNotEmpty,
+      );
       expect(GStorage.getSetting(SettingsKeys.doubleTapSeekSeconds), 15);
       expect(find.text('15 秒'), findsOneWidget);
 
@@ -1008,11 +1053,18 @@ void main() {
         find.descendant(of: twoFingerTile, matching: find.byType(Switch)),
       );
       expect(twoFingerSwitch.value, isFalse);
-      await tester.runAsync(() async {
-        twoFingerSwitch.onChanged!(true);
-        await Future<void>.delayed(const Duration(milliseconds: 20));
-      });
-      await tester.pumpAndSettle();
+      await invokeRealIoAndWait(
+        tester,
+        () => twoFingerSwitch.onChanged!(true),
+        isDone: () {
+          final currentSwitch = tester.widget<Switch>(
+            find.descendant(of: twoFingerTile, matching: find.byType(Switch)),
+          );
+          return GStorage.getSetting(SettingsKeys.twoFingerTapScreenshot) ==
+                  true &&
+              currentSwitch.value;
+        },
+      );
       expect(GStorage.getSetting(SettingsKeys.twoFingerTapScreenshot), isTrue);
     });
   });

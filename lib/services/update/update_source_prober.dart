@@ -4,6 +4,7 @@ import 'dart:io';
 import 'dart:typed_data';
 
 import 'package:dio/dio.dart';
+import 'package:kazumi/services/network/service_host.dart';
 import 'package:kazumi/services/update/update_http_client.dart';
 import 'package:kazumi/services/update/update_manifest.dart';
 
@@ -229,6 +230,93 @@ String encodeUpdateSourceUrls(Iterable<String> urls) {
     return '';
   }
   return jsonEncode(normalized);
+}
+
+/// 将用户配置的更新源与共享服务主机派生候选合并、去重并按优先级排序。
+///
+/// - 若共享服务主机注册表中无启用主机，或 [customUrls] 中无有效的自建更新源模板
+///   （例如列表为空或仅配置了 GitHub 源），原样返回规范化后的自定义列表，保持向后兼容。
+/// - 启用共享主机时按「局域网 → Tailscale → 公网」排序，GitHub 更新源固定置于末尾。
+List<String> resolveUpdateSourceCandidatesWithHosts(
+  Iterable<String> customUrls, {
+  ServiceHostRegistry? registry,
+}) {
+  final normalizedCustom = normalizeUpdateSourceUrls(
+    customUrls,
+    keepInvalid: true,
+  );
+  final effectiveRegistry = registry ?? ServiceHostRegistry.instance;
+  final enabledHosts = effectiveRegistry.enabledHosts;
+  if (enabledHosts.isEmpty) {
+    return normalizedCustom;
+  }
+  final spec = ServiceEndpointSpec.extractFromUrls(
+    normalizedCustom,
+    exclude: (url) =>
+        normalizeUpdateSourceUrl(url) == null || isGitHubUpdateSourceUrl(url),
+  );
+  if (spec == null) {
+    return normalizedCustom;
+  }
+  return mergeServiceCandidateUrls(
+    customUrls: normalizedCustom,
+    hosts: enabledHosts,
+    spec: spec,
+    normalizeUrl: normalizeUpdateSourceUrl,
+    keepCustomAtEnd: isGitHubUpdateSourceUrl,
+  );
+}
+
+/// 根据共享服务主机与 [customUrls] 中的自建更新源模板，派生有序候选地址列表（供设置页预览）。
+///
+/// 按「局域网 → Tailscale → 公网」排序并去重，同时排除已存在于自定义列表中的地址；
+/// 无启用主机或无自建模板时返回空列表。
+List<String> deriveUpdateSourceUrlsFromHosts(
+  Iterable<String> customUrls, {
+  ServiceHostRegistry? registry,
+}) {
+  final normalizedCustom = normalizeUpdateSourceUrls(
+    customUrls,
+    keepInvalid: true,
+  );
+  final effectiveRegistry = registry ?? ServiceHostRegistry.instance;
+  final enabledHosts = effectiveRegistry.enabledHosts;
+  if (enabledHosts.isEmpty) {
+    return const <String>[];
+  }
+  final spec = ServiceEndpointSpec.extractFromUrls(
+    normalizedCustom,
+    exclude: (url) =>
+        normalizeUpdateSourceUrl(url) == null || isGitHubUpdateSourceUrl(url),
+  );
+  if (spec == null) {
+    return const <String>[];
+  }
+  final customSet = normalizedCustom.toSet();
+  final sortedHosts = sortServiceHosts(enabledHosts);
+  final derived = <String>[];
+  final seen = <String>{};
+  for (final host in sortedHosts) {
+    final rawDerived = deriveServiceUrl(
+      host: host.host,
+      port: spec.port,
+      path: spec.path,
+      defaultScheme: spec.scheme,
+    );
+    if (rawDerived == null) {
+      continue;
+    }
+    final normalized = normalizeUpdateSourceUrl(rawDerived);
+    if (normalized == null ||
+        normalized.isEmpty ||
+        customSet.contains(normalized)) {
+      continue;
+    }
+    if (seen.add(normalized)) {
+      derived.add(normalized);
+    }
+  }
+  return List<String>.unmodifiable(derived);
 }
 
 enum UpdateSourceProbeStatus {

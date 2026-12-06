@@ -12,6 +12,8 @@ import 'package:kazumi/services/jellyfin/jellyfin_exception.dart';
 import 'package:kazumi/services/jellyfin/jellyfin_network_utils.dart';
 import 'package:kazumi/services/jellyfin/jellyfin_probe.dart';
 import 'package:kazumi/services/logging/logger.dart';
+import 'package:kazumi/services/network/network_connectivity_monitor.dart';
+import 'package:kazumi/services/network/service_host.dart';
 import 'package:kazumi/services/storage/storage.dart';
 import 'package:kazumi/utils/constants.dart';
 
@@ -19,14 +21,28 @@ class JellyfinService extends ChangeNotifier {
   JellyfinService({
     JellyfinEndpointProber? prober,
     DateTime Function()? nowProvider,
+    ServiceHostRegistry? hostRegistry,
+    NetworkConnectivityMonitor? connectivityMonitor,
   }) : _prober = prober ?? JellyfinEndpointProber(),
-       _nowProvider = nowProvider ?? DateTime.now;
+       _nowProvider = nowProvider ?? DateTime.now,
+       _hostRegistry = hostRegistry ?? ServiceHostRegistry.instance,
+       _connectivityMonitor =
+           connectivityMonitor ??
+           (hostRegistry == null ? NetworkConnectivityMonitor.instance : null) {
+    _hostRegistry.addListener(_onHostRegistryChanged);
+    _unregisterConnectivityHook =
+        _connectivityMonitor?.registerInvalidationHook(invalidateProbeCache);
+  }
 
   /// 同会话内自动探测结果复用窗口，避免短时间反复切页触发重复探测。
   static const Duration probeCacheTtl = Duration(seconds: 60);
 
   final JellyfinEndpointProber _prober;
   final DateTime Function() _nowProvider;
+  final ServiceHostRegistry _hostRegistry;
+  final NetworkConnectivityMonitor? _connectivityMonitor;
+  VoidCallback? _unregisterConnectivityHook;
+  bool _skipCacheFastPathNextProbe = false;
   Map<String, JellyfinEndpointProbeResult> _lastProbeResults =
       const <String, JellyfinEndpointProbeResult>{};
   JellyfinProbeReport? _lastSuccessfulProbeReport;
@@ -95,6 +111,8 @@ class JellyfinService extends ChangeNotifier {
     return generated;
   }
 
+  ServiceHostRegistry get hostRegistry => _hostRegistry;
+
   Map<String, JellyfinEndpointProbeResult> get lastProbeResults =>
       _lastProbeResults;
 
@@ -103,6 +121,86 @@ class JellyfinService extends ChangeNotifier {
     _lastSuccessfulProbeAt = null;
     _lastSuccessfulProbeCandidates = const <String>[];
     _inFlightPreferCachedProbe = null;
+  }
+
+  /// 清除自动探测 TTL 缓存及探测记录（网络切换或共享主机变更时触发）。
+  void invalidateProbeCache() {
+    _clearProbeCache();
+    _skipCacheFastPathNextProbe = true;
+    _lastProbeResults = const <String, JellyfinEndpointProbeResult>{};
+    notifyListeners();
+  }
+
+  void _onHostRegistryChanged() {
+    invalidateProbeCache();
+  }
+
+  /// 将自定义 Jellyfin 地址与共享服务主机派生候选合并、去重并按优先级排序。
+  ///
+  /// 未配置启用中的共享主机或无法从现有地址提取模板时，原样返回规范化后的自定义地址列表。
+  List<String> resolveCandidateServerUrls(Iterable<String> customUrls) {
+    final normalizedCustom = normalizeJellyfinServerUrls(
+      customUrls,
+      keepInvalid: true,
+    );
+    final enabledHosts = _hostRegistry.enabledHosts;
+    if (enabledHosts.isEmpty) {
+      return normalizedCustom;
+    }
+    final validCustom = normalizeJellyfinServerUrls(customUrls);
+    final spec = ServiceEndpointSpec.extractFromUrls(validCustom);
+    if (spec == null) {
+      return normalizedCustom;
+    }
+    return mergeServiceCandidateUrls(
+      customUrls: normalizedCustom,
+      hosts: enabledHosts,
+      spec: spec,
+      normalizeUrl: normalizeJellyfinBaseUrl,
+    );
+  }
+
+  /// 供设置页预览及配置构建使用：返回由共享服务主机派生、且不在 [customUrls] 中重复的候选地址。
+  List<String> deriveServerUrlsFromHosts(Iterable<String> customUrls) {
+    final enabledHosts = _hostRegistry.enabledHosts;
+    if (enabledHosts.isEmpty) {
+      return const <String>[];
+    }
+    final validCustom = normalizeJellyfinServerUrls(customUrls);
+    final spec = ServiceEndpointSpec.extractFromUrls(validCustom);
+    if (spec == null) {
+      return const <String>[];
+    }
+    final customSet = validCustom.toSet();
+    final derived = <String>[];
+    final seen = <String>{};
+    for (final host in enabledHosts) {
+      final raw = deriveServiceUrl(
+        host: host.host,
+        port: spec.port,
+        path: spec.path,
+        defaultScheme: spec.scheme,
+      );
+      if (raw == null) {
+        continue;
+      }
+      final normalized = normalizeJellyfinBaseUrl(raw);
+      if (normalized == null ||
+          customSet.contains(normalized) ||
+          !seen.add(normalized)) {
+        continue;
+      }
+      derived.add(normalized);
+    }
+    return List<String>.unmodifiable(derived);
+  }
+
+  @override
+  void dispose() {
+    _hostRegistry.removeListener(_onHostRegistryChanged);
+    _unregisterConnectivityHook?.call();
+    _unregisterConnectivityHook = null;
+    super.dispose();
   }
 
   bool _sameCandidateOrder(List<String> a, List<String> b) {
@@ -135,20 +233,31 @@ class JellyfinService extends ChangeNotifier {
     final primaryUrl = candidates.isNotEmpty
         ? candidates.first
         : legacyServerUrl.trim();
+    final effectiveCandidates = resolveCandidateServerUrls(candidates);
+    final derivedUrls = deriveServerUrlsFromHosts(candidates);
     final storedActive =
         GStorage.getSetting(SettingsKeys.jellyfinActiveServerUrl).trim();
     final normalizedStoredActive = normalizeJellyfinBaseUrl(storedActive);
     String activeUrl = '';
     if (normalizedStoredActive != null &&
-        candidates.contains(normalizedStoredActive)) {
+        effectiveCandidates.contains(normalizedStoredActive)) {
       activeUrl = normalizedStoredActive;
-    } else if (storedActive.isNotEmpty && candidates.contains(storedActive)) {
+    } else if (storedActive.isNotEmpty &&
+        effectiveCandidates.contains(storedActive)) {
       activeUrl = storedActive;
     }
+
+    final hasResolvedDiff =
+        derivedUrls.isNotEmpty ||
+        !_sameCandidateOrder(effectiveCandidates, candidates);
 
     return JellyfinConfig(
       serverUrl: primaryUrl,
       serverUrls: candidates,
+      derivedServerUrls: derivedUrls,
+      resolvedCandidateServerUrls: hasResolvedDiff
+          ? effectiveCandidates
+          : const <String>[],
       activeServerUrl: activeUrl,
       username: GStorage.getSetting(SettingsKeys.jellyfinUsername),
       password: GStorage.getSetting(SettingsKeys.jellyfinPassword),
@@ -180,10 +289,13 @@ class JellyfinService extends ChangeNotifier {
     final primaryUrl = normalizedUrls.isNotEmpty ? normalizedUrls.first : '';
     final trimmedUsername = username.trim();
 
-    final oldCandidates = old.candidateServerUrls
+    final oldCandidates = old.allCandidateServerUrls
         .map((url) => normalizeJellyfinBaseUrl(url) ?? url.trim())
         .toSet();
-    final newCandidates = normalizedUrls.toSet();
+    final newResolvedUrls = resolveCandidateServerUrls(normalizedUrls);
+    final newCandidates = newResolvedUrls
+        .map((url) => normalizeJellyfinBaseUrl(url) ?? url.trim())
+        .toSet();
     final hasServerOverlap =
         oldCandidates.isNotEmpty && oldCandidates.any(newCandidates.contains);
     final shouldResetSession =
@@ -255,10 +367,12 @@ class JellyfinService extends ChangeNotifier {
     bool waitForAll = true,
     bool persistActive = false,
   }) async {
+    final resolvedUrls = resolveCandidateServerUrls(rawUrls);
     final report = await _prober.probeCandidates(
-      rawUrls,
+      resolvedUrls,
       useCacheFirst: false,
       waitForAll: waitForAll,
+      preserveOrder: _hostRegistry.enabledHosts.isNotEmpty,
     );
     _lastProbeResults = Map<String, JellyfinEndpointProbeResult>.unmodifiable(
       <String, JellyfinEndpointProbeResult>{
@@ -280,7 +394,7 @@ class JellyfinService extends ChangeNotifier {
     bool waitForAll = false,
   }) async {
     final config = loadConfig();
-    final candidates = config.candidateServerUrls;
+    final candidates = config.allCandidateServerUrls;
     if (candidates.isEmpty) {
       throw const JellyfinException(
         '尚未配置 Jellyfin 服务器',
@@ -346,8 +460,9 @@ class JellyfinService extends ChangeNotifier {
     final report = await _prober.probeCandidates(
       candidates,
       preferredCachedUrl: config.activeServerUrl,
-      useCacheFirst: preferCached,
+      useCacheFirst: preferCached && !_skipCacheFastPathNextProbe,
       waitForAll: waitForAll,
+      preserveOrder: _hostRegistry.enabledHosts.isNotEmpty,
     );
 
     if (report.usedCachedUrl) {
@@ -380,6 +495,7 @@ class JellyfinService extends ChangeNotifier {
       );
     }
 
+    _skipCacheFastPathNextProbe = false;
     _lastSuccessfulProbeReport = report;
     _lastSuccessfulProbeAt = _nowProvider();
     _lastSuccessfulProbeCandidates = List<String>.unmodifiable(
@@ -457,10 +573,12 @@ class JellyfinService extends ChangeNotifier {
       );
     }
 
+    final probeCandidates = resolveCandidateServerUrls(candidates);
     final probeReport = await _prober.probeCandidates(
-      candidates,
+      probeCandidates,
       useCacheFirst: false,
       waitForAll: true,
+      preserveOrder: _hostRegistry.enabledHosts.isNotEmpty,
     );
     _lastProbeResults = Map<String, JellyfinEndpointProbeResult>.unmodifiable(
       <String, JellyfinEndpointProbeResult>{
@@ -510,6 +628,7 @@ class JellyfinService extends ChangeNotifier {
       SettingsKeys.jellyfinServerVersion,
       result.serverVersion,
     );
+    _clearProbeCache();
     notifyListeners();
     return result;
   }
@@ -586,7 +705,7 @@ class JellyfinService extends ChangeNotifier {
         rethrow;
       }
       final currentConfig = loadConfig();
-      if (currentConfig.candidateServerUrls.length <= 1) {
+      if (currentConfig.allCandidateServerUrls.length <= 1) {
         rethrow;
       }
       KazumiLogger().w('Jellyfin: 当前地址不可用，正在自动探测其他候选地址');
@@ -607,8 +726,8 @@ class JellyfinService extends ChangeNotifier {
           kind: JellyfinErrorKind.unconfigured,
         );
       }
-      // 仅配置单一服务器地址且已有会话时，串行探测无法切换候选地址，直接拉取视图并顺便记录 RTT。
-      if (config.candidateServerUrls.length == 1 && config.hasSession) {
+      // 仅配置单一候选地址（含共享主机派生）且已有会话时，串行探测无法切换候选地址，直接拉取视图并顺便记录 RTT。
+      if (config.allCandidateServerUrls.length == 1 && config.hasSession) {
         skippedSerialSingleUrlProbe = true;
       } else {
         await probeAndSelectServer(preferCached: true, waitForAll: false);

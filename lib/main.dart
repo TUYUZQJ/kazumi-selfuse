@@ -12,8 +12,10 @@ import 'package:kazumi/services/storage/storage.dart';
 import 'package:kazumi/services/download/download_directory_service.dart';
 import 'package:hive_ce_flutter/hive_flutter.dart';
 import 'package:kazumi/services/network/metered_network_service.dart';
+import 'package:kazumi/services/network/network_connectivity_monitor.dart';
 import 'package:kazumi/services/network/ech_http_licenses.dart';
 import 'package:kazumi/services/network/proxy_manager.dart';
+import 'package:kazumi/services/network/service_host_migration.dart';
 import 'package:kazumi/services/network/system_proxy_service.dart';
 import 'package:flutter/scheduler.dart';
 import 'package:flutter/services.dart';
@@ -122,6 +124,10 @@ void main() async {
         }));
     return;
   }
+  // 首次启动时从现有服务配置只读提取共享服务主机，避免影响启动。
+  try {
+    await migrateServiceHostsIfNeeded();
+  } catch (_) {}
   final showWindowButton = DesktopWindowConfig.showWindowButton;
   if (isDesktop()) {
     await windowManager.ensureInitialized();
@@ -151,6 +157,7 @@ void main() async {
     SystemProxyService.init();
   }
   await MeteredNetworkService.refresh();
+  NetworkConnectivityMonitor.instance.start();
   ProxyManager.applyProxy();
   // Registered before the first frame is produced so it fires right after it.
   _scheduleStartupDeferredWork();

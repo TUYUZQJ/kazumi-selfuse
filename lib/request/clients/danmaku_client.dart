@@ -111,15 +111,15 @@ class DanmakuClient {
     DandanCredentials? credentialsOverride,
   }) async {
     final uri = Uri.parse(url);
-    final base = resolveDanmakuApiBase();
-    final official = isOfficialDanmakuServer(base);
+    // 根据本次实际请求的 URL 判定是否官方服务，避免自建候选全部失败回退官方时漏签或误带自定义 token。
+    final official = isOfficialDanmakuServer(url);
 
     if (!official) {
       // 自建服务（如 danmu_api）：不签名，按需带 token。
       final token = resolveDanmakuApiToken();
       final requestHeaders = <String, dynamic>{
         ...buildDanmakuRequestHeaders(
-          base: base,
+          base: url,
           appId: '',
           appSecret: '',
           path: uri.path,

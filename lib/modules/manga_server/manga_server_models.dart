@@ -1,5 +1,7 @@
 import 'dart:convert';
 
+import 'package:flutter/foundation.dart';
+
 /// Supported self-hosted manga server engines.
 enum MangaServerType {
   komga(
@@ -185,7 +187,10 @@ class MangaServerProfile {
     this.allowInsecureTls = false,
     this.serverVersion = '',
     this.accountLabel = '',
+    List<String> resolvedCandidateUrls = const <String>[],
   })  : serverUrls = List<String>.unmodifiable(serverUrls),
+        resolvedCandidateUrls =
+            List<String>.unmodifiable(resolvedCandidateUrls),
         authMode = type == MangaServerType.kavita
             ? MangaServerAuthMode.apiKey
             : (authMode ?? MangaServerAuthMode.basic);
@@ -200,12 +205,37 @@ class MangaServerProfile {
   final String serverVersion;
   final String accountLabel;
 
+  /// 仅内存态有效：结合共享服务主机派生后的完整候选地址列表（不持久化至 Hive）。
+  final List<String> resolvedCandidateUrls;
+
   List<String> get candidateServerUrls {
     final result = <String>[];
     for (final raw in serverUrls) {
       final trimmed = raw.trim();
       if (trimmed.isNotEmpty) {
         result.add(trimmed);
+      }
+    }
+    return List<String>.unmodifiable(result);
+  }
+
+  /// 包含共享服务主机派生地址的完整候选列表；未注入派生地址时退回 [candidateServerUrls]。
+  List<String> get allCandidateServerUrls {
+    if (resolvedCandidateUrls.isEmpty) {
+      return candidateServerUrls;
+    }
+    final result = <String>[];
+    final seen = <String>{};
+    for (final raw in resolvedCandidateUrls) {
+      final trimmed = raw.trim();
+      if (trimmed.isEmpty) continue;
+      if (seen.add(_stripTrailingSlashes(trimmed))) {
+        result.add(trimmed);
+      }
+    }
+    for (final candidate in candidateServerUrls) {
+      if (seen.add(_stripTrailingSlashes(candidate))) {
+        result.add(candidate);
       }
     }
     return List<String>.unmodifiable(result);
@@ -218,7 +248,7 @@ class MangaServerProfile {
 
   String get effectiveServerUrl {
     final active = _stripTrailingSlashes(activeServerUrl);
-    final candidates = candidateServerUrls;
+    final candidates = allCandidateServerUrls;
     if (active.isNotEmpty) {
       for (final candidate in candidates) {
         if (_stripTrailingSlashes(candidate) == active) {
@@ -226,7 +256,7 @@ class MangaServerProfile {
         }
       }
     }
-    return primaryServerUrl;
+    return candidates.isNotEmpty ? candidates.first : primaryServerUrl;
   }
 
   String get normalizedBaseUrl => _stripTrailingSlashes(effectiveServerUrl);
@@ -249,6 +279,7 @@ class MangaServerProfile {
     bool? allowInsecureTls,
     String? serverVersion,
     String? accountLabel,
+    List<String>? resolvedCandidateUrls,
   }) {
     final nextType = type ?? this.type;
     return MangaServerProfile(
@@ -263,6 +294,8 @@ class MangaServerProfile {
       allowInsecureTls: allowInsecureTls ?? this.allowInsecureTls,
       serverVersion: serverVersion ?? this.serverVersion,
       accountLabel: accountLabel ?? this.accountLabel,
+      resolvedCandidateUrls:
+          resolvedCandidateUrls ?? this.resolvedCandidateUrls,
     );
   }
 
@@ -317,7 +350,8 @@ class MangaServerProfile {
         other.id == id &&
         other.type == type &&
         other.name == name &&
-        _stringListEquals(other.serverUrls, serverUrls) &&
+        listEquals(other.serverUrls, serverUrls) &&
+        listEquals(other.resolvedCandidateUrls, resolvedCandidateUrls) &&
         other.activeServerUrl == activeServerUrl &&
         other.authMode == authMode &&
         other.allowInsecureTls == allowInsecureTls &&
@@ -331,6 +365,7 @@ class MangaServerProfile {
         type,
         name,
         Object.hashAll(serverUrls),
+        Object.hashAll(resolvedCandidateUrls),
         activeServerUrl,
         authMode,
         allowInsecureTls,
@@ -350,30 +385,81 @@ class MangaServerConfig {
   const MangaServerConfig({
     required this.profile,
     this.credentials = const MangaServerCredentials(),
+    this.derivedServerUrls = const <String>[],
   });
 
   final MangaServerProfile profile;
   final MangaServerCredentials credentials;
+
+  /// 由共享服务主机派生的额外候选地址（仅内存态，不持久化）。
+  final List<String> derivedServerUrls;
 
   String get id => profile.id;
   MangaServerType get type => profile.type;
   MangaServerAuthMode get authMode => profile.authMode;
   bool get allowInsecureTls => profile.allowInsecureTls;
   List<String> get candidateServerUrls => profile.candidateServerUrls;
-  String get effectiveServerUrl => profile.effectiveServerUrl;
-  String get normalizedBaseUrl => profile.normalizedBaseUrl;
+
+  /// 完整候选地址列表（合并共享服务主机派生地址并去重）。
+  List<String> get allCandidateServerUrls {
+    if (derivedServerUrls.isEmpty) {
+      return profile.allCandidateServerUrls;
+    }
+    final result = <String>[];
+    final seen = <String>{};
+    final baseList = profile.resolvedCandidateUrls.isNotEmpty
+        ? profile.resolvedCandidateUrls
+        : <String>[...derivedServerUrls, ...profile.candidateServerUrls];
+    for (final raw in baseList) {
+      final trimmed = raw.trim();
+      if (trimmed.isEmpty) continue;
+      if (seen.add(_stripTrailingSlashes(trimmed))) {
+        result.add(trimmed);
+      }
+    }
+    for (final raw in derivedServerUrls) {
+      final trimmed = raw.trim();
+      if (trimmed.isEmpty) continue;
+      if (seen.add(_stripTrailingSlashes(trimmed))) {
+        result.add(trimmed);
+      }
+    }
+    for (final candidate in profile.candidateServerUrls) {
+      if (seen.add(_stripTrailingSlashes(candidate))) {
+        result.add(candidate);
+      }
+    }
+    return List<String>.unmodifiable(result);
+  }
+
+  String get effectiveServerUrl {
+    final active = _stripTrailingSlashes(profile.activeServerUrl);
+    final candidates = allCandidateServerUrls;
+    if (active.isNotEmpty) {
+      for (final candidate in candidates) {
+        if (_stripTrailingSlashes(candidate) == active) {
+          return candidate;
+        }
+      }
+    }
+    return candidates.isNotEmpty ? candidates.first : profile.primaryServerUrl;
+  }
+
+  String get normalizedBaseUrl => _stripTrailingSlashes(effectiveServerUrl);
 
   bool get isConfigured =>
-      profile.candidateServerUrls.isNotEmpty &&
+      allCandidateServerUrls.isNotEmpty &&
       credentials.hasValidInputFor(profile.type, profile.authMode);
 
   MangaServerConfig copyWith({
     MangaServerProfile? profile,
     MangaServerCredentials? credentials,
+    List<String>? derivedServerUrls,
   }) {
     return MangaServerConfig(
       profile: profile ?? this.profile,
       credentials: credentials ?? this.credentials,
+      derivedServerUrls: derivedServerUrls ?? this.derivedServerUrls,
     );
   }
 }
@@ -1009,13 +1095,4 @@ int _asNonNegativeInt(Object? value) {
     if (parsed != null && parsed >= 0) return parsed;
   }
   return 0;
-}
-
-bool _stringListEquals(List<String> a, List<String> b) {
-  if (identical(a, b)) return true;
-  if (a.length != b.length) return false;
-  for (var i = 0; i < a.length; i++) {
-    if (a[i] != b[i]) return false;
-  }
-  return true;
 }

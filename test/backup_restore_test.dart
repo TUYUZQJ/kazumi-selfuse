@@ -234,11 +234,19 @@ void main() {
   });
 
   tearDownAll(() async {
+    jellyfinService.dispose();
     await shieldRepository.dispose();
     await Hive.close();
     PathProviderPlatform.instance = originalPaths;
-    if (await rootDir.exists()) {
-      await rootDir.delete(recursive: true);
+    for (var attempt = 0; attempt < 5; attempt++) {
+      if (!await rootDir.exists()) break;
+      try {
+        await rootDir.delete(recursive: true);
+        break;
+      } on FileSystemException {
+        if (attempt == 4) rethrow;
+        await Future<void>.delayed(const Duration(milliseconds: 50));
+      }
     }
   });
 
@@ -1338,11 +1346,18 @@ void main() {
       await tester.pumpWidget(
         MaterialApp(home: BackupSettingsPage(controller: controller)),
       );
-      for (var i = 0; i < 6; i++) {
-        await tester.runAsync(() async {
-          await Future<void>.delayed(const Duration(milliseconds: 20));
-        });
+      final listDeadline = DateTime.now().add(const Duration(seconds: 5));
+      while (true) {
         await tester.pump(const Duration(milliseconds: 20));
+        if (find.text('暂无自动快照').evaluate().isNotEmpty) {
+          break;
+        }
+        if (DateTime.now().isAfter(listDeadline)) {
+          fail('Timed out waiting for BackupSettingsPage snapshot list to load');
+        }
+        await tester.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 10)),
+        );
       }
       await tester.pumpAndSettle();
 
@@ -1432,18 +1447,34 @@ void main() {
         find.descendant(of: prebufferRow, matching: find.byType(InkWell)),
       );
 
-      await tester.runAsync(() async {
-        inkWell.onTap!();
-        await Future<void>.delayed(const Duration(milliseconds: 20));
-      });
-      await tester.pumpAndSettle();
+      Future<void> toggleAndWait(bool expected) async {
+        await tester.runAsync(() async {
+          inkWell.onTap!();
+        });
+        final deadline = DateTime.now().add(const Duration(seconds: 5));
+        while (true) {
+          await tester.pump();
+          final currentSwitch = tester.widget<Switch>(
+            find.descendant(of: prebufferRow, matching: find.byType(Switch)),
+          );
+          if (GStorage.getSetting(SettingsKeys.prebufferEnabled) == expected &&
+              currentSwitch.value == expected) {
+            break;
+          }
+          if (DateTime.now().isAfter(deadline)) {
+            fail('Timed out waiting for prebufferEnabled to become $expected');
+          }
+          await tester.runAsync(
+            () => Future<void>.delayed(const Duration(milliseconds: 10)),
+          );
+        }
+        await tester.pumpAndSettle();
+      }
+
+      await toggleAndWait(false);
       expect(GStorage.getSetting(SettingsKeys.prebufferEnabled), isFalse);
 
-      await tester.runAsync(() async {
-        inkWell.onTap!();
-        await Future<void>.delayed(const Duration(milliseconds: 20));
-      });
-      await tester.pumpAndSettle();
+      await toggleAndWait(true);
       expect(GStorage.getSetting(SettingsKeys.prebufferEnabled), isTrue);
     });
   });

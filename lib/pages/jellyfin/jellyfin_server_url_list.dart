@@ -39,6 +39,8 @@ class JellyfinServerUrlList extends StatelessWidget {
     this.onChanged,
     this.activeServerUrl,
     this.probeResults = const <String, JellyfinEndpointProbeResult>{},
+    this.derivedServerUrls = const <String>[],
+    this.onManageServiceHosts,
     this.probing = false,
     this.enabled = true,
     this.maxEntries = defaultMaxEntries,
@@ -55,6 +57,13 @@ class JellyfinServerUrlList extends StatelessWidget {
   final VoidCallback? onChanged;
   final String? activeServerUrl;
   final Map<String, JellyfinEndpointProbeResult> probeResults;
+
+  /// 由统一共享服务主机派生的额外候选地址（只读展示，不回写表单）。
+  final List<String> derivedServerUrls;
+
+  /// 点击「管理服务主机」按钮的回调。
+  final VoidCallback? onManageServiceHosts;
+
   final bool probing;
   final bool enabled;
   final int maxEntries;
@@ -202,7 +211,181 @@ class JellyfinServerUrlList extends StatelessWidget {
               ),
           ],
         ),
+        if (derivedServerUrls.isNotEmpty)
+          _DerivedServerUrlsSection(
+            urls: derivedServerUrls,
+            activeServerUrl: activeUrl,
+            probeResults: probeResults,
+            probing: probing,
+            enabled: enabled,
+            onManageServiceHosts: onManageServiceHosts,
+          ),
       ],
+    );
+  }
+}
+
+/// 展示由统一共享服务主机派生的额外只读候选地址及其实时探测/生效状态。
+class _DerivedServerUrlsSection extends StatelessWidget {
+  const _DerivedServerUrlsSection({
+    required this.urls,
+    required this.activeServerUrl,
+    required this.probeResults,
+    required this.probing,
+    required this.enabled,
+    required this.onManageServiceHosts,
+  });
+
+  final List<String> urls;
+  final String? activeServerUrl;
+  final Map<String, JellyfinEndpointProbeResult> probeResults;
+  final bool probing;
+  final bool enabled;
+  final VoidCallback? onManageServiceHosts;
+
+  JellyfinEndpointProbeResult? _probeResultFor(
+    String rawUrl,
+    String? normalizedUrl,
+  ) {
+    if (normalizedUrl != null) {
+      final byNormalized = probeResults[normalizedUrl];
+      if (byNormalized != null) {
+        return byNormalized;
+      }
+    }
+    return probeResults[rawUrl];
+  }
+
+  bool _isActiveUrl(String? normalizedUrl) {
+    if (activeServerUrl == null || activeServerUrl!.isEmpty) {
+      return false;
+    }
+    return normalizedUrl != null &&
+        normalizedUrl.isNotEmpty &&
+        normalizedUrl == activeServerUrl;
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final colors = theme.colorScheme;
+
+    return Container(
+      padding: const EdgeInsets.fromLTRB(12, 10, 12, 12),
+      decoration: BoxDecoration(
+        color: colors.surfaceContainerLow,
+        borderRadius: BorderRadius.circular(12),
+        border: Border.all(
+          color: colors.outlineVariant.withValues(alpha: 0.65),
+        ),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        spacing: 8,
+        children: [
+          Row(
+            children: [
+              Icon(
+                Icons.hub_outlined,
+                size: 16,
+                color: colors.primary,
+              ),
+              const SizedBox(width: 6),
+              Expanded(
+                child: Text(
+                  '共享服务主机派生候选',
+                  style: theme.textTheme.labelLarge?.copyWith(
+                    fontWeight: FontWeight.w600,
+                    color: colors.onSurface,
+                  ),
+                ),
+              ),
+              if (onManageServiceHosts != null)
+                TextButton.icon(
+                  onPressed: enabled ? onManageServiceHosts : null,
+                  style: TextButton.styleFrom(
+                    visualDensity: VisualDensity.compact,
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 8,
+                      vertical: 4,
+                    ),
+                    tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                  ),
+                  icon: const Icon(Icons.tune_rounded, size: 15),
+                  label: const Text('管理服务主机'),
+                ),
+            ],
+          ),
+          for (final rawUrl in urls)
+            Builder(
+              builder: (context) {
+                final normalizedUrl =
+                    normalizeJellyfinBaseUrl(rawUrl) ?? rawUrl.trim();
+                final isActive = _isActiveUrl(normalizedUrl);
+                final probeResult = _probeResultFor(rawUrl, normalizedUrl);
+
+                return Container(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 10,
+                    vertical: 8,
+                  ),
+                  decoration: BoxDecoration(
+                    color: isActive
+                        ? colors.primaryContainer.withValues(alpha: 0.28)
+                        : colors.surfaceContainerHighest.withValues(
+                            alpha: 0.35,
+                          ),
+                    borderRadius: BorderRadius.circular(10),
+                    border: Border.all(
+                      color: isActive
+                          ? colors.primary.withValues(alpha: 0.55)
+                          : colors.outlineVariant.withValues(alpha: 0.45),
+                    ),
+                  ),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    spacing: 6,
+                    children: [
+                      Text(
+                        rawUrl,
+                        style: theme.textTheme.bodySmall?.copyWith(
+                          color: colors.onSurface,
+                          fontWeight:
+                              isActive ? FontWeight.w600 : FontWeight.w500,
+                        ),
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                      ),
+                      if (isActive || probing || probeResult != null)
+                        Wrap(
+                          spacing: 6,
+                          runSpacing: 6,
+                          crossAxisAlignment: WrapCrossAlignment.center,
+                          children: [
+                            if (isActive)
+                              _StatusPill(
+                                label: '当前使用中',
+                                icon: Icons.check_circle_rounded,
+                                backgroundColor: colors.primary,
+                                foregroundColor: colors.onPrimary,
+                                fontWeight: FontWeight.w600,
+                              ),
+                            if (probing)
+                              _ProbingPill(
+                                backgroundColor: colors.secondaryContainer,
+                                foregroundColor: colors.onSecondaryContainer,
+                              )
+                            else if (probeResult != null)
+                              _ProbeResultPill(result: probeResult),
+                          ],
+                        ),
+                    ],
+                  ),
+                );
+              },
+            ),
+        ],
+      ),
     );
   }
 }

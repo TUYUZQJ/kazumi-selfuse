@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 
 import 'package:connectivity_plus/connectivity_plus.dart';
@@ -10,6 +11,8 @@ import 'package:kazumi/bean/dialog/update_available_dialog.dart';
 import 'package:kazumi/bean/widget/wavy_progress_indicator.dart';
 import 'package:kazumi/request/config/api_endpoints.dart';
 import 'package:kazumi/services/logging/logger.dart';
+import 'package:kazumi/services/network/network_connectivity_monitor.dart';
+import 'package:kazumi/services/network/service_host.dart';
 import 'package:kazumi/services/storage/storage.dart';
 import 'package:kazumi/services/update/android_apk_installer.dart';
 import 'package:kazumi/services/update/startup_update_check.dart';
@@ -45,7 +48,14 @@ class AutoUpdater {
         _httpClientFactory = null,
         _autoUpdateEnabledProvider = null,
         _wifiOnlyEnabledProvider = null,
-        _tempDirectoryProvider = null;
+        _tempDirectoryProvider = null,
+        _hostRegistry = ServiceHostRegistry.instance {
+    // 生产单例监听网络切换与服务主机变更事件，及时清理活跃源缓存
+    NetworkConnectivityMonitor.instance.registerInvalidationHook(
+      invalidateProbeCache,
+    );
+    _hostRegistry.addListener(invalidateProbeCache);
+  }
 
   AutoUpdater.forTest({
     UpdateSourceProber? prober,
@@ -62,6 +72,7 @@ class AutoUpdater {
     bool Function()? autoUpdateEnabledProvider,
     bool Function()? wifiOnlyEnabledProvider,
     Future<Directory> Function()? tempDirectoryProvider,
+    ServiceHostRegistry? hostRegistry,
   })  : _prober = prober ??
             UpdateSourceProber(httpClientFactory: httpClientFactory),
         _installer = installer ??
@@ -78,7 +89,8 @@ class AutoUpdater {
         _httpClientFactory = httpClientFactory,
         _autoUpdateEnabledProvider = autoUpdateEnabledProvider,
         _wifiOnlyEnabledProvider = wifiOnlyEnabledProvider,
-        _tempDirectoryProvider = tempDirectoryProvider;
+        _tempDirectoryProvider = tempDirectoryProvider,
+        _hostRegistry = hostRegistry ?? ServiceHostRegistry.instance;
 
   final UpdateSourceProber _prober;
   final AndroidApkInstaller _installer;
@@ -94,8 +106,10 @@ class AutoUpdater {
   final bool Function()? _autoUpdateEnabledProvider;
   final bool Function()? _wifiOnlyEnabledProvider;
   final Future<Directory> Function()? _tempDirectoryProvider;
+  final ServiceHostRegistry _hostRegistry;
 
   ValueNotifier<UpdateStatusSnapshot>? _statusNotifier;
+  bool _activeSourceInvalidated = false;
 
   final ValueNotifier<UpdateDownloadProgress> _downloadProgress =
       ValueNotifier<UpdateDownloadProgress>(
@@ -148,8 +162,9 @@ class AutoUpdater {
     }
     final lastResult =
         GStorage.tryGetSetting(SettingsKeys.lastUpdateCheckResult);
-    final activeSource =
-        GStorage.tryGetSetting(SettingsKeys.updateActiveSourceUrl);
+    final activeSource = _activeSourceInvalidated
+        ? ''
+        : GStorage.tryGetSetting(SettingsKeys.updateActiveSourceUrl);
     return UpdateStatusSnapshot(
       status: status,
       lastCheckedAt: lastCheckedAt,
@@ -158,12 +173,34 @@ class AutoUpdater {
     );
   }
 
+  ServiceHostRegistry get hostRegistry => _hostRegistry;
+
   ValueListenable<UpdateStatusSnapshot> get statusListenable =>
       _ensureStatusNotifier();
 
   UpdateStatusSnapshot get status => _ensureStatusNotifier().value;
 
   AppVersion get currentAppVersion => _currentVersionProvider();
+
+  /// 网络状态变化或服务主机变更时清理内存中的活跃更新源缓存，确保下次按局域网优先重新探测。
+  void invalidateProbeCache() {
+    _activeSourceInvalidated = true;
+    if (GStorage.isSettingReady) {
+      final persistedActive =
+          GStorage.tryGetSetting(SettingsKeys.updateActiveSourceUrl);
+      if (persistedActive.isNotEmpty &&
+          !getEffectiveSourceUrls().contains(persistedActive)) {
+        unawaited(
+          GStorage.putSetting(SettingsKeys.updateActiveSourceUrl, ''),
+        );
+      }
+    }
+    final notifier = _statusNotifier;
+    if (notifier == null || notifier.value.activeSourceUrl.isEmpty) {
+      return;
+    }
+    notifier.value = notifier.value.copyWith(activeSourceUrl: '');
+  }
 
   List<String> getConfiguredSourceUrls() {
     if (_sourceUrlsLoader != null) {
@@ -179,6 +216,15 @@ class AutoUpdater {
     return parseStoredUpdateSourceUrls(raw);
   }
 
+  /// 获取结合共享服务主机派生后的完整有序更新源列表。
+  List<String> getEffectiveSourceUrls({Iterable<String>? overrideUrls}) {
+    final raw = overrideUrls ?? getConfiguredSourceUrls();
+    return resolveUpdateSourceCandidatesWithHosts(
+      raw,
+      registry: _hostRegistry,
+    );
+  }
+
   Future<void> saveConfiguredSourceUrls(Iterable<String> urls) async {
     final normalized = normalizeUpdateSourceUrls(urls);
     if (_sourceUrlsSaver != null) {
@@ -191,8 +237,9 @@ class AutoUpdater {
     }
 
     final currentActive = _readActiveSourceUrl();
+    final effectiveUrls = getEffectiveSourceUrls(overrideUrls: normalized);
     final activeStillValid =
-        currentActive.isNotEmpty && normalized.contains(currentActive);
+        currentActive.isNotEmpty && effectiveUrls.contains(currentActive);
     if (!activeStillValid && currentActive.isNotEmpty) {
       await _persistActiveSourceUrl('');
       final notifier = _ensureStatusNotifier();
@@ -205,9 +252,7 @@ class AutoUpdater {
     bool probeAll = true,
     Duration timeout = defaultUpdateProbeTimeout,
   }) async {
-    final sources = overrideUrls != null
-        ? normalizeUpdateSourceUrls(overrideUrls, keepInvalid: true)
-        : getConfiguredSourceUrls();
+    final sources = getEffectiveSourceUrls(overrideUrls: overrideUrls);
     final report = await _prober.probeSources(
       sources,
       timeout: timeout,
@@ -215,6 +260,7 @@ class AutoUpdater {
     );
     final matchedSource = report.selectedResult?.sourceUrl;
     if (matchedSource != null && matchedSource.isNotEmpty) {
+      _activeSourceInvalidated = false;
       await _persistActiveSourceUrl(matchedSource);
       final notifier = _ensureStatusNotifier();
       notifier.value = notifier.value.copyWith(activeSourceUrl: matchedSource);
@@ -234,9 +280,7 @@ class AutoUpdater {
     );
 
     try {
-      final sources = overrideUrls != null
-          ? normalizeUpdateSourceUrls(overrideUrls, keepInvalid: true)
-          : getConfiguredSourceUrls();
+      final sources = getEffectiveSourceUrls(overrideUrls: overrideUrls);
       if (sources.isEmpty) {
         final outcome = UpdateCheckOutcome(
           status: UpdateCheckStatus.unconfigured,
@@ -954,6 +998,9 @@ class AutoUpdater {
     String? activeSourceUrl,
     required bool recordResult,
   }) async {
+    if (activeSourceUrl != null && activeSourceUrl.isNotEmpty) {
+      _activeSourceInvalidated = false;
+    }
     final notifier = _ensureStatusNotifier();
     final current = notifier.value;
     final nextActive = activeSourceUrl ?? current.activeSourceUrl;

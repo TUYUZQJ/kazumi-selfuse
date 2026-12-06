@@ -26,6 +26,7 @@ import 'package:kazumi/pages/settings/playback_diagnostics_page.dart';
 import 'package:kazumi/pages/settings/player_settings.dart';
 import 'package:kazumi/pages/settings/proxy/proxy_module.dart';
 import 'package:kazumi/pages/settings/renderer_settings.dart';
+import 'package:kazumi/pages/settings/service_hosts_page.dart';
 import 'package:kazumi/pages/settings/settings_page.dart';
 import 'package:kazumi/pages/settings/storage_settings.dart';
 import 'package:kazumi/pages/settings/super_resolution_settings.dart';
@@ -105,6 +106,10 @@ final settingsModule = createModule(
             child: (context, state) => const NavigationSettingsPage(),
           )
           ..module(proxyModule)
+          ..route(
+            '/service-hosts',
+            child: (context, state) => const ServiceHostsPage(),
+          )
           ..route(
             '/player/super',
             child: (context, state) => const SuperResolutionSettings(),

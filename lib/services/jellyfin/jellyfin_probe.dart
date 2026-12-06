@@ -277,6 +277,7 @@ class JellyfinEndpointProber {
     bool waitForAll = false,
     Duration timeout = jellyfinProbeTimeout,
     bool allowSlowRetry = true,
+    bool preserveOrder = false,
   }) async {
     final report = await _probeCandidatesOnce(
       rawCandidates,
@@ -284,6 +285,7 @@ class JellyfinEndpointProber {
       useCacheFirst: useCacheFirst,
       waitForAll: waitForAll,
       timeout: timeout,
+      preserveOrder: preserveOrder,
     );
     if (!allowSlowRetry || report.selectedUrl != null || report.results.isEmpty) {
       return report;
@@ -303,6 +305,7 @@ class JellyfinEndpointProber {
       waitForAll: waitForAll,
       timeout: jellyfinSlowProbeTimeout,
       preferFirstReachable: !waitForAll,
+      preserveOrder: preserveOrder,
     );
     final mergedByUrl = <String, JellyfinEndpointProbeResult>{
       for (final result in report.results) result.url: result,
@@ -326,10 +329,15 @@ class JellyfinEndpointProber {
     bool waitForAll = false,
     Duration timeout = jellyfinProbeTimeout,
     bool preferFirstReachable = false,
+    bool preserveOrder = false,
   }) async {
-    final candidates = orderJellyfinCandidatesByPreference(
-      normalizeJellyfinServerUrls(rawCandidates, keepInvalid: true),
+    final normalizedCandidates = normalizeJellyfinServerUrls(
+      rawCandidates,
+      keepInvalid: true,
     );
+    final candidates = preserveOrder
+        ? normalizedCandidates
+        : orderJellyfinCandidatesByPreference(normalizedCandidates);
     if (candidates.isEmpty) {
       return const JellyfinProbeReport(
         results: <JellyfinEndpointProbeResult>[],

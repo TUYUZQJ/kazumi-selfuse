@@ -11,6 +11,7 @@ import 'package:kazumi/modules/collect/collect_layout.dart';
 import 'package:kazumi/modules/collect/collect_module.dart';
 import 'package:kazumi/modules/collect/collect_type.dart';
 import 'package:kazumi/pages/collect/collect_library_query.dart';
+import 'package:kazumi/pages/menu/tab_swipe_bridge.dart';
 import 'package:kazumi/utils/constants.dart';
 
 part 'collect_library_card.dart';
@@ -209,25 +210,28 @@ class _CollectLibraryViewState extends State<CollectLibraryView>
                   ),
                 ],
                 body: paged
-                    ? TabBarView(
-                        controller: _tabController,
-                        children: [
-                          for (final type in _collectCategories)
-                            ValueListenableBuilder(
-                              valueListenable: _selectedType,
-                              builder: (context, selected, child) => HeroMode(
-                                enabled: type == selected,
-                                child: child!,
+                    ? TabSwipeBoundaryBridge(
+                        builder: (context, physics) => TabBarView(
+                          controller: _tabController,
+                          physics: physics,
+                          children: [
+                            for (final type in _collectCategories)
+                              ValueListenableBuilder(
+                                valueListenable: _selectedType,
+                                builder: (context, selected, child) => HeroMode(
+                                  enabled: type == selected,
+                                  child: child!,
+                                ),
+                                child: _results(
+                                  query,
+                                  type,
+                                  inset: inset,
+                                  contentWidth: contentWidth,
+                                  compactHeight: compactHeight,
+                                ),
                               ),
-                              child: _results(
-                                query,
-                                type,
-                                inset: inset,
-                                contentWidth: contentWidth,
-                                compactHeight: compactHeight,
-                              ),
-                            ),
-                        ],
+                          ],
+                        ),
                       )
                     : ValueListenableBuilder(
                         valueListenable: _selectedType,

@@ -1814,7 +1814,7 @@ void main() {
       late Directory hiveDir;
       late PathProviderPlatform originalPaths;
 
-      setUp(() async {
+      setUpAll(() async {
         hiveDir = await Directory.systemTemp.createTemp('kazumi_update_ui_');
         originalPaths = PathProviderPlatform.instance;
         PathProviderPlatform.instance = _TestUpdatePaths(hiveDir.path);
@@ -1822,11 +1822,18 @@ void main() {
         await GStorage.init();
       });
 
-      tearDown(() async {
+      tearDownAll(() async {
         await Hive.close();
         PathProviderPlatform.instance = originalPaths;
-        if (await hiveDir.exists()) {
-          await hiveDir.delete(recursive: true);
+        for (var attempt = 0; attempt < 5; attempt++) {
+          if (!await hiveDir.exists()) break;
+          try {
+            await hiveDir.delete(recursive: true);
+            break;
+          } on FileSystemException {
+            if (attempt == 4) rethrow;
+            await Future<void>.delayed(const Duration(milliseconds: 50));
+          }
         }
       });
 

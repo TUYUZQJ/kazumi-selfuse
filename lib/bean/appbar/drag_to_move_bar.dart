@@ -32,7 +32,8 @@ class DragToMoveArea extends StatelessWidget {
   Widget build(BuildContext context) {
     return GestureDetector(
       behavior: HitTestBehavior.translucent,
-      onPanStart: (_) => (isDesktop()) ? windowManager.startDragging() : null,
+      // 仅桌面端启用窗口拖拽，避免移动端注册无用的 PanGestureRecognizer 干扰顶栏手势。
+      onPanStart: isDesktop() ? (_) => windowManager.startDragging() : null,
       child: child,
     );
   }

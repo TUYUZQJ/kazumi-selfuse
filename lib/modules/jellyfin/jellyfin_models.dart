@@ -21,6 +21,8 @@ class JellyfinConfig {
   const JellyfinConfig({
     this.serverUrl = '',
     this.serverUrls = const <String>[],
+    this.derivedServerUrls = const <String>[],
+    this.resolvedCandidateServerUrls = const <String>[],
     this.activeServerUrl = '',
     this.username = '',
     this.password = '',
@@ -33,6 +35,13 @@ class JellyfinConfig {
 
   final String serverUrl;
   final List<String> serverUrls;
+
+  /// 由统一共享服务主机派生的额外候选地址（不落盘到 Jellyfin 自身配置）。
+  final List<String> derivedServerUrls;
+
+  /// 由 `JellyfinService` 预合并并按优先级排序的完整候选地址列表（可选）。
+  final List<String> resolvedCandidateServerUrls;
+
   final String activeServerUrl;
   final String username;
   final String password;
@@ -60,14 +69,67 @@ class JellyfinConfig {
     return const <String>[];
   }
 
+  /// 返回实际用于探测与故障切换的完整候选地址（含共享服务主机派生候选，已去重）。
+  ///
+  /// 若未配置共享主机或无派生地址，则原样返回 [candidateServerUrls]。
+  List<String> get allCandidateServerUrls {
+    if (resolvedCandidateServerUrls.isNotEmpty) {
+      final cleaned = <String>[];
+      final seen = <String>{};
+      for (final raw in resolvedCandidateServerUrls) {
+        final trimmed = raw.trim();
+        if (trimmed.isEmpty) {
+          continue;
+        }
+        if (seen.add(_stripTrailingSlashes(trimmed))) {
+          cleaned.add(trimmed);
+        }
+      }
+      if (cleaned.isNotEmpty) {
+        return List<String>.unmodifiable(cleaned);
+      }
+    }
+
+    final custom = candidateServerUrls;
+    if (derivedServerUrls.isEmpty) {
+      return custom;
+    }
+
+    final merged = <String>[];
+    final seen = <String>{};
+    for (final raw in custom) {
+      final trimmed = raw.trim();
+      if (trimmed.isEmpty) {
+        continue;
+      }
+      if (seen.add(_stripTrailingSlashes(trimmed))) {
+        merged.add(trimmed);
+      }
+    }
+    for (final raw in derivedServerUrls) {
+      final trimmed = raw.trim();
+      if (trimmed.isEmpty) {
+        continue;
+      }
+      if (seen.add(_stripTrailingSlashes(trimmed))) {
+        merged.add(trimmed);
+      }
+    }
+    return List<String>.unmodifiable(merged);
+  }
+
   String get primaryServerUrl {
     final candidates = candidateServerUrls;
-    return candidates.isNotEmpty ? candidates.first : '';
+    if (candidates.isNotEmpty) {
+      return candidates.first;
+    }
+    final all = allCandidateServerUrls;
+    return all.isNotEmpty ? all.first : '';
   }
 
   String get effectiveServerUrl {
     final active = activeServerUrl.trim();
-    final candidates = candidateServerUrls;
+    final candidates = allCandidateServerUrls;
     if (active.isNotEmpty) {
       final normalizedActive = _stripTrailingSlashes(active);
       if (candidates.isEmpty ||
@@ -77,7 +139,7 @@ class JellyfinConfig {
         return active;
       }
     }
-    return primaryServerUrl;
+    return candidates.isNotEmpty ? candidates.first : primaryServerUrl;
   }
 
   bool get isConfigured =>
@@ -95,6 +157,8 @@ class JellyfinConfig {
   JellyfinConfig copyWith({
     String? serverUrl,
     List<String>? serverUrls,
+    List<String>? derivedServerUrls,
+    List<String>? resolvedCandidateServerUrls,
     String? activeServerUrl,
     String? username,
     String? password,
@@ -104,9 +168,17 @@ class JellyfinConfig {
     String? serverVersion,
     String? deviceId,
   }) {
+    final shouldResetResolved =
+        resolvedCandidateServerUrls == null &&
+        (serverUrl != null || serverUrls != null || derivedServerUrls != null);
     return JellyfinConfig(
       serverUrl: serverUrl ?? this.serverUrl,
       serverUrls: serverUrls ?? this.serverUrls,
+      derivedServerUrls: derivedServerUrls ?? this.derivedServerUrls,
+      resolvedCandidateServerUrls: resolvedCandidateServerUrls ??
+          (shouldResetResolved
+              ? const <String>[]
+              : this.resolvedCandidateServerUrls),
       activeServerUrl: activeServerUrl ?? this.activeServerUrl,
       username: username ?? this.username,
       password: password ?? this.password,
@@ -124,6 +196,11 @@ class JellyfinConfig {
     return other is JellyfinConfig &&
         other.serverUrl == serverUrl &&
         _stringListEquals(other.serverUrls, serverUrls) &&
+        _stringListEquals(other.derivedServerUrls, derivedServerUrls) &&
+        _stringListEquals(
+          other.resolvedCandidateServerUrls,
+          resolvedCandidateServerUrls,
+        ) &&
         other.activeServerUrl == activeServerUrl &&
         other.username == username &&
         other.password == password &&
@@ -138,6 +215,8 @@ class JellyfinConfig {
   int get hashCode => Object.hash(
         serverUrl,
         Object.hashAll(serverUrls),
+        Object.hashAll(derivedServerUrls),
+        Object.hashAll(resolvedCandidateServerUrls),
         activeServerUrl,
         username,
         password,
@@ -151,7 +230,9 @@ class JellyfinConfig {
   @override
   String toString() {
     return 'JellyfinConfig(serverUrl: $serverUrl, '
-        'serverUrls: ${serverUrls.length}, activeServerUrl: $activeServerUrl, '
+        'serverUrls: ${serverUrls.length}, '
+        'derivedServerUrls: ${derivedServerUrls.length}, '
+        'activeServerUrl: $activeServerUrl, '
         'username: $username, userId: $userId, serverName: $serverName, '
         'serverVersion: $serverVersion, deviceId: $deviceId, '
         'hasPassword: ${password.isNotEmpty}, '

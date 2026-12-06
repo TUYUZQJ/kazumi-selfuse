@@ -26,12 +26,29 @@ class _TestOnboardingPaths extends PathProviderPlatform {
   Future<String?> getTemporaryPath() async => path;
 }
 
-Future<void> _tapWithRealIo(WidgetTester tester, Finder finder) async {
+Future<void> _tapWithRealIo(
+  WidgetTester tester,
+  Finder finder, {
+  required bool Function() isDone,
+  Duration timeout = const Duration(seconds: 5),
+}) async {
   await tester.runAsync(() async {
     await tester.tap(finder);
-    await Future<void>.delayed(const Duration(milliseconds: 100));
   });
-  await tester.pump();
+  final deadline = DateTime.now().add(timeout);
+  while (true) {
+    await tester.pump(const Duration(milliseconds: 50));
+    if (isDone()) {
+      break;
+    }
+    if (DateTime.now().isAfter(deadline)) {
+      fail('Timed out after $timeout waiting for real Hive IO to complete');
+    }
+    await tester.runAsync(
+      () => Future<void>.delayed(const Duration(milliseconds: 10)),
+    );
+  }
+  await tester.runAsync(() => Future<void>.delayed(Duration.zero));
   await tester.pump(const Duration(milliseconds: 500));
 }
 
@@ -241,8 +258,15 @@ void main() {
     tearDownAll(() async {
       await Hive.close();
       PathProviderPlatform.instance = originalPaths;
-      if (await hiveDir.exists()) {
-        await hiveDir.delete(recursive: true);
+      for (var attempt = 0; attempt < 5; attempt++) {
+        if (!await hiveDir.exists()) break;
+        try {
+          await hiveDir.delete(recursive: true);
+          break;
+        } on FileSystemException {
+          if (attempt == 4) rethrow;
+          await Future<void>.delayed(const Duration(milliseconds: 50));
+        }
       }
     });
 
@@ -339,7 +363,16 @@ void main() {
         );
         await tester.pump();
 
-        await _tapWithRealIo(tester, find.text('继续'));
+        await _tapWithRealIo(
+          tester,
+          find.text('继续'),
+          isDone: () =>
+              parseStoredUpdateSourceUrls(
+                    GStorage.getSetting(SettingsKeys.updateManifestUrls),
+                  ).length ==
+                  2 &&
+              find.text('让连接更顺畅').evaluate().isNotEmpty,
+        );
         await tester.pump(const Duration(seconds: 3));
 
         expect(find.text('让连接更顺畅'), findsOneWidget);
@@ -365,7 +398,13 @@ void main() {
         await tester.enterText(find.byType(TextField).first, 'invalid-url');
         await tester.pump();
 
-        await _tapWithRealIo(tester, find.text('暂不自动检查'));
+        await _tapWithRealIo(
+          tester,
+          find.text('暂不自动检查'),
+          isDone: () =>
+              GStorage.getSetting(SettingsKeys.autoUpdate) == false &&
+              find.text('更新源地址（可选）').evaluate().isEmpty,
+        );
 
         expect(GStorage.getSetting(SettingsKeys.autoUpdate), isFalse);
         expect(find.text('更新源地址（可选）'), findsNothing);

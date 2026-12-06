@@ -15,6 +15,44 @@ class _TestPaths extends PathProviderPlatform {
   Future<String?> getApplicationSupportPath() async => path;
 }
 
+Future<void> _invokeRealIoAndWait(
+  WidgetTester tester,
+  void Function() action, {
+  required bool Function() isDone,
+  Duration timeout = const Duration(seconds: 5),
+}) async {
+  await tester.runAsync(() async {
+    action();
+  });
+  final deadline = DateTime.now().add(timeout);
+  while (true) {
+    await tester.pump();
+    if (isDone()) {
+      break;
+    }
+    if (DateTime.now().isAfter(deadline)) {
+      fail('Timed out after $timeout waiting for real Hive IO to complete');
+    }
+    await tester.runAsync(
+      () => Future<void>.delayed(const Duration(milliseconds: 10)),
+    );
+  }
+  await tester.pumpAndSettle();
+}
+
+Future<void> _tryDeleteDirectory(Directory dir) async {
+  for (var attempt = 0; attempt < 5; attempt++) {
+    if (!await dir.exists()) return;
+    try {
+      await dir.delete(recursive: true);
+      return;
+    } on FileSystemException {
+      if (attempt == 4) rethrow;
+      await Future<void>.delayed(const Duration(milliseconds: 50));
+    }
+  }
+}
+
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
   late Directory directory;
@@ -31,7 +69,7 @@ void main() {
   tearDownAll(() async {
     await Hive.close();
     PathProviderPlatform.instance = originalPaths;
-    await directory.delete(recursive: true);
+    await _tryDeleteDirectory(directory);
   });
 
   testWidgets('toggling each of the 5 feature switches persists ON and OFF', (
@@ -78,13 +116,21 @@ void main() {
       );
       expect(initialSwitch.value, isFalse, reason: '$title starts OFF');
 
-      // Invoke row tap handler inside real async zone so Hive disk I/O
-      // completes cleanly without stalling in FakeAsync.
-      await tester.runAsync(() async {
-        inkWell.onTap!();
-        await Future<void>.delayed(const Duration(milliseconds: 20));
-      });
-      await tester.pumpAndSettle();
+      // Invoke row tap handler inside real async zone and poll until both Hive
+      // and the widget's post-save setState reflect the new value.
+      bool switchMatches(bool expected) {
+        final current = tester.widget<Switch>(
+          find.descendant(of: tileWidgetFinder, matching: find.byType(Switch)),
+        );
+        return GStorage.getSetting(key) == expected &&
+            current.value == expected;
+      }
+
+      await _invokeRealIoAndWait(
+        tester,
+        () => inkWell.onTap!(),
+        isDone: () => switchMatches(true),
+      );
       expect(GStorage.getSetting(key), isTrue, reason: '$title persisted ON');
 
       final enabledSwitch = tester.widget<Switch>(
@@ -92,11 +138,11 @@ void main() {
       );
       expect(enabledSwitch.value, isTrue, reason: '$title switch reflects ON');
 
-      await tester.runAsync(() async {
-        enabledSwitch.onChanged!(false);
-        await Future<void>.delayed(const Duration(milliseconds: 20));
-      });
-      await tester.pumpAndSettle();
+      await _invokeRealIoAndWait(
+        tester,
+        () => enabledSwitch.onChanged!(false),
+        isDone: () => switchMatches(false),
+      );
       expect(GStorage.getSetting(key), isFalse, reason: '$title persisted OFF');
 
       final disabledSwitch = tester.widget<Switch>(

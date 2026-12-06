@@ -1,6 +1,7 @@
 // ignore: deprecated_member_use
 import 'package:flutter/material.dart';
 
+import 'package:kazumi/services/network/service_host.dart';
 import 'package:kazumi/services/update/update_source_prober.dart';
 
 class UpdateSourceUrlEntry {
@@ -43,6 +44,8 @@ class UpdateSourceUrlList extends StatelessWidget {
     this.hasUnsavedChanges = false,
     this.enabled = true,
     this.maxEntries = defaultMaxEntries,
+    this.derivedSourceUrls = const <String>[],
+    this.onManageServiceHosts,
   });
 
   static const int defaultMaxEntries = 10;
@@ -61,6 +64,8 @@ class UpdateSourceUrlList extends StatelessWidget {
   final bool hasUnsavedChanges;
   final bool enabled;
   final int maxEntries;
+  final List<String> derivedSourceUrls;
+  final VoidCallback? onManageServiceHosts;
 
   String? get _normalizedActiveSourceUrl {
     final raw = activeSourceUrl?.trim() ?? '';
@@ -210,7 +215,216 @@ class UpdateSourceUrlList extends StatelessWidget {
               ),
           ],
         ),
+        if (derivedSourceUrls.isNotEmpty)
+          _DerivedSourceSection(
+            derivedSourceUrls: derivedSourceUrls,
+            activeSourceUrl: activeUrl,
+            probeResults: probeResults,
+            probing: probing,
+            enabled: enabled,
+            onManageServiceHosts: onManageServiceHosts,
+          ),
       ],
+    );
+  }
+}
+
+/// 共享服务主机派生候选列表（只读预览，随主机注册表与自建源模板实时联动）。
+class _DerivedSourceSection extends StatelessWidget {
+  const _DerivedSourceSection({
+    required this.derivedSourceUrls,
+    required this.activeSourceUrl,
+    required this.probeResults,
+    required this.probing,
+    required this.enabled,
+    required this.onManageServiceHosts,
+  });
+
+  final List<String> derivedSourceUrls;
+  final String? activeSourceUrl;
+  final Map<String, UpdateSourceProbeResult> probeResults;
+  final bool probing;
+  final bool enabled;
+  final VoidCallback? onManageServiceHosts;
+
+  bool _isActive(String url) {
+    if (activeSourceUrl == null || activeSourceUrl!.isEmpty) {
+      return false;
+    }
+    final normalized = normalizeUpdateSourceUrl(url) ?? url.trim();
+    return normalized.isNotEmpty && normalized == activeSourceUrl;
+  }
+
+  UpdateSourceProbeResult? _probeResultFor(String url) {
+    final trimmed = url.trim();
+    final normalized = normalizeUpdateSourceUrl(trimmed);
+    if (normalized != null) {
+      final byNormalized = probeResults[normalized];
+      if (byNormalized != null) {
+        return byNormalized;
+      }
+    }
+    if (trimmed.isNotEmpty) {
+      return probeResults[trimmed];
+    }
+    return null;
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final colors = theme.colorScheme;
+
+    return Container(
+      padding: const EdgeInsets.fromLTRB(12, 10, 12, 12),
+      decoration: BoxDecoration(
+        color: colors.surfaceContainerLow,
+        borderRadius: BorderRadius.circular(12),
+        border: Border.all(
+          color: colors.outlineVariant.withValues(alpha: 0.65),
+        ),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        spacing: 8,
+        children: [
+          Row(
+            children: [
+              Icon(
+                Icons.hub_outlined,
+                size: 16,
+                color: colors.primary,
+              ),
+              const SizedBox(width: 6),
+              Expanded(
+                child: Text(
+                  '共享服务主机派生候选',
+                  style: theme.textTheme.labelLarge?.copyWith(
+                    fontWeight: FontWeight.w600,
+                    color: colors.onSurface,
+                  ),
+                ),
+              ),
+              if (onManageServiceHosts != null)
+                TextButton.icon(
+                  onPressed: enabled ? onManageServiceHosts : null,
+                  style: TextButton.styleFrom(
+                    visualDensity: VisualDensity.compact,
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 8,
+                      vertical: 4,
+                    ),
+                    tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                  ),
+                  icon: const Icon(Icons.dns_outlined, size: 16),
+                  label: const Text('管理服务主机'),
+                ),
+            ],
+          ),
+          Text(
+            '按 局域网 → Tailscale → 公网 优先级与上方自建源自动合并探测',
+            style: theme.textTheme.bodySmall?.copyWith(
+              color: colors.onSurfaceVariant,
+            ),
+          ),
+          for (final url in derivedSourceUrls)
+            _DerivedSourceUrlRow(
+              url: url,
+              isActive: _isActive(url),
+              probeResult: _probeResultFor(url),
+              probing: probing,
+            ),
+        ],
+      ),
+    );
+  }
+}
+
+class _DerivedSourceUrlRow extends StatelessWidget {
+  const _DerivedSourceUrlRow({
+    required this.url,
+    required this.isActive,
+    required this.probeResult,
+    required this.probing,
+  });
+
+  final String url;
+  final bool isActive;
+  final UpdateSourceProbeResult? probeResult;
+  final bool probing;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final colors = theme.colorScheme;
+    final hostType = classifyServiceHost(url);
+
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+      decoration: BoxDecoration(
+        color: isActive
+            ? colors.primaryContainer.withValues(alpha: 0.28)
+            : colors.surfaceContainerHighest.withValues(alpha: 0.35),
+        borderRadius: BorderRadius.circular(10),
+        border: Border.all(
+          color: isActive
+              ? colors.primary.withValues(alpha: 0.55)
+              : colors.outlineVariant.withValues(alpha: 0.45),
+        ),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        spacing: 6,
+        children: [
+          Wrap(
+            spacing: 6,
+            runSpacing: 4,
+            crossAxisAlignment: WrapCrossAlignment.center,
+            children: [
+              _StatusPill(
+                label: hostType.displayName,
+                backgroundColor: colors.secondaryContainer,
+                foregroundColor: colors.onSecondaryContainer,
+              ),
+              if (isActive)
+                _StatusPill(
+                  label: '当前可用',
+                  icon: Icons.check_circle_rounded,
+                  backgroundColor: colors.primary,
+                  foregroundColor: colors.onPrimary,
+                  fontWeight: FontWeight.w600,
+                ),
+              if (probing)
+                _ProbingPill(
+                  backgroundColor: colors.secondaryContainer,
+                  foregroundColor: colors.onSecondaryContainer,
+                )
+              else if (probeResult != null)
+                _ProbeResultPill(result: probeResult!),
+            ],
+          ),
+          Text(
+            url,
+            maxLines: 2,
+            overflow: TextOverflow.ellipsis,
+            style: theme.textTheme.bodySmall?.copyWith(
+              color: colors.onSurface,
+            ),
+          ),
+          if (!probing &&
+              probeResult != null &&
+              !probeResult!.isReachable &&
+              probeResult!.reason.trim().isNotEmpty)
+            Text(
+              probeResult!.reason.trim(),
+              maxLines: 2,
+              overflow: TextOverflow.ellipsis,
+              style: theme.textTheme.bodySmall?.copyWith(
+                color: colors.error,
+              ),
+            ),
+        ],
+      ),
     );
   }
 }

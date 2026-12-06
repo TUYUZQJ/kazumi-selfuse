@@ -171,7 +171,7 @@ class LibraryMangaServerViewState extends State<LibraryMangaServerView> {
     final config = widget.mangaServerService.getConfig(id);
     if (config == null) return '';
     return '${config.profile.id}|${config.profile.type.storageValue}|'
-        '${config.profile.serverUrls.join(",")}|'
+        '${config.allCandidateServerUrls.join(",")}|'
         '${config.profile.authMode.storageValue}|'
         '${config.profile.allowInsecureTls}|'
         '${config.credentials.username}|${config.credentials.password.length}|'

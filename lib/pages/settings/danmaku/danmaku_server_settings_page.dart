@@ -1,12 +1,15 @@
+import 'package:dio/dio.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter_modular/flutter_modular.dart';
 import 'package:kazumi/bean/settings/settings_detail_scaffold.dart';
 import 'package:kazumi/bean/widget/tonal_card.dart';
+import 'package:kazumi/request/apis/danmaku_api.dart';
+import 'package:kazumi/request/core/dio_factory.dart';
+import 'package:kazumi/services/network/service_host.dart';
 import 'package:kazumi/services/storage/settings_keys.dart';
 import 'package:kazumi/services/storage/storage.dart';
 import 'package:kazumi/utils/danmaku_server.dart';
 import 'package:kazumi/utils/http_headers.dart';
-import 'package:dio/dio.dart';
-import 'package:kazumi/request/core/dio_factory.dart';
 
 /// 弹幕服务设置：官方弹弹play 或自建 danmu_api 等兼容服务。
 class DanmakuServerSettingsPage extends StatefulWidget {
@@ -31,13 +34,22 @@ class _DanmakuServerSettingsPageState extends State<DanmakuServerSettingsPage> {
   void initState() {
     super.initState();
     _serverController.text =
-        GStorage.tryGetSetting(SettingsKeys.danmakuApiServer) ?? '';
+        GStorage.tryGetSetting(SettingsKeys.danmakuApiServer);
     _tokenController.text =
-        GStorage.tryGetSetting(SettingsKeys.danmakuApiToken) ?? '';
+        GStorage.tryGetSetting(SettingsKeys.danmakuApiToken);
+    ServiceHostRegistry.instance.addListener(_onSharedHostsOrInputChanged);
+    _serverController.addListener(_onSharedHostsOrInputChanged);
+  }
+
+  void _onSharedHostsOrInputChanged() {
+    if (!mounted) return;
+    setState(() {});
   }
 
   @override
   void dispose() {
+    ServiceHostRegistry.instance.removeListener(_onSharedHostsOrInputChanged);
+    _serverController.removeListener(_onSharedHostsOrInputChanged);
     _serverController.dispose();
     _tokenController.dispose();
     super.dispose();
@@ -58,6 +70,7 @@ class _DanmakuServerSettingsPageState extends State<DanmakuServerSettingsPage> {
       _tokenController.text.trim(),
     );
     await GStorage.flushSettings();
+    DanmakuApi.invalidateProbeCache();
     if (!mounted) return;
     setState(() {
       _busy = false;
@@ -74,6 +87,7 @@ class _DanmakuServerSettingsPageState extends State<DanmakuServerSettingsPage> {
     await GStorage.putSetting(SettingsKeys.danmakuApiServer, '');
     await GStorage.putSetting(SettingsKeys.danmakuApiToken, '');
     await GStorage.flushSettings();
+    DanmakuApi.invalidateProbeCache();
     _serverController.clear();
     _tokenController.clear();
     if (!mounted) return;
@@ -84,7 +98,7 @@ class _DanmakuServerSettingsPageState extends State<DanmakuServerSettingsPage> {
     });
   }
 
-  /// 逐个地址测一遍，把每个地址的结果单独展示 —— 
+  /// 逐个有效候选地址测一遍（含共享服务主机派生出的自建候选），把每个地址的结果单独展示 ——
   /// 单一结果无法判断"是局域网地址不通"还是"Tailscale 地址不通"。
   Future<void> _test() async {
     setState(() {
@@ -92,19 +106,25 @@ class _DanmakuServerSettingsPageState extends State<DanmakuServerSettingsPage> {
       _feedback = '正在测试…';
       _feedbackError = false;
     });
-    final raw = _serverController.text.trim();
-    final candidates = raw.isEmpty
-        ? const [officialDanmakuApiServer]
-        : (parseDanmakuServerList(raw).isEmpty
-            ? const [officialDanmakuApiServer]
-            : parseDanmakuServerList(raw));
+    final customUrls = parseDanmakuServerList(_serverController.text);
+    final userIncludedOfficial = customUrls.any(isOfficialDanmakuServer);
+    final allCandidates = resolveDanmakuCandidatesFromCustom(customUrls);
+    final candidates = customUrls.isEmpty || userIncludedOfficial
+        ? allCandidates
+        : allCandidates
+            .where((url) => !isOfficialDanmakuServer(url))
+            .toList(growable: false);
+    final customSet = customUrls.toSet();
     final token = _tokenController.text.trim();
     final lines = <String>[];
     var anyOk = false;
-    var okBase = '';
+    String? firstWorkingCustomBase;
 
     for (final base in candidates) {
       final url = '$base/api/v2/search/episodes';
+      final isDerivedHost =
+          !isOfficialDanmakuServer(base) && !customSet.contains(base);
+      final sourceTag = isDerivedHost ? ' [共享主机]' : '';
       final sw = Stopwatch()..start();
       try {
         final response = await DioFactory.apiDio.get<dynamic>(
@@ -132,10 +152,13 @@ class _DanmakuServerSettingsPageState extends State<DanmakuServerSettingsPage> {
             ? (data['animes'] as List)
             : const <dynamic>[];
         anyOk = true;
-        okBase = base;
+        // 记录首个可用的自定义地址，避免被后续可用地址覆盖，也不把派生候选写回输入框
+        if (firstWorkingCustomBase == null && customSet.contains(base)) {
+          firstWorkingCustomBase = base;
+        }
         lines.add(animes.isEmpty
-            ? '✅ $base  ${sw.elapsedMilliseconds}ms（服务可达，但没返回番剧，可能没启用采集源）'
-            : '✅ $base  ${sw.elapsedMilliseconds}ms（${animes.length} 部番剧）');
+            ? '✅ $base$sourceTag  ${sw.elapsedMilliseconds}ms（服务可达，但没返回番剧，可能没启用采集源）'
+            : '✅ $base$sourceTag  ${sw.elapsedMilliseconds}ms（${animes.length} 部番剧）');
       } on DioException catch (e) {
         sw.stop();
         final code = e.response?.statusCode;
@@ -155,10 +178,10 @@ class _DanmakuServerSettingsPageState extends State<DanmakuServerSettingsPage> {
             '请求失败 ${e.error ?? ''}（常见原因：该地址被 VPN 的分应用代理排除，或 DNS 解析失败）',
           DioExceptionType.transformTimeout => '解析超时',
         };
-        lines.add('❌ $base  ${sw.elapsedMilliseconds}ms  $reasons');
+        lines.add('❌ $base$sourceTag  ${sw.elapsedMilliseconds}ms  $reasons');
       } catch (e) {
         sw.stop();
-        lines.add('❌ $base  ${sw.elapsedMilliseconds}ms  $e');
+        lines.add('❌ $base$sourceTag  ${sw.elapsedMilliseconds}ms  $e');
       }
     }
 
@@ -169,18 +192,160 @@ class _DanmakuServerSettingsPageState extends State<DanmakuServerSettingsPage> {
       _feedback = lines.join('\n');
     });
     if (anyOk) {
-      // 有可用的地址就自动保存，不需要用户再点一次
-      final saved = [...candidates];
-      // 把可用的排到最前面，下次请求更快命中
-      saved.remove(okBase);
-      saved.insert(0, okBase);
-      _serverController.text = saved.join('\n');
+      // 有可用的地址就自动保存，不需要用户再点一次；
+      // 仅置顶首个可用的自定义地址，避免把共享主机派生候选污染写回输入框。
+      if (customUrls.isNotEmpty) {
+        final saved = List<String>.of(customUrls);
+        if (firstWorkingCustomBase != null) {
+          saved.remove(firstWorkingCustomBase);
+          saved.insert(0, firstWorkingCustomBase);
+        }
+        _serverController.text = saved.join('\n');
+      }
       await _save();
       if (!mounted) return;
+      final saveNote = firstWorkingCustomBase != null
+          ? '已自动保存（首个可用自定义地址已排到第一行）'
+          : '已自动保存';
       setState(() {
-        _feedback = '${lines.join('\n')}\n已自动保存（可用地址已排到第一行）';
+        _feedback = '${lines.join('\n')}\n$saveNote';
       });
     }
+  }
+
+  Widget _buildSharedHostsCard(ThemeData theme) {
+    final customUrls = parseDanmakuServerList(_serverController.text);
+    final enabledHosts = ServiceHostRegistry.instance.enabledHosts;
+    final derivedUrls = deriveDanmakuServerUrlsFromHosts(customUrls);
+    final hasSelfHosted =
+        customUrls.any((url) => !isOfficialDanmakuServer(url));
+    final colorScheme = theme.colorScheme;
+
+    if (hasSelfHosted && enabledHosts.isNotEmpty && derivedUrls.isNotEmpty) {
+      return TonalCard(
+        padding: const EdgeInsets.all(14),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Row(
+              children: [
+                Icon(
+                  Icons.hub_outlined,
+                  size: 18,
+                  color: colorScheme.primary,
+                ),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: Text(
+                    '共享服务主机派生候选',
+                    style: theme.textTheme.titleSmall?.copyWith(
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
+                ),
+                TextButton.icon(
+                  onPressed: () =>
+                      context.pushNamed('/settings/service-hosts'),
+                  icon: const Icon(Icons.tune_rounded, size: 16),
+                  label: const Text('管理主机'),
+                  style: TextButton.styleFrom(
+                    visualDensity: VisualDensity.compact,
+                    padding: const EdgeInsets.symmetric(horizontal: 8),
+                  ),
+                ),
+              ],
+            ),
+            const SizedBox(height: 6),
+            Text(
+              '已结合「我的服务主机」自动派生候选（局域网优先，无需重复填写）：',
+              style: theme.textTheme.bodySmall?.copyWith(
+                color: colorScheme.onSurfaceVariant,
+              ),
+            ),
+            const SizedBox(height: 6),
+            for (final url in derivedUrls)
+              Padding(
+                padding: const EdgeInsets.symmetric(vertical: 2),
+                child: Row(
+                  children: [
+                    Container(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 6,
+                        vertical: 1,
+                      ),
+                      decoration: BoxDecoration(
+                        color: colorScheme.secondaryContainer,
+                        borderRadius: BorderRadius.circular(6),
+                      ),
+                      child: Text(
+                        classifyServiceHost(url).displayName,
+                        style: theme.textTheme.labelSmall?.copyWith(
+                          color: colorScheme.onSecondaryContainer,
+                        ),
+                      ),
+                    ),
+                    const SizedBox(width: 8),
+                    Expanded(
+                      child: Text(
+                        url,
+                        style: theme.textTheme.bodySmall?.copyWith(
+                          fontFamily: 'monospace',
+                        ),
+                        overflow: TextOverflow.ellipsis,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+          ],
+        ),
+      );
+    }
+
+    final subtitle = enabledHosts.isEmpty
+        ? '统一维护局域网 / Tailscale 主机，自建服务自动派生候选地址'
+        : '填写自建弹幕地址后，将自动结合已启用的 ${enabledHosts.length} 台共享主机派生候选';
+    return TonalCard(
+      padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+      child: Row(
+        children: [
+          Icon(
+            Icons.hub_outlined,
+            size: 18,
+            color: colorScheme.onSurfaceVariant,
+          ),
+          const SizedBox(width: 10),
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  '管理我的服务主机',
+                  style: theme.textTheme.titleSmall?.copyWith(
+                    fontWeight: FontWeight.w600,
+                  ),
+                ),
+                const SizedBox(height: 2),
+                Text(
+                  subtitle,
+                  style: theme.textTheme.bodySmall?.copyWith(
+                    color: colorScheme.onSurfaceVariant,
+                  ),
+                ),
+              ],
+            ),
+          ),
+          const SizedBox(width: 8),
+          TextButton(
+            onPressed: () => context.pushNamed('/settings/service-hosts'),
+            style: TextButton.styleFrom(
+              visualDensity: VisualDensity.compact,
+            ),
+            child: const Text('管理主机'),
+          ),
+        ],
+      ),
+    );
   }
 
   @override
@@ -276,6 +441,8 @@ class _DanmakuServerSettingsPageState extends State<DanmakuServerSettingsPage> {
             ],
           ),
         ),
+        const SizedBox(height: 12),
+        _buildSharedHostsCard(theme),
         const SizedBox(height: 12),
         TonalCard(
           child: Column(

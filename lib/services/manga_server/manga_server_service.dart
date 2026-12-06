@@ -10,6 +10,8 @@ import 'package:kazumi/services/manga_server/komga_client.dart';
 import 'package:kazumi/services/manga_server/manga_server_exception.dart';
 import 'package:kazumi/services/manga_server/manga_server_network_utils.dart';
 import 'package:kazumi/services/manga_server/manga_server_probe.dart';
+import 'package:kazumi/services/network/network_connectivity_monitor.dart';
+import 'package:kazumi/services/network/service_host.dart';
 import 'package:kazumi/services/storage/storage.dart';
 import 'package:kazumi/utils/async_serial_queue.dart';
 
@@ -30,10 +32,15 @@ class MangaServerService extends ChangeNotifier {
     KomgaClient? komgaClient,
     KavitaClient? kavitaClient,
     DateTime Function()? nowProvider,
+    ServiceHostRegistry? hostRegistry,
+    NetworkConnectivityMonitor? connectivityMonitor,
   })  : _prober = prober ?? MangaServerEndpointProber(),
         _komga = komgaClient ?? const KomgaClient(),
         _kavita = kavitaClient ?? const KavitaClient(),
-        _nowProvider = nowProvider ?? DateTime.now {
+        _nowProvider = nowProvider ?? DateTime.now,
+        _hostRegistry = hostRegistry ?? ServiceHostRegistry.instance,
+        _connectivityMonitor = connectivityMonitor ??
+            (hostRegistry == null ? NetworkConnectivityMonitor.instance : null) {
     _watchSubscription = GStorage.tryWatchSettings(const <SettingKey<Object?>>[
       SettingsKeys.mangaServers,
       SettingsKeys.mangaServerCredentials,
@@ -43,6 +50,9 @@ class MangaServerService extends ChangeNotifier {
         notifyListeners();
       }
     });
+    _hostRegistry.addListener(_onServiceHostsChanged);
+    _unregisterConnectivityHook =
+        _connectivityMonitor?.registerInvalidationHook(invalidateProbeCache);
   }
 
   static const Duration _jwtRefreshSkew = Duration(seconds: 60);
@@ -51,6 +61,8 @@ class MangaServerService extends ChangeNotifier {
   final KomgaClient _komga;
   final KavitaClient _kavita;
   final DateTime Function() _nowProvider;
+  final ServiceHostRegistry _hostRegistry;
+  final NetworkConnectivityMonitor? _connectivityMonitor;
   final AsyncSerialQueue _storageWrites = AsyncSerialQueue();
   final AsyncSerialQueue _progressSyncQueue = AsyncSerialQueue();
 
@@ -63,12 +75,105 @@ class MangaServerService extends ChangeNotifier {
   final ValueNotifier<int> progressRevision = ValueNotifier<int>(0);
 
   StreamSubscription<void>? _watchSubscription;
+  VoidCallback? _unregisterConnectivityHook;
+  int _invalidationGeneration = 0;
+  final Map<String, int> _probedGenerationByServer = <String, int>{};
   bool _internalWriteInProgress = false;
   bool _disposed = false;
+
+  /// 当前关联的统一服务主机注册表。
+  ServiceHostRegistry get hostRegistry => _hostRegistry;
+
+  void _onServiceHostsChanged() {
+    invalidateProbeCache();
+  }
+
+  /// 清除所有漫画服务器的内存探测结果，并标记各服务器下次探测按局域网优先重新评估。
+  void invalidateProbeCache() {
+    _probeResultsByServer.clear();
+    _invalidationGeneration++;
+    _probedGenerationByServer.clear();
+    _notifySafe();
+  }
+
+  /// 将服务器自有候选地址与共享服务主机派生地址合并、去重并按局域网优先排序。
+  ///
+  /// 若当前未启用共享服务主机或无法从 [customUrls] 提取有效端口/路径模板，
+  /// 则完全原样返回规范化后的 [customUrls]（保持向后兼容）。
+  List<String> resolveCandidateUrls(Iterable<String> customUrls) {
+    final normalizedCustom = normalizeMangaServerUrls(
+      customUrls,
+      keepInvalid: true,
+    );
+    final enabledHosts = _hostRegistry.enabledHosts;
+    if (enabledHosts.isEmpty) {
+      return normalizedCustom;
+    }
+    final spec = ServiceEndpointSpec.extractFromUrls(
+      normalizedCustom,
+      exclude: (url) => normalizeMangaServerBaseUrl(url) == null,
+    );
+    if (spec == null) {
+      return normalizedCustom;
+    }
+    return mergeServiceCandidateUrls(
+      customUrls: normalizedCustom,
+      hosts: enabledHosts,
+      spec: spec,
+      normalizeUrl: normalizeMangaServerBaseUrl,
+    );
+  }
+
+  /// 依据当前启用的共享服务主机与 [customUrls] 模板，返回额外派生的候选地址
+  /// （已去除与 [customUrls] 重复的地址），供编辑页预览与运行态展示。
+  List<String> deriveServerUrlsFromHosts(Iterable<String> customUrls) {
+    final enabledHosts = _hostRegistry.enabledHosts;
+    if (enabledHosts.isEmpty) {
+      return const <String>[];
+    }
+    final validCustom = normalizeMangaServerUrls(
+      customUrls,
+      keepInvalid: false,
+    );
+    final spec = ServiceEndpointSpec.extractFromUrls(validCustom);
+    if (spec == null) {
+      return const <String>[];
+    }
+    final customSet = validCustom.toSet();
+    final derived = <String>[];
+    final seen = <String>{};
+    for (final host in enabledHosts) {
+      final raw = deriveServiceUrl(
+        host: host.host,
+        port: spec.port,
+        path: spec.path,
+        defaultScheme: spec.scheme,
+      );
+      if (raw == null) continue;
+      final normalized = normalizeMangaServerBaseUrl(raw);
+      if (normalized == null || normalized.isEmpty) continue;
+      if (customSet.contains(normalized)) continue;
+      if (seen.add(normalized)) {
+        derived.add(normalized);
+      }
+    }
+    return List<String>.unmodifiable(derived);
+  }
+
+  MangaServerProfile _attachResolvedCandidates(MangaServerProfile profile) {
+    if (_hostRegistry.enabledHosts.isEmpty) {
+      return profile;
+    }
+    final resolved = resolveCandidateUrls(profile.candidateServerUrls);
+    return profile.copyWith(resolvedCandidateUrls: resolved);
+  }
 
   @override
   void dispose() {
     _disposed = true;
+    _hostRegistry.removeListener(_onServiceHostsChanged);
+    _unregisterConnectivityHook?.call();
+    _unregisterConnectivityHook = null;
     unawaited(_watchSubscription?.cancel());
     _watchSubscription = null;
     progressRevision.dispose();
@@ -90,7 +195,7 @@ class MangaServerService extends ChangeNotifier {
       for (final item in decoded) {
         final profile = MangaServerProfile.fromJson(item);
         if (profile != null && seen.add(profile.id)) {
-          result.add(profile);
+          result.add(_attachResolvedCandidates(profile));
         }
       }
       return List<MangaServerProfile>.unmodifiable(result);
@@ -145,6 +250,7 @@ class MangaServerService extends ChangeNotifier {
     return MangaServerConfig(
       profile: profile,
       credentials: getCredentials(profile.id),
+      derivedServerUrls: deriveServerUrlsFromHosts(profile.candidateServerUrls),
     );
   }
 
@@ -243,7 +349,7 @@ class MangaServerService extends ChangeNotifier {
     });
 
     if (_probeResultsByServer.containsKey(serverId)) {
-      final validSet = normalizedUrls.toSet();
+      final validSet = resolveCandidateUrls(normalizedUrls).toSet();
       _probeResultsByServer[serverId] =
           Map<String, MangaServerEndpointProbeResult>.unmodifiable(
         <String, MangaServerEndpointProbeResult>{
@@ -254,7 +360,7 @@ class MangaServerService extends ChangeNotifier {
     }
 
     _notifySafe();
-    return profile;
+    return _attachResolvedCandidates(profile);
   }
 
   Future<void> deleteServer(String serverId) async {
@@ -270,6 +376,7 @@ class MangaServerService extends ChangeNotifier {
       await _persistProfilesAndCredentials(profiles, credsMap);
     });
     _probeResultsByServer.remove(trimmed);
+    _probedGenerationByServer.remove(trimmed);
     _notifySafe();
   }
 
@@ -284,8 +391,9 @@ class MangaServerService extends ChangeNotifier {
     String? serverId,
     bool waitForAll = true,
   }) async {
+    final candidates = resolveCandidateUrls(rawUrls);
     final report = await _prober.probeCandidates(
-      rawUrls,
+      candidates,
       serverType: serverType,
       allowInsecureTls: allowInsecureTls,
       useCacheFirst: false,
@@ -309,7 +417,7 @@ class MangaServerService extends ChangeNotifier {
     bool waitForAll = false,
   }) async {
     final config = _requireConfig(serverId);
-    final candidates = config.candidateServerUrls;
+    final candidates = resolveCandidateUrls(config.profile.candidateServerUrls);
     if (candidates.isEmpty) {
       throw MangaServerException(
         '尚未配置有效的 ${config.type.displayName} 服务器地址',
@@ -317,12 +425,20 @@ class MangaServerService extends ChangeNotifier {
       );
     }
 
+    final probeGeneration = _invalidationGeneration;
+    final forceFresh = probeGeneration > 0 &&
+        _probedGenerationByServer[serverId] != probeGeneration;
+    final useCache = preferCached && !forceFresh;
+    final preferLanOverRemoteCache =
+        forceFresh || _hostRegistry.enabledHosts.isNotEmpty;
+
     final report = await _prober.probeCandidates(
       candidates,
       serverType: config.type,
       allowInsecureTls: config.allowInsecureTls,
       preferredCachedUrl: config.profile.activeServerUrl,
-      useCacheFirst: preferCached,
+      useCacheFirst: useCache,
+      preferLanOverRemoteCache: preferLanOverRemoteCache,
       waitForAll: waitForAll,
     );
 
@@ -357,6 +473,8 @@ class MangaServerService extends ChangeNotifier {
       );
     }
 
+    _probedGenerationByServer[serverId] = probeGeneration;
+
     if (selected != config.profile.activeServerUrl) {
       await _updateActiveUrl(serverId, selected);
       KazumiLogger().i(
@@ -381,6 +499,7 @@ class MangaServerService extends ChangeNotifier {
     required bool allowInsecureTls,
   }) async {
     final candidates = _validateCandidateUrls(serverUrls);
+    final probeCandidates = resolveCandidateUrls(candidates);
     final effectiveAuthMode =
         type == MangaServerType.kavita ? MangaServerAuthMode.apiKey : authMode;
 
@@ -398,8 +517,9 @@ class MangaServerService extends ChangeNotifier {
       );
     }
 
+    final probeGeneration = _invalidationGeneration;
     final probeReport = await _prober.probeCandidates(
-      candidates,
+      probeCandidates,
       serverType: type,
       allowInsecureTls: allowInsecureTls,
       useCacheFirst: false,
@@ -475,6 +595,7 @@ class MangaServerService extends ChangeNotifier {
       accountLabel: connectionResult.accountLabel,
     );
 
+    _probedGenerationByServer[savedProfile.id] = probeGeneration;
     _probeResultsByServer[savedProfile.id] =
         Map<String, MangaServerEndpointProbeResult>.unmodifiable(
       <String, MangaServerEndpointProbeResult>{
@@ -561,7 +682,10 @@ class MangaServerService extends ChangeNotifier {
         rethrow;
       }
       final config = getConfig(serverId);
-      if (config == null || config.candidateServerUrls.length <= 1) {
+      final effectiveCandidates = config == null
+          ? const <String>[]
+          : resolveCandidateUrls(config.profile.candidateServerUrls);
+      if (config == null || effectiveCandidates.length <= 1) {
         rethrow;
       }
       KazumiLogger().w(
@@ -1093,13 +1217,16 @@ class MangaServerService extends ChangeNotifier {
     required String preferred,
     required List<String> candidates,
   }) {
+    final effectiveCandidates = resolveCandidateUrls(candidates);
     final normalizedPreferred =
         normalizeMangaServerBaseUrl(preferred) ?? preferred.trim();
     if (normalizedPreferred.isNotEmpty &&
-        candidates.contains(normalizedPreferred)) {
+        effectiveCandidates.contains(normalizedPreferred)) {
       return normalizedPreferred;
     }
-    return candidates.isNotEmpty ? candidates.first : '';
+    return effectiveCandidates.isNotEmpty
+        ? effectiveCandidates.first
+        : (candidates.isNotEmpty ? candidates.first : '');
   }
 
   bool _sameNormalizedSet(List<String> a, List<String> b) {

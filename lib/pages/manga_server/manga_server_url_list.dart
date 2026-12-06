@@ -41,6 +41,8 @@ class MangaServerUrlList extends StatelessWidget {
     this.onChanged,
     this.activeServerUrl,
     this.probeResults = const <String, MangaServerEndpointProbeResult>{},
+    this.derivedServerUrls = const <String>[],
+    this.onManageServiceHosts,
     this.probing = false,
     this.enabled = true,
     this.maxEntries = defaultMaxEntries,
@@ -58,6 +60,8 @@ class MangaServerUrlList extends StatelessWidget {
   final VoidCallback? onChanged;
   final String? activeServerUrl;
   final Map<String, MangaServerEndpointProbeResult> probeResults;
+  final List<String> derivedServerUrls;
+  final VoidCallback? onManageServiceHosts;
   final bool probing;
   final bool enabled;
   final int maxEntries;
@@ -196,7 +200,173 @@ class MangaServerUrlList extends StatelessWidget {
               ),
           ],
         ),
+        if (derivedServerUrls.isNotEmpty)
+          _DerivedServiceHostSection(
+            derivedServerUrls: derivedServerUrls,
+            activeServerUrl: activeUrl,
+            probeResults: probeResults,
+            probing: probing,
+            enabled: enabled,
+            onManageServiceHosts: onManageServiceHosts,
+          ),
       ],
+    );
+  }
+}
+
+/// 展示由全局「共享服务主机」自动派生的只读候选地址及探测状态。
+class _DerivedServiceHostSection extends StatelessWidget {
+  const _DerivedServiceHostSection({
+    required this.derivedServerUrls,
+    required this.activeServerUrl,
+    required this.probeResults,
+    required this.probing,
+    required this.enabled,
+    this.onManageServiceHosts,
+  });
+
+  final List<String> derivedServerUrls;
+  final String? activeServerUrl;
+  final Map<String, MangaServerEndpointProbeResult> probeResults;
+  final bool probing;
+  final bool enabled;
+  final VoidCallback? onManageServiceHosts;
+
+  MangaServerEndpointProbeResult? _probeResultFor(String url) {
+    final normalized = normalizeMangaServerBaseUrl(url);
+    if (normalized != null) {
+      final byNormalized = probeResults[normalized];
+      if (byNormalized != null) return byNormalized;
+    }
+    return probeResults[url];
+  }
+
+  bool _isActiveUrl(String url) {
+    if (activeServerUrl == null || activeServerUrl!.isEmpty) return false;
+    final normalized = normalizeMangaServerBaseUrl(url) ?? url.trim();
+    return normalized.isNotEmpty && normalized == activeServerUrl;
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final colors = theme.colorScheme;
+
+    return Container(
+      padding: const EdgeInsets.fromLTRB(12, 10, 12, 12),
+      decoration: BoxDecoration(
+        color: colors.surfaceContainerLow,
+        borderRadius: BorderRadius.circular(12),
+        border: Border.all(
+          color: colors.outlineVariant.withValues(alpha: 0.65),
+        ),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        spacing: 8,
+        children: [
+          Row(
+            crossAxisAlignment: CrossAxisAlignment.center,
+            children: [
+              Icon(
+                Icons.dns_rounded,
+                size: 16,
+                color: colors.primary,
+              ),
+              const SizedBox(width: 6),
+              Expanded(
+                child: Text(
+                  '共享服务主机派生候选',
+                  style: theme.textTheme.labelLarge?.copyWith(
+                    fontWeight: FontWeight.w600,
+                    color: colors.onSurface,
+                  ),
+                ),
+              ),
+              if (onManageServiceHosts != null)
+                TextButton(
+                  onPressed: enabled ? onManageServiceHosts : null,
+                  style: TextButton.styleFrom(
+                    visualDensity: VisualDensity.compact,
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 8,
+                      vertical: 4,
+                    ),
+                    tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                  ),
+                  child: const Text('管理服务主机'),
+                ),
+            ],
+          ),
+          Text(
+            '自动结合共享服务主机与上方端口/路径生成，按局域网 → Tailscale → 公网优先探测',
+            style: theme.textTheme.bodySmall?.copyWith(
+              color: colors.onSurfaceVariant,
+            ),
+          ),
+          for (final url in derivedServerUrls) _buildDerivedRow(context, url),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildDerivedRow(BuildContext context, String url) {
+    final theme = Theme.of(context);
+    final colors = theme.colorScheme;
+    final isActive = _isActiveUrl(url);
+    final probeResult = _probeResultFor(url);
+
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+      decoration: BoxDecoration(
+        color: isActive
+            ? colors.primaryContainer.withValues(alpha: 0.28)
+            : colors.surfaceContainerHighest.withValues(alpha: 0.35),
+        borderRadius: BorderRadius.circular(10),
+        border: Border.all(
+          color: isActive
+              ? colors.primary.withValues(alpha: 0.55)
+              : colors.outlineVariant.withValues(alpha: 0.45),
+        ),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        spacing: 6,
+        children: [
+          Text(
+            url,
+            style: theme.textTheme.bodyMedium?.copyWith(
+              color: colors.onSurface,
+              fontWeight: isActive ? FontWeight.w600 : FontWeight.w400,
+            ),
+            maxLines: 2,
+            overflow: TextOverflow.ellipsis,
+          ),
+          if (isActive || probing || probeResult != null)
+            Wrap(
+              spacing: 6,
+              runSpacing: 6,
+              crossAxisAlignment: WrapCrossAlignment.center,
+              children: [
+                if (isActive)
+                  _StatusPill(
+                    label: '当前使用中',
+                    icon: Icons.check_circle_rounded,
+                    backgroundColor: colors.primary,
+                    foregroundColor: colors.onPrimary,
+                    fontWeight: FontWeight.w600,
+                  ),
+                if (probing)
+                  _ProbingPill(
+                    backgroundColor: colors.secondaryContainer,
+                    foregroundColor: colors.onSecondaryContainer,
+                  )
+                else if (probeResult != null)
+                  _ProbeResultPill(result: probeResult),
+              ],
+            ),
+        ],
+      ),
     );
   }
 }

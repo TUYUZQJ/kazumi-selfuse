@@ -1,3 +1,4 @@
+import 'package:kazumi/services/network/service_host.dart';
 import 'package:kazumi/services/storage/settings_keys.dart';
 import 'package:kazumi/services/storage/storage.dart';
 import 'package:kazumi/utils/crypto.dart';
@@ -36,12 +37,10 @@ String normalizeDanmakuServerUrl(String raw) {
   return value;
 }
 
-/// 当前生效的弹幕服务基地址（不含 `/api/v2`）。
-String resolveDanmakuApiBase() {
-  final normalized = normalizeDanmakuServerUrl(
-    GStorage.tryGetSetting(SettingsKeys.danmakuApiServer),
-  );
-  return normalized.isEmpty ? officialDanmakuApiServer : normalized;
+/// 当前生效的弹幕服务基地址（不含 `/api/v2`，结合共享服务主机优先级解析）。
+String resolveDanmakuApiBase({ServiceHostRegistry? registry}) {
+  final candidates = resolveDanmakuApiCandidates(registry: registry);
+  return candidates.isEmpty ? officialDanmakuApiServer : candidates.first;
 }
 
 /// 把设置里的地址拆成多个候选（支持换行、逗号、分号分隔）。
@@ -63,20 +62,117 @@ List<String> parseDanmakuServerList(String raw) {
   return result;
 }
 
-/// 按优先级返回所有可用的弹幕服务基地址。
+/// 根据显式传入的自定义地址与共享主机注册表，解析完整弹幕服务候选列表。
 ///
-/// 自建地址按用户填写顺序在前，官方地址永远作为最后一个兜底。
-List<String> resolveDanmakuApiCandidates() {
-  final configured = parseDanmakuServerList(
-    GStorage.tryGetSetting(SettingsKeys.danmakuApiServer) ?? '',
-  );
+/// - 若自定义地址为空，返回 `[officialDanmakuApiServer]`（完全兼容默认行为）。
+/// - 若未启用任何共享主机，保持自定义地址原顺序，并将官方地址作为末尾兜底。
+/// - 若启用了共享主机且存在自建地址模板，按「局域网 → Tailscale → 公网」合并派生候选，
+///   官方地址始终排在末尾作为最终兜底。
+List<String> resolveDanmakuCandidatesFromCustom(
+  Iterable<String> customUrls, {
+  ServiceHostRegistry? registry,
+}) {
+  final configured = <String>[];
+  final seen = <String>{};
+  for (final raw in customUrls) {
+    final normalized = normalizeDanmakuServerUrl(raw);
+    if (normalized.isNotEmpty && seen.add(normalized)) {
+      configured.add(normalized);
+    }
+  }
   if (configured.isEmpty) {
     return const [officialDanmakuApiServer];
   }
-  if (configured.contains(officialDanmakuApiServer)) {
+  final effectiveRegistry = registry ?? ServiceHostRegistry.instance;
+  final hosts = effectiveRegistry.enabledHosts;
+  if (hosts.isEmpty) {
+    if (configured.contains(officialDanmakuApiServer)) {
+      return configured;
+    }
+    return [...configured, officialDanmakuApiServer];
+  }
+  final spec = ServiceEndpointSpec.extractFromUrls(
+    configured,
+    exclude: isOfficialDanmakuServer,
+  );
+  if (spec == null) {
+    // 用户仅配置了官方地址，不从共享主机派生
     return configured;
   }
-  return [...configured, officialDanmakuApiServer];
+  final merged = mergeServiceCandidateUrls(
+    customUrls: configured,
+    hosts: hosts,
+    spec: spec,
+    normalizeUrl: (u) {
+      final n = normalizeDanmakuServerUrl(u);
+      return n.isEmpty ? null : n;
+    },
+    keepCustomAtEnd: isOfficialDanmakuServer,
+  );
+  if (merged.contains(officialDanmakuApiServer)) {
+    return merged;
+  }
+  return [...merged, officialDanmakuApiServer];
+}
+
+/// 根据已填写的自建地址模板与共享服务主机列表，计算派生出的自建弹幕候选地址（供设置页预览）。
+///
+/// 若未启用共享主机或不存在自建地址模板，返回空列表。
+List<String> deriveDanmakuServerUrlsFromHosts(
+  Iterable<String> customUrls, {
+  ServiceHostRegistry? registry,
+}) {
+  final effectiveRegistry = registry ?? ServiceHostRegistry.instance;
+  final hosts = effectiveRegistry.enabledHosts;
+  if (hosts.isEmpty) {
+    return const [];
+  }
+  final configured = <String>[];
+  final seenCustom = <String>{};
+  for (final raw in customUrls) {
+    final normalized = normalizeDanmakuServerUrl(raw);
+    if (normalized.isNotEmpty && seenCustom.add(normalized)) {
+      configured.add(normalized);
+    }
+  }
+  final spec = ServiceEndpointSpec.extractFromUrls(
+    configured,
+    exclude: isOfficialDanmakuServer,
+  );
+  if (spec == null) {
+    return const [];
+  }
+  final derived = <String>[];
+  final seen = <String>{};
+  for (final host in hosts) {
+    final rawUrl = deriveServiceUrl(
+      host: host.host,
+      port: spec.port,
+      path: spec.path,
+      defaultScheme: spec.scheme,
+    );
+    if (rawUrl == null) {
+      continue;
+    }
+    final normalized = normalizeDanmakuServerUrl(rawUrl);
+    if (normalized.isNotEmpty &&
+        !isOfficialDanmakuServer(normalized) &&
+        !seenCustom.contains(normalized) &&
+        seen.add(normalized)) {
+      derived.add(normalized);
+    }
+  }
+  return List<String>.unmodifiable(derived);
+}
+
+/// 按优先级返回所有可用的弹幕服务基地址。
+///
+/// 自建地址与共享服务主机派生候选在前，官方地址永远作为最后一个兜底。
+List<String> resolveDanmakuApiCandidates({ServiceHostRegistry? registry}) {
+  final configured = parseDanmakuServerList(
+    GStorage.tryGetSetting(SettingsKeys.danmakuApiServer),
+  );
+  return resolveDanmakuCandidatesFromCustom(configured, registry: registry);
 }
 
 /// 当前生效的弹幕服务 token（自建服务用，官方服务为空）。
@@ -141,7 +237,10 @@ Map<String, dynamic> mergeDanmakuTokenQuery(
 ///
 /// 之前各处 UI 直接用 `hasDandanCredentials` 判断，导致"配了自建服务仍提示缺凭据"。
 bool get isDanmakuServiceReady {
-  if (!isOfficialDanmakuServer(resolveDanmakuApiBase())) {
+  final configured = parseDanmakuServerList(
+    GStorage.tryGetSetting(SettingsKeys.danmakuApiServer),
+  );
+  if (configured.any((url) => !isOfficialDanmakuServer(url))) {
     return true;
   }
   return hasDandanCredentials;

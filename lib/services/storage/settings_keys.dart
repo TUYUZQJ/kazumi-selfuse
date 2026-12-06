@@ -384,6 +384,12 @@ class SettingsKeys {
     '',
     group: SettingGroup.interface,
   );
+  /// 是否允许在主内容区左右滑动切换相邻底部导航标签（默认开启）。
+  static const navigationSwipe = SettingKey<bool>(
+    'navigationSwipe',
+    true,
+    group: SettingGroup.interface,
+  );
   static const featureNewHome = SettingKey<bool>(
     'featureNewHome',
     false,
@@ -595,6 +601,18 @@ class SettingsKeys {
   static const proxyTestUrl = SettingKey<String>(
     _SettingBoxKey.proxyTestUrl,
     '',
+    group: SettingGroup.proxy,
+  );
+  // 统一服务主机列表（JSON 数组，含局域网 / Tailscale / 公网主机，跨设备备份同步）
+  static const serviceHosts = SettingKey<String>(
+    'serviceHosts',
+    '[]',
+    group: SettingGroup.proxy,
+  );
+  // 本地迁移标记：是否已执行过首次启动从各服务配置提取主机（不进入 SettingsKeys.all）
+  static const serviceHostsMigrated = SettingKey<bool>(
+    'serviceHostsMigrated',
+    false,
     group: SettingGroup.proxy,
   );
   static const showRating = SettingKey<bool>(
@@ -1002,6 +1020,7 @@ class SettingsKeys {
     enableSystemProxy,
     defaultStartupPage,
     navigationTabs,
+    navigationSwipe,
     featureNewHome,
     featureCapsuleAppBar,
     featureCompactHud,
@@ -1044,6 +1063,7 @@ class SettingsKeys {
     proxyConfigured,
     proxyUrl,
     proxyTestUrl,
+    serviceHosts,
     showRating,
     defaultCollectLayout,
     downloadParallelEpisodes,

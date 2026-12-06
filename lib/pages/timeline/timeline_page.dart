@@ -13,6 +13,7 @@ import 'package:kazumi/bean/widget/loading_indicator.dart';
 import 'package:kazumi/bean/widget/split_list_row.dart';
 import 'package:kazumi/bean/widget/state_presentation.dart';
 import 'package:kazumi/modules/bangumi/bangumi_item.dart';
+import 'package:kazumi/pages/menu/tab_swipe_bridge.dart';
 import 'package:kazumi/pages/timeline/timeline_controller.dart';
 import 'package:kazumi/services/storage/feature_flags.dart';
 import 'package:kazumi/services/storage/storage.dart';
@@ -322,20 +323,23 @@ class _TimelinePageState extends State<TimelinePage> {
                                       ),
                                     ],
                                   )
-                                : TabBarView(
-                                    children: [
-                                      for (var day = 0; day < 7; day++)
-                                        _buildDay(
-                                          context,
-                                          day: day,
-                                          items: calendar[day],
-                                          watchingIds: watchingIds,
-                                          columns: columns,
-                                          inset: inset,
-                                          compact: narrowPortrait,
-                                          capsuleStyle: capsuleStyle,
-                                        ),
-                                    ],
+                                : TabSwipeBoundaryBridge(
+                                    builder: (context, physics) => TabBarView(
+                                      physics: physics,
+                                      children: [
+                                        for (var day = 0; day < 7; day++)
+                                          _buildDay(
+                                            context,
+                                            day: day,
+                                            items: calendar[day],
+                                            watchingIds: watchingIds,
+                                            columns: columns,
+                                            inset: inset,
+                                            compact: narrowPortrait,
+                                            capsuleStyle: capsuleStyle,
+                                          ),
+                                      ],
+                                    ),
                                   ),
                       )),
             ),

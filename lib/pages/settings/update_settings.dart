@@ -1,14 +1,17 @@
 import 'dart:async';
 import 'dart:io';
 
+import 'package:flutter/foundation.dart';
 // ignore: deprecated_member_use
 import 'package:flutter/material.dart';
+import 'package:flutter_modular/flutter_modular.dart';
 
 import 'package:kazumi/bean/dialog/dialog_helper.dart';
 import 'package:kazumi/bean/settings/settings_detail_scaffold.dart';
 import 'package:kazumi/bean/settings/settings_list.dart';
 import 'package:kazumi/pages/settings/update_source_url_list.dart';
 import 'package:kazumi/services/logging/logger.dart';
+import 'package:kazumi/services/network/service_host.dart';
 import 'package:kazumi/services/storage/storage.dart';
 import 'package:kazumi/services/update/auto_updater.dart';
 import 'package:kazumi/services/update/update_source_prober.dart';
@@ -42,15 +45,20 @@ class _UpdateSettingsPageState extends State<UpdateSettingsPage> {
   bool _hasUnsavedChanges = false;
   bool _hasProbeActiveOverride = false;
   String? _probeActiveUrl;
+  List<String> _lastDerivedSourceUrls = const <String>[];
   StreamSubscription<void>? _settingsSub;
 
   AutoUpdater get _updater => widget.updater ?? AutoUpdater();
+
+  ServiceHostRegistry get _hostRegistry => _updater.hostRegistry;
 
   @override
   void initState() {
     super.initState();
     _loadToggleSettings();
     _loadConfiguredUrls();
+    _lastDerivedSourceUrls = _computeDerivedSourceUrls();
+    _hostRegistry.addListener(_handleServiceHostsChanged);
     _settingsSub = GStorage.tryWatchSettings(const [
       SettingsKeys.autoUpdate,
       SettingsKeys.autoUpdateWifiOnly,
@@ -74,7 +82,20 @@ class _UpdateSettingsPageState extends State<UpdateSettingsPage> {
   }
 
   @override
+  void didUpdateWidget(covariant UpdateSettingsPage oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    final oldRegistry = (oldWidget.updater ?? AutoUpdater()).hostRegistry;
+    final nextRegistry = _hostRegistry;
+    if (!identical(oldRegistry, nextRegistry)) {
+      oldRegistry.removeListener(_handleServiceHostsChanged);
+      nextRegistry.addListener(_handleServiceHostsChanged);
+      _lastDerivedSourceUrls = _computeDerivedSourceUrls();
+    }
+  }
+
+  @override
   void dispose() {
+    _hostRegistry.removeListener(_handleServiceHostsChanged);
     unawaited(_settingsSub?.cancel());
     for (final entry in _urlEntries) {
       entry.dispose();
@@ -242,10 +263,38 @@ class _UpdateSettingsPageState extends State<UpdateSettingsPage> {
     });
   }
 
+  void _handleServiceHostsChanged() {
+    if (!mounted) return;
+    final nextDerived = _computeDerivedSourceUrls();
+    if (!listEquals(nextDerived, _lastDerivedSourceUrls)) {
+      setState(() {
+        _lastDerivedSourceUrls = nextDerived;
+        _probeResults = const <String, UpdateSourceProbeResult>{};
+        _hasProbeActiveOverride = false;
+        _probeActiveUrl = null;
+      });
+    }
+  }
+
+  List<String> _computeDerivedSourceUrls() {
+    final currentFormUrls = _urlEntries
+        .map((entry) => entry.text.trim())
+        .where((url) => url.isNotEmpty);
+    return deriveUpdateSourceUrlsFromHosts(
+      currentFormUrls,
+      registry: _hostRegistry,
+    );
+  }
+
   void _handleUrlChanged() {
     final dirty = _computeHasUnsavedChanges();
-    if (dirty != _hasUnsavedChanges) {
-      setState(() => _hasUnsavedChanges = dirty);
+    final nextDerived = _computeDerivedSourceUrls();
+    if (dirty != _hasUnsavedChanges ||
+        !listEquals(nextDerived, _lastDerivedSourceUrls)) {
+      setState(() {
+        _hasUnsavedChanges = dirty;
+        _lastDerivedSourceUrls = nextDerived;
+      });
     }
   }
 
@@ -496,6 +545,8 @@ class _UpdateSettingsPageState extends State<UpdateSettingsPage> {
               : (isChecking ? '正在检查更新…' : '尚未检查');
           final resultColor = _statusColor(context, snapshot.status);
           final availableUpdate = snapshot.availableUpdate;
+          final derivedUrls = _computeDerivedSourceUrls();
+          _lastDerivedSourceUrls = derivedUrls;
 
           return SettingsList(
             sections: [
@@ -598,6 +649,9 @@ class _UpdateSettingsPageState extends State<UpdateSettingsPage> {
                         probing: _probing,
                         hasUnsavedChanges: _hasUnsavedChanges,
                         enabled: !isChecking && !_probing,
+                        derivedSourceUrls: derivedUrls,
+                        onManageServiceHosts: () =>
+                            context.pushNamed('/settings/service-hosts'),
                       ),
                     ),
                   ),

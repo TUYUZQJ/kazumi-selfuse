@@ -27,6 +27,8 @@ import 'package:kazumi/services/manga/manga_picker_service.dart';
 import 'package:kazumi/services/manga/manga_scanner_service.dart';
 import 'package:kazumi/services/manga_server/manga_server_service.dart';
 import 'package:kazumi/services/neosekai/neosekai_service.dart';
+import 'package:kazumi/services/network/network_connectivity_monitor.dart';
+import 'package:kazumi/services/network/service_host.dart';
 import 'package:kazumi/services/player/audio_controller.dart';
 import 'package:kazumi/services/player/history_playback_service.dart';
 import 'package:kazumi/services/shaders/shader_asset_service.dart';
@@ -73,6 +75,10 @@ final coreModule = createModule(
       ..addSingleton<JellyfinPlaybackReporter>(JellyfinPlaybackReporter.new)
       ..addSingleton<MangaServerService>(MangaServerService.new)
       ..addSingleton<NeoSekaiService>(NeoSekaiService.new)
+      ..addSingleton<ServiceHostRegistry>(() => ServiceHostRegistry.instance)
+      ..addSingleton<NetworkConnectivityMonitor>(
+        () => NetworkConnectivityMonitor.instance,
+      )
       // Cross-feature state and coordinators.
       ..addSingleton<PluginsController>(PluginsController.new)
       ..addSingleton<CollectController>(CollectController.new)

@@ -6,8 +6,34 @@ import 'package:dio/io.dart';
 import 'package:kazumi/modules/manga_server/manga_server_models.dart';
 import 'package:kazumi/services/manga_server/manga_server_exception.dart';
 import 'package:kazumi/services/manga_server/manga_server_network_utils.dart';
+import 'package:kazumi/services/network/service_host.dart';
 
 const Duration mangaServerProbeTimeout = Duration(seconds: 2);
+
+/// 判断在「局域网优先」策略下是否允许直接复用缓存地址。
+///
+/// - 缓存为空：不复用（`false`）。
+/// - 缓存本身为局域网地址：直接复用（`true`）。
+/// - 缓存为 Tailscale / 公网地址：仅当候选列表中不存在局域网地址时才复用，
+///   防止切回局域网后仍长期粘滞在远程地址上。
+bool shouldPreferCachedMangaServerUrl(
+  String? cachedUrl,
+  Iterable<String> candidates,
+) {
+  final trimmed = (cachedUrl ?? '').trim();
+  if (trimmed.isEmpty) {
+    return false;
+  }
+  final normalized = normalizeMangaServerBaseUrl(trimmed) ?? trimmed;
+  if (classifyServiceHost(normalized) == ServiceHostType.lan) {
+    return true;
+  }
+  return !candidates.any((url) {
+    final clean = normalizeMangaServerBaseUrl(url) ?? url.trim();
+    if (clean.isEmpty) return false;
+    return classifyServiceHost(clean) == ServiceHostType.lan;
+  });
+}
 
 enum MangaServerEndpointStatus {
   reachable,
@@ -231,6 +257,7 @@ class MangaServerEndpointProber {
     bool allowInsecureTls = false,
     String? preferredCachedUrl,
     bool useCacheFirst = true,
+    bool preferLanOverRemoteCache = false,
     bool waitForAll = false,
     Duration timeout = mangaServerProbeTimeout,
   }) async {
@@ -275,7 +302,12 @@ class MangaServerEndpointProber {
       null,
     );
 
-    if (useCacheFirst && preferredCachedUrl != null) {
+    final allowCacheFastPath =
+        useCacheFirst &&
+        preferredCachedUrl != null &&
+        (!preferLanOverRemoteCache ||
+            shouldPreferCachedMangaServerUrl(preferredCachedUrl, candidates));
+    if (allowCacheFastPath) {
       final normalizedCached = normalizeMangaServerBaseUrl(preferredCachedUrl);
       if (normalizedCached != null) {
         final cachedIndex = candidates.indexOf(normalizedCached);

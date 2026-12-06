@@ -92,8 +92,8 @@ class _StubDownloadController implements DownloadController {
   dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
 }
 
-/// Taps a button whose handler persists to Hive, and lets that real file IO
-/// finish before returning.
+/// Taps a button whose handler persists to Hive, and polls until that real
+/// file IO and the page's busy state have both finished before returning.
 ///
 /// A `testWidgets` body runs inside a `FakeAsync` zone: timers and microtasks
 /// are fake while file IO is real, so a `box.put()`/`box.flush()` chain started
@@ -103,14 +103,48 @@ class _StubDownloadController implements DownloadController {
 ///    Hive call - this file's `tearDown` cleanup, the next test's `setUp`, and
 ///    `Hive.close()` in `tearDownAll` - waits forever and `flutter test` never
 ///    exits.
-/// Starting the tap from [WidgetTester.runAsync] runs the whole write chain on
-/// the real event loop, so both the UI and the box end up consistent.
-Future<void> _tapWithRealIo(WidgetTester tester, String label) async {
+///
+/// Previously this helper slept a fixed 100ms, which flaked under parallel
+/// `flutter test` runs when concurrent NTFS writes / `FlushFileBuffers` calls
+/// exceeded 100ms (leaving `_busy == true` so the next tap was silently
+/// ignored, or leaving the status banner stale). Polling a completion predicate
+/// on the real event loop eliminates that race while keeping fast runs fast.
+Future<void> _tapWithRealIo(
+  WidgetTester tester,
+  String label, {
+  required bool Function() isDone,
+  Duration timeout = const Duration(seconds: 5),
+}) async {
   await tester.runAsync(() async {
     await tester.tap(find.text(label));
-    await Future<void>.delayed(const Duration(milliseconds: 100));
   });
+  final deadline = DateTime.now().add(timeout);
+  while (true) {
+    await tester.pump();
+    if (isDone()) {
+      break;
+    }
+    if (DateTime.now().isAfter(deadline)) {
+      fail('Timed out after $timeout waiting for "$label" real IO to complete');
+    }
+    await tester.runAsync(
+      () => Future<void>.delayed(const Duration(milliseconds: 10)),
+    );
+  }
   await tester.pumpAndSettle();
+}
+
+Future<void> _tryDeleteDirectory(Directory dir) async {
+  for (var attempt = 0; attempt < 5; attempt++) {
+    if (!await dir.exists()) return;
+    try {
+      await dir.delete(recursive: true);
+      return;
+    } on FileSystemException {
+      if (attempt == 4) rethrow;
+      await Future<void>.delayed(const Duration(milliseconds: 50));
+    }
+  }
 }
 
 void main() {
@@ -118,8 +152,10 @@ void main() {
 
   late Directory rootDir;
   late PathProviderPlatform originalPaths;
+  late Level originalLogLevel;
 
   setUpAll(() async {
+    originalLogLevel = Logger.level;
     Logger.level = Level.off;
     rootDir = await Directory.systemTemp.createTemp('kazumi_dandan_cred_test_');
     originalPaths = PathProviderPlatform.instance;
@@ -141,9 +177,8 @@ void main() {
   tearDownAll(() async {
     await Hive.close();
     PathProviderPlatform.instance = originalPaths;
-    if (await rootDir.exists()) {
-      await rootDir.delete(recursive: true);
-    }
+    Logger.level = originalLogLevel;
+    await _tryDeleteDirectory(rootDir);
   });
 
   group('1. Credentials priority resolution (runtime > dart-define > empty)', () {
@@ -564,6 +599,7 @@ void main() {
     });
 
     tearDownAll(() async {
+      jellyfinService.dispose();
       await shieldRepository.dispose();
     });
 
@@ -637,6 +673,7 @@ void main() {
       var fetchEpisodeCalls = 0;
 
       final memoryRepo = DanmakuSourceMemoryRepository();
+      addTearDown(memoryRepo.clearAll);
       await memoryRepo.clearAll();
       await memoryRepo.rememberSelection(
         bangumiId: 42,
@@ -762,15 +799,37 @@ void main() {
         await tester.pumpAndSettle();
         expect(find.text('连接成功（HTTP 200），弹弹play 凭据有效'), findsOneWidget);
 
+        bool isClearButtonReady() {
+          final finder = find.widgetWithText(OutlinedButton, '清除');
+          if (finder.evaluate().isEmpty) return false;
+          return tester.widget<OutlinedButton>(finder).onPressed != null;
+        }
+
         // Save -> persists to Hive and updates status banner.
-        // Needs the runAsync tap helper: saving writes to the real Hive box.
-        await _tapWithRealIo(tester, '保存');
+        // Wait until both the save feedback appears and `_busy` resets to false
+        // so the subsequent `清除` tap cannot hit a disabled button.
+        await _tapWithRealIo(
+          tester,
+          '保存',
+          isDone: () =>
+              isClearButtonReady() &&
+              find
+                  .text('凭据已保存，下次加载弹幕立即生效（无需重启）')
+                  .evaluate()
+                  .isNotEmpty,
+        );
         expect(find.text('当前生效：运行时配置（已保存在本地）'), findsOneWidget);
         expect(readRuntimeDandanCredentials().appId, 'my_draft_app_id');
         expect(readRuntimeDandanCredentials().appSecret, 'my_draft_app_secret');
 
         // Clear -> removes from Hive and resets status banner.
-        await _tapWithRealIo(tester, '清除');
+        await _tapWithRealIo(
+          tester,
+          '清除',
+          isDone: () =>
+              isClearButtonReady() &&
+              find.text('已清除弹弹play 凭据').evaluate().isNotEmpty,
+        );
         expect(find.text('当前状态：未配置凭据（弹幕功能不可用）'), findsOneWidget);
         expect(hasDandanCredentials, isFalse);
       },

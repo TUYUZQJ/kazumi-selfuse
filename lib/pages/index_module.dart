@@ -3,20 +3,26 @@ import 'package:flutter_modular/flutter_modular.dart';
 import 'package:kazumi/bean/widget/error_widget.dart';
 import 'package:kazumi/bean/widget/image_preview.dart';
 import 'package:kazumi/pages/collect/collect_module.dart';
+import 'package:kazumi/pages/collect/collect_page.dart';
 import 'package:kazumi/pages/index_page.dart';
 import 'package:kazumi/pages/info/info_module.dart';
 import 'package:kazumi/pages/init_page.dart';
 import 'package:kazumi/pages/jellyfin/jellyfin_module.dart';
 import 'package:kazumi/pages/library/library_module.dart';
 import 'package:kazumi/pages/library/library_tab_state.dart';
+import 'package:kazumi/pages/library/media_library_page.dart';
+import 'package:kazumi/pages/local/local_history_controller.dart';
 import 'package:kazumi/pages/local/local_module.dart';
+import 'package:kazumi/pages/manga/manga_library_controller.dart';
 import 'package:kazumi/pages/manga/manga_module.dart';
 import 'package:kazumi/pages/manga_server/manga_server_module.dart';
 import 'package:kazumi/pages/neosekai/neosekai_module.dart';
 import 'package:kazumi/pages/my/my_module.dart';
+import 'package:kazumi/pages/my/my_page.dart';
 import 'package:kazumi/pages/onboarding/onboarding_page.dart';
 import 'package:kazumi/pages/popular/popular_controller.dart';
 import 'package:kazumi/pages/popular/popular_module.dart';
+import 'package:kazumi/pages/popular/popular_page.dart';
 import 'package:kazumi/pages/route_error_page.dart';
 import 'package:kazumi/pages/router.dart';
 import 'package:kazumi/pages/search/search_module.dart';
@@ -25,6 +31,11 @@ import 'package:kazumi/pages/timeline/timeline_controller.dart';
 import 'package:kazumi/pages/timeline/timeline_module.dart';
 import 'package:kazumi/pages/timeline/timeline_page.dart';
 import 'package:kazumi/pages/video/video_module.dart';
+import 'package:kazumi/services/jellyfin/jellyfin_playback_reporter.dart';
+import 'package:kazumi/services/jellyfin/jellyfin_service.dart';
+import 'package:kazumi/services/local/local_media_picker_service.dart';
+import 'package:kazumi/services/manga_server/manga_server_service.dart';
+import 'package:kazumi/services/neosekai/neosekai_service.dart';
 import 'package:kazumi/services/storage/storage.dart';
 import 'package:kazumi/plugins/plugins_controller.dart';
 import 'package:kazumi/pages/collect/collect_controller.dart';
@@ -47,6 +58,34 @@ final _imagePreviewTransition = CustomTransition(
   },
 );
 
+/// 在启用底部导航左右滑动切换时，按 [MenuRouteItem.id] 懒加载构建对应 Tab 页面。
+/// 复用的单例均来自 [tabModule] 与 [coreModule]，与各子模块路由完全一致。
+Widget _buildTabPage(BuildContext context, MenuRouteItem item) {
+  switch (item.id) {
+    case 'popular':
+      return PopularPage(controller: inject<PopularController>());
+    case 'timeline':
+      return TimelinePage(controller: inject<TimelineController>());
+    case 'collect':
+      return CollectPage(controller: inject<CollectController>());
+    case 'library':
+      return MediaLibraryPage(
+        jellyfinService: inject<JellyfinService>(),
+        playbackReporter: inject<JellyfinPlaybackReporter>(),
+        localHistoryController: inject<LocalHistoryController>(),
+        localPickerService: inject<LocalMediaPickerService>(),
+        mangaLibraryController: inject<MangaLibraryController>(),
+        mangaServerService: inject<MangaServerService>(),
+        neosekaiService: inject<NeoSekaiService>(),
+        tabState: inject<MediaLibraryTabState>(),
+      );
+    case 'my':
+      return MyPage(controller: inject<MyController>());
+    default:
+      return PopularPage(controller: inject<PopularController>());
+  }
+}
+
 final tabModule = createModule(
   path: '/tab',
   register: (c) {
@@ -57,7 +96,10 @@ final tabModule = createModule(
       ..addSingleton<MediaLibraryTabState>(MediaLibraryTabState.new)
       ..route(
         '/',
-        child: (context, state) => IndexPage(location: state.uri.path),
+        child: (context, state) => IndexPage(
+          location: state.uri.path,
+          tabPageBuilder: _buildTabPage,
+        ),
         transition: _tabTransition,
         children: (sub) {
           sub

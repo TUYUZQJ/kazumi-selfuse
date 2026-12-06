@@ -14,6 +14,7 @@ import 'package:kazumi/services/manga_server/manga_server_exception.dart';
 import 'package:kazumi/services/manga_server/manga_server_network_utils.dart';
 import 'package:kazumi/services/manga_server/manga_server_probe.dart';
 import 'package:kazumi/services/manga_server/manga_server_service.dart';
+import 'package:kazumi/services/network/service_host.dart';
 
 enum _EditorAction { probing, testing, saving, deleting }
 
@@ -89,10 +90,63 @@ class _MangaServerEditorPageState extends State<MangaServerEditorPage> {
     if (_urlEntries.isEmpty) {
       _urlEntries.add(MangaServerUrlEntry());
     }
+    ServiceHostRegistry.instance.addListener(_onServiceHostsChanged);
+    if (!identical(
+      widget.mangaServerService.hostRegistry,
+      ServiceHostRegistry.instance,
+    )) {
+      widget.mangaServerService.hostRegistry.addListener(
+        _onServiceHostsChanged,
+      );
+    }
+  }
+
+  @override
+  void didUpdateWidget(covariant MangaServerEditorPage oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (!identical(
+      oldWidget.mangaServerService.hostRegistry,
+      widget.mangaServerService.hostRegistry,
+    )) {
+      if (!identical(
+        oldWidget.mangaServerService.hostRegistry,
+        ServiceHostRegistry.instance,
+      )) {
+        oldWidget.mangaServerService.hostRegistry.removeListener(
+          _onServiceHostsChanged,
+        );
+      }
+      if (!identical(
+        widget.mangaServerService.hostRegistry,
+        ServiceHostRegistry.instance,
+      )) {
+        widget.mangaServerService.hostRegistry.addListener(
+          _onServiceHostsChanged,
+        );
+      }
+    }
+  }
+
+  void _onServiceHostsChanged() {
+    if (mounted) {
+      setState(() {
+        _previewActiveUrl = null;
+        _localProbeResults = const <String, MangaServerEndpointProbeResult>{};
+      });
+    }
   }
 
   @override
   void dispose() {
+    ServiceHostRegistry.instance.removeListener(_onServiceHostsChanged);
+    if (!identical(
+      widget.mangaServerService.hostRegistry,
+      ServiceHostRegistry.instance,
+    )) {
+      widget.mangaServerService.hostRegistry.removeListener(
+        _onServiceHostsChanged,
+      );
+    }
     for (final entry in _urlEntries) {
       entry.dispose();
     }
@@ -442,6 +496,9 @@ class _MangaServerEditorPageState extends State<MangaServerEditorPage> {
                 existingConfig.profile.activeServerUrl.isNotEmpty
             ? existingConfig.profile.activeServerUrl
             : null);
+    final derivedUrls = widget.mangaServerService.deriveServerUrlsFromHosts(
+      _collectNonEmptyUrls(),
+    );
 
     final useApiKey = _serverType == MangaServerType.kavita ||
         _authMode == MangaServerAuthMode.apiKey;
@@ -523,6 +580,9 @@ class _MangaServerEditorPageState extends State<MangaServerEditorPage> {
                       entries: _urlEntries,
                       activeServerUrl: activeServerUrl,
                       probeResults: _localProbeResults,
+                      derivedServerUrls: derivedUrls,
+                      onManageServiceHosts: () =>
+                          context.pushNamed('/settings/service-hosts'),
                       probing: isProbing || isTesting,
                       enabled: !_busy,
                       onAdd: _addUrlEntry,
@@ -531,8 +591,16 @@ class _MangaServerEditorPageState extends State<MangaServerEditorPage> {
                       onMoveDown: (index) => _moveUrlEntry(index, index + 1),
                       onProbeAll: _probeAllUrls,
                       onChanged: () {
-                        if (_message != null && !_busy) {
-                          setState(() => _message = null);
+                        if (_busy) return;
+                        final shouldClearMessage = _message != null;
+                        if (shouldClearMessage ||
+                            widget.mangaServerService.hostRegistry.enabledHosts
+                                .isNotEmpty) {
+                          setState(() {
+                            if (shouldClearMessage) {
+                              _message = null;
+                            }
+                          });
                         }
                       },
                     ),

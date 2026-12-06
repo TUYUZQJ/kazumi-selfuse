@@ -20,6 +20,7 @@ class InterfaceSettingsPage extends StatefulWidget {
 class _InterfaceSettingsPageState extends State<InterfaceSettingsPage> {
   late bool showRating;
   late String defaultPage;
+  late bool _navigationSwipe;
   late CollectLayout _defaultCollectLayout;
   late bool _featureNewHome;
   late bool _featureCapsuleAppBar;
@@ -44,6 +45,7 @@ class _InterfaceSettingsPageState extends State<InterfaceSettingsPage> {
     super.initState();
     showRating = GStorage.getSetting(SettingsKeys.showRating);
     defaultPage = GStorage.getSetting(SettingsKeys.defaultStartupPage);
+    _navigationSwipe = GStorage.getSetting(SettingsKeys.navigationSwipe);
     _defaultCollectLayout = CollectLayout.fromValue(
       GStorage.getSetting(SettingsKeys.defaultCollectLayout),
     );
@@ -99,6 +101,17 @@ class _InterfaceSettingsPageState extends State<InterfaceSettingsPage> {
         await context.pushNamed('/settings/interface/navigation');
         if (mounted) setState(() {});
       },
+    );
+    final navigationSwipeTile = SettingsTile.switchTile(
+      leading: Icons.swipe_rounded,
+      onToggle: (value) async {
+        final next = value ?? !_navigationSwipe;
+        setState(() => _navigationSwipe = next);
+        await GStorage.putSetting(SettingsKeys.navigationSwipe, next);
+      },
+      title: const Text('左右滑动切换导航'),
+      description: const Text('在页面内容区域左右滑动切换相邻导航标签（内层横向列表优先）'),
+      initialValue: _navigationSwipe,
     );
     final displayTiles = [
       SettingsDropdownTile<CollectLayout>(
@@ -194,14 +207,19 @@ class _InterfaceSettingsPageState extends State<InterfaceSettingsPage> {
           if (!desktop) ...[
             SettingsSection(
               title: const Text('界面与展示'),
-              tiles: [startupTile, navigationTile, ...displayTiles],
+              tiles: [
+                startupTile,
+                navigationTile,
+                navigationSwipeTile,
+                ...displayTiles,
+              ],
             ),
             featureEnhancementSection,
           ] else ...[
             SettingsSection(title: const Text('启动'), tiles: [startupTile]),
             SettingsSection(
               title: const Text('展示信息'),
-              tiles: [navigationTile, ...displayTiles],
+              tiles: [navigationTile, navigationSwipeTile, ...displayTiles],
             ),
             featureEnhancementSection,
             SettingsSection(

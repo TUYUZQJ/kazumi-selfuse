@@ -158,7 +158,7 @@ class _ServerCard extends StatelessWidget {
     final activeUrl = profile.effectiveServerUrl.isNotEmpty
         ? profile.effectiveServerUrl
         : '未配置地址';
-    final urlCount = profile.candidateServerUrls.length;
+    final urlCount = profile.allCandidateServerUrls.length;
 
     return TonalCard(
       padding: const EdgeInsets.all(18),
