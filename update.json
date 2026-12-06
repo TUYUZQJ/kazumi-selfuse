@@ -1,12 +1,12 @@
 {
-    "schemaVersion":  1,
-    "versionName":  "2.9.6",
-    "buildNumber":  20906,
-    "minSupportedVersion":  "2.4.0+20400",
-    "apkUrl":  "https://github.com/TUYUZQJ/kazumi-selfuse/releases/download/v2.9.6/Kazumi-2.9.6.20906-arm64.apk",
-    "fileSize":  34065627,
-    "sha256":  "0ed34c0ae338e40ea0f6708a5eb41be12c8d2c09d04381100f05e7cf55b2e1ba",
-    "publishedAt":  "2026-12-06",
-    "changelog":  "1. （请在此填写本次更新内容）",
-    "downloadPageUrl":  "./"
+    "schemaVersion": 1,
+    "versionName": "2.9.6",
+    "buildNumber": 20906,
+    "minSupportedVersion": "2.4.0+20400",
+    "apkUrl": "Kazumi-2.9.6+20906-arm64.apk",
+    "fileSize": 34065627,
+    "sha256": "0ed34c0ae338e40ea0f6708a5eb41be12c8d2c09d04381100f05e7cf55b2e1ba",
+    "publishedAt": "2026-12-06",
+    "changelog": "1. 更新体系收口：彻底移除上游 GitHub 更新检查，全部走自建 update.json\n2. 关于页「更新日志」改为「更新设置」入口；手动/启动检查统一到自建更新\n3. 修复从仓库源更新提示「文件不存在」：GitHub 资产名 + 被改写成 . 导致的 404，现已自动兼容\n4. 错误提示细分四类：清单不可达 / apkUrl 非法 / APK 404 / SHA256 校验失败\n5. 首次引导页更新步骤文案统一到自建语境（自建源 / GitHub 源识别 + 格式校验 + 可留空跳过）",
+    "downloadPageUrl": "./"
 }
