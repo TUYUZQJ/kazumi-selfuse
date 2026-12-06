@@ -1,12 +1,12 @@
 {
-    "schemaVersion": 1,
-    "versionName": "2.9.5",
-    "buildNumber": 20905,
-    "minSupportedVersion": "2.4.0+20400",
-    "apkUrl": "Kazumi-2.9.5+20905-arm64.apk",
-    "fileSize": 34048359,
-    "sha256": "827770e1f972d33f440d687183558c6bdfe881633fd40bfe835ee713a492bdea",
-    "publishedAt": "2026-12-06",
-    "changelog": "1. 修复播放器双击暂停/播放失效（中间区域被快进手势吞掉）\n2. 媒体库首屏大幅加速：分段懒加载 + Jellyfin 分组本地缓存，冷启动秒出内容\n3. Jellyfin 探活解耦：缓存命中先渲染再后台刷新，切走再切回不重复探测\n4. 修复慢链路探测兜底（局域网快速失败不再跳过 15 秒重试）\n5. 弹幕/评论加载健壮性改进",
-    "downloadPageUrl": "./"
+    "schemaVersion":  1,
+    "versionName":  "2.9.6",
+    "buildNumber":  20906,
+    "minSupportedVersion":  "2.4.0+20400",
+    "apkUrl":  "https://github.com/TUYUZQJ/kazumi-selfuse/releases/download/v2.9.6/Kazumi-2.9.6.20906-arm64.apk",
+    "fileSize":  34065627,
+    "sha256":  "0ed34c0ae338e40ea0f6708a5eb41be12c8d2c09d04381100f05e7cf55b2e1ba",
+    "publishedAt":  "2026-12-06",
+    "changelog":  "1. （请在此填写本次更新内容）",
+    "downloadPageUrl":  "./"
 }
