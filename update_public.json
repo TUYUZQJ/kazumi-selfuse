@@ -1,12 +1,12 @@
 {
     "schemaVersion": 1,
-    "versionName": "2.9.9",
-    "buildNumber": 20909,
+    "versionName": "2.9.10",
+    "buildNumber": 21010,
     "minSupportedVersion": "2.4.0+20400",
-    "apkUrl": "https://github.com/TUYUZQJ/kazumi-selfuse/releases/download/v2.9.9/Kazumi-2.9.9.20909-arm64.apk",
-    "fileSize": 34168963,
-    "sha256": "06d31583b9af488648906250605ec429821d92cbd8c3103280902cf9a42f5252",
-    "publishedAt": "2026-12-06",
-    "changelog": "1. 弹幕凭据改为混淆注入：包内不再出现明文 AppId/AppSecret，弹幕开箱可用\n2. 服务主机身份校验：Jellyfin 比对 ServerId、漫画服务器比对实例指纹，派生地址不再把账号密码发给别的机器\n3. 更新源跨源比对：不会被「较旧但可达」的源挡住升级\n4. 同类型换网（Wi-Fi 换网段）会触发重新探测\n5. 主机探测并发上限 5，离开页面自动取消\n6. 弹幕自建 token 改走 Header，全链路脱敏\n7. 左右滑动切换导航（可关）、我的服务主机、双审修复的 18 项阻断级/中风险问题",
-    "downloadPageUrl": "https://github.com/TUYUZQJ/kazumi-selfuse/releases"
+    "apkUrl": "https://github.com/TUYUZQJ/kazumi-selfuse/releases/download/v2.9.10/Kazumi-2.9.10.21010-arm64.apk",
+    "fileSize": 34236531,
+    "sha256": "509c82f98e97154a0ad697db79374b297056a83e5f0631b58091bc5879f875f5",
+    "publishedAt": "2026-12-07",
+    "changelog": "⚠️ 本版换了签名（release keystore），需先卸载旧版再安装，安装前请先导出自用配置备份\n1. 流畅度优化：MobX Observer 收敛、图片淡入淡出与占位图、滑屏 widget 缓存、播放器初始化延后到转场结束；120Hz 机型自动解锁高刷（实测 120Hz 总掉帧 -72.7%）\n2. 播放页精简：音量增强归位到音量面板（实时热生效+状态角标），手势设置/画面/工具收纳到「播放设置」二级弹层，全功能最多两次点击\n3. 双击快进步长 2~60 秒可调、侧区范围 30%~45% 可调，带三段可视化预览与一键重置\n4. Jellyfin 媒体库弹幕支持：自动匹配（剧名+季+集）、手动选番兜底、按系列记忆、可清除记忆\n5. 修复双审发现的 10 项阻断级 + 9 项中风险问题（含同名重制版误配、SP/Ep0 集数错位、底栏失同步、静默关高刷等）\n6. 发布链路加固：未跟踪文件也纳入敏感扫描、白名单提交、构建失败/旧包/版本号三重校验",
+    "downloadPageUrl": "./"
 }
