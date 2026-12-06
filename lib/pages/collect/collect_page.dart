@@ -35,6 +35,7 @@ class _CollectPageState extends State<CollectPage> with KazumiDialogOwner {
   bool get _syncDialogOpen => dialogs.isRunning;
   final Set<int> _pendingIds = {};
   late CollectLayout _layout;
+  StreamSubscription<void>? _settingsSub;
 
   Future<bool> _syncStep(
     CollectSyncStep step, {
@@ -57,11 +58,29 @@ class _CollectPageState extends State<CollectPage> with KazumiDialogOwner {
   @override
   void initState() {
     super.initState();
-    // Read once; page switches never change the saved default.
+    // Read initial default and stay in sync when changed in Interface Settings
+    // (page-local toggle never writes SettingsKeys.defaultCollectLayout).
     _layout = CollectLayout.fromValue(
-      GStorage.getSetting(SettingsKeys.defaultCollectLayout),
+      GStorage.tryGetSetting(SettingsKeys.defaultCollectLayout),
     );
+    _settingsSub = GStorage.tryWatchSettings(const [
+      SettingsKeys.defaultCollectLayout,
+    ]).listen((_) {
+      if (!mounted) return;
+      final next = CollectLayout.fromValue(
+        GStorage.tryGetSetting(SettingsKeys.defaultCollectLayout),
+      );
+      if (next != _layout) {
+        setState(() => _layout = next);
+      }
+    });
     collectController.loadCollectibles();
+  }
+
+  @override
+  void dispose() {
+    _settingsSub?.cancel();
+    super.dispose();
   }
 
   void _changeLayout(CollectLayout layout) {

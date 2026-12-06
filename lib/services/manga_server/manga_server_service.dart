@@ -281,6 +281,8 @@ class MangaServerService extends ChangeNotifier {
     String? activeServerUrl,
     String? serverVersion,
     String? accountLabel,
+    String? serverFingerprint,
+    List<String>? confirmedDerivedUrls,
   }) async {
     final normalizedUrls = normalizeMangaServerUrls(
       serverUrls,
@@ -295,9 +297,30 @@ class MangaServerService extends ChangeNotifier {
     final resolvedName = name.trim().isNotEmpty
         ? name.trim()
         : (existingProfile?.name ?? type.displayName);
+    final existingCustomSet =
+        (existingProfile?.candidateServerUrls ?? const <String>[])
+            .map((u) => normalizeMangaServerBaseUrl(u) ?? u.trim())
+            .toSet();
+    final hasCustomOverlap = existingCustomSet.isNotEmpty &&
+        normalizedUrls.any(
+          (u) => existingCustomSet.contains(
+            normalizeMangaServerBaseUrl(u) ?? u.trim(),
+          ),
+        );
+    final resolvedFingerprint = serverFingerprint ??
+        (hasCustomOverlap ? (existingProfile?.serverFingerprint ?? '') : '');
+    final resolvedConfirmedDerived = normalizeMangaServerUrls(
+      confirmedDerivedUrls ??
+          (hasCustomOverlap
+              ? (existingProfile?.confirmedDerivedUrls ?? const <String>[])
+              : const <String>[]),
+      keepInvalid: false,
+    );
     final nextActive = _resolveValidActiveUrl(
       preferred: activeServerUrl ?? existingProfile?.activeServerUrl ?? '',
       candidates: normalizedUrls,
+      serverFingerprint: resolvedFingerprint.trim(),
+      confirmedDerivedUrls: resolvedConfirmedDerived,
     );
 
     // Clear stale Kavita JWT if URLs or API Key changed.
@@ -325,6 +348,8 @@ class MangaServerService extends ChangeNotifier {
       allowInsecureTls: allowInsecureTls,
       serverVersion: serverVersion ?? existingProfile?.serverVersion ?? '',
       accountLabel: accountLabel ?? existingProfile?.accountLabel ?? '',
+      serverFingerprint: resolvedFingerprint.trim(),
+      confirmedDerivedUrls: resolvedConfirmedDerived,
     );
 
     await _storageWrites.run(() async {
@@ -384,6 +409,70 @@ class MangaServerService extends ChangeNotifier {
   // Probing & Connection Testing
   // ---------------------------------------------------------------------------
 
+  /// 用户显式确认信任某条共享主机派生地址（用于无公开实例指纹时的 Komga/Kavita 降级确认）。
+  Future<MangaServerProfile?> confirmDerivedServerUrl(
+    String serverId,
+    String rawUrl,
+  ) async {
+    final normalized = normalizeMangaServerBaseUrl(rawUrl);
+    if (normalized == null) return null;
+    MangaServerProfile? updated;
+    await _storageWrites.run(() async {
+      final profiles = List<MangaServerProfile>.of(loadProfiles());
+      final idx = profiles.indexWhere((p) => p.id == serverId.trim());
+      if (idx < 0) return;
+      final existing = profiles[idx];
+      final nextConfirmed = normalizeMangaServerUrls(
+        <String>[...existing.confirmedDerivedUrls, normalized],
+        keepInvalid: false,
+      );
+      updated = existing.copyWith(confirmedDerivedUrls: nextConfirmed);
+      profiles[idx] = updated!;
+      await _persistProfilesAndCredentials(profiles, loadAllCredentials());
+    });
+    if (updated != null) {
+      _notifySafe();
+      return _attachResolvedCandidates(updated!);
+    }
+    return null;
+  }
+
+  /// 撤销对某条派生地址的显式信任确认。
+  Future<MangaServerProfile?> revokeDerivedServerUrl(
+    String serverId,
+    String rawUrl,
+  ) async {
+    final normalized = normalizeMangaServerBaseUrl(rawUrl) ?? rawUrl.trim();
+    if (normalized.isEmpty) return null;
+    MangaServerProfile? updated;
+    await _storageWrites.run(() async {
+      final profiles = List<MangaServerProfile>.of(loadProfiles());
+      final idx = profiles.indexWhere((p) => p.id == serverId.trim());
+      if (idx < 0) return;
+      final existing = profiles[idx];
+      final nextConfirmed = existing.confirmedDerivedUrls
+          .where((u) => (normalizeMangaServerBaseUrl(u) ?? u.trim()) != normalized)
+          .toList(growable: false);
+      final nextActive =
+          (normalizeMangaServerBaseUrl(existing.activeServerUrl) ??
+                      existing.activeServerUrl.trim()) ==
+                  normalized
+              ? existing.primaryServerUrl
+              : existing.activeServerUrl;
+      updated = existing.copyWith(
+        confirmedDerivedUrls: nextConfirmed,
+        activeServerUrl: nextActive,
+      );
+      profiles[idx] = updated!;
+      await _persistProfilesAndCredentials(profiles, loadAllCredentials());
+    });
+    if (updated != null) {
+      _notifySafe();
+      return _attachResolvedCandidates(updated!);
+    }
+    return null;
+  }
+
   Future<MangaServerProbeReport> probeUrls(
     Iterable<String> rawUrls, {
     required MangaServerType serverType,
@@ -391,13 +480,29 @@ class MangaServerService extends ChangeNotifier {
     String? serverId,
     bool waitForAll = true,
   }) async {
+    final existing = serverId != null ? getProfileById(serverId) : null;
+    final normalizedRawCustom = normalizeMangaServerUrls(rawUrls);
+    final existingCustomSet =
+        (existing?.candidateServerUrls ?? const <String>[])
+            .map((u) => normalizeMangaServerBaseUrl(u) ?? u.trim())
+            .toSet();
+    final hasCustomOverlap = existingCustomSet.isNotEmpty &&
+        normalizedRawCustom.any(existingCustomSet.contains);
     final candidates = resolveCandidateUrls(rawUrls);
+    final derivedUrls = deriveServerUrlsFromHosts(rawUrls).toSet();
     final report = await _prober.probeCandidates(
       candidates,
       serverType: serverType,
       allowInsecureTls: allowInsecureTls,
       useCacheFirst: false,
       waitForAll: waitForAll,
+      hostRegistry: _hostRegistry,
+      expectedFingerprint: hasCustomOverlap ? existing?.serverFingerprint : '',
+      derivedUrls: derivedUrls,
+      confirmedDerivedUrls: hasCustomOverlap
+          ? (existing?.confirmedDerivedUrls ?? const <String>[]).toSet()
+          : const <String>{},
+      allowUserEnteredIdentityOverride: true,
     );
     if (serverId != null && serverId.trim().isNotEmpty) {
       _probeResultsByServer[serverId.trim()] =
@@ -431,6 +536,9 @@ class MangaServerService extends ChangeNotifier {
     final useCache = preferCached && !forceFresh;
     final preferLanOverRemoteCache =
         forceFresh || _hostRegistry.enabledHosts.isNotEmpty;
+    final derivedUrls = deriveServerUrlsFromHosts(
+      config.profile.candidateServerUrls,
+    ).toSet();
 
     final report = await _prober.probeCandidates(
       candidates,
@@ -440,30 +548,39 @@ class MangaServerService extends ChangeNotifier {
       useCacheFirst: useCache,
       preferLanOverRemoteCache: preferLanOverRemoteCache,
       waitForAll: waitForAll,
+      hostRegistry: _hostRegistry,
+      expectedFingerprint: config.profile.serverFingerprint,
+      derivedUrls: derivedUrls,
+      confirmedDerivedUrls: config.profile.confirmedDerivedUrls.toSet(),
     );
 
-    if (report.usedCachedUrl) {
-      final merged = Map<String, MangaServerEndpointProbeResult>.of(
-        _probeResultsByServer[serverId] ??
-            const <String, MangaServerEndpointProbeResult>{},
-      );
-      for (final result in report.results) {
-        merged[result.url] = result;
+    final isStale = probeGeneration != _invalidationGeneration;
+    if (!isStale) {
+      if (report.usedCachedUrl) {
+        final merged = Map<String, MangaServerEndpointProbeResult>.of(
+          _probeResultsByServer[serverId] ??
+              const <String, MangaServerEndpointProbeResult>{},
+        );
+        for (final result in report.results) {
+          merged[result.url] = result;
+        }
+        _probeResultsByServer[serverId] =
+            Map<String, MangaServerEndpointProbeResult>.unmodifiable(merged);
+      } else {
+        _probeResultsByServer[serverId] =
+            Map<String, MangaServerEndpointProbeResult>.unmodifiable(
+              <String, MangaServerEndpointProbeResult>{
+                for (final result in report.results) result.url: result,
+              },
+            );
       }
-      _probeResultsByServer[serverId] =
-          Map<String, MangaServerEndpointProbeResult>.unmodifiable(merged);
-    } else {
-      _probeResultsByServer[serverId] =
-          Map<String, MangaServerEndpointProbeResult>.unmodifiable(
-        <String, MangaServerEndpointProbeResult>{
-          for (final result in report.results) result.url: result,
-        },
-      );
     }
 
     final selected = report.selectedUrl;
     if (selected == null || selected.isEmpty) {
-      _notifySafe();
+      if (!isStale) {
+        _notifySafe();
+      }
       throw MangaServerException(
         report.formatFailureMessage(
           serverType: config.type,
@@ -473,12 +590,27 @@ class MangaServerService extends ChangeNotifier {
       );
     }
 
+    if (isStale) {
+      return report;
+    }
+
     _probedGenerationByServer[serverId] = probeGeneration;
 
     if (selected != config.profile.activeServerUrl) {
       await _updateActiveUrl(serverId, selected);
       KazumiLogger().i(
         'MangaServer(${config.profile.displayName}): 切换当前生效地址 -> $selected',
+      );
+    }
+
+    // 首次配置命中用户手填地址且返回了稳定实例指纹时，记住该指纹供后续派生地址校验。
+    final selectedFp = report.resultFor(selected)?.serverFingerprint?.trim() ?? '';
+    if (config.profile.serverFingerprint.trim().isEmpty &&
+        selectedFp.isNotEmpty &&
+        !derivedUrls.contains(selected)) {
+      await _updateServerFingerprint(serverId, selectedFp);
+      KazumiLogger().i(
+        'MangaServer(${config.profile.displayName}): 绑定实例指纹 $selectedFp',
       );
     }
 
@@ -517,6 +649,15 @@ class MangaServerService extends ChangeNotifier {
       );
     }
 
+    final existingProfile = id != null ? getProfileById(id) : null;
+    final existingCustomSet =
+        (existingProfile?.candidateServerUrls ?? const <String>[])
+            .map((u) => normalizeMangaServerBaseUrl(u) ?? u.trim())
+            .toSet();
+    final hasCustomOverlap = existingCustomSet.isNotEmpty &&
+        candidates.any(existingCustomSet.contains);
+    final derivedUrls = deriveServerUrlsFromHosts(candidates).toSet();
+
     final probeGeneration = _invalidationGeneration;
     final probeReport = await _prober.probeCandidates(
       probeCandidates,
@@ -524,6 +665,14 @@ class MangaServerService extends ChangeNotifier {
       allowInsecureTls: allowInsecureTls,
       useCacheFirst: false,
       waitForAll: true,
+      hostRegistry: _hostRegistry,
+      expectedFingerprint:
+          hasCustomOverlap ? existingProfile?.serverFingerprint : '',
+      derivedUrls: derivedUrls,
+      confirmedDerivedUrls: hasCustomOverlap
+          ? (existingProfile?.confirmedDerivedUrls ?? const <String>[]).toSet()
+          : const <String>{},
+      allowUserEnteredIdentityOverride: true,
     );
 
     final activeUrl = probeReport.selectedUrl;
@@ -582,6 +731,9 @@ class MangaServerService extends ChangeNotifier {
       );
     }
 
+    final selectedFingerprint =
+        probeReport.resultFor(activeUrl)?.serverFingerprint?.trim() ?? '';
+    final activeIsDerived = derivedUrls.contains(activeUrl);
     final savedProfile = await saveServer(
       id: id,
       type: type,
@@ -593,6 +745,10 @@ class MangaServerService extends ChangeNotifier {
       activeServerUrl: activeUrl,
       serverVersion: connectionResult.serverVersion,
       accountLabel: connectionResult.accountLabel,
+      // 若手填地址换机后不再暴露旧指纹，显式覆盖为空而非沿用旧机器指纹。
+      serverFingerprint: activeIsDerived
+          ? (selectedFingerprint.isNotEmpty ? selectedFingerprint : null)
+          : selectedFingerprint,
     );
 
     _probedGenerationByServer[savedProfile.id] = probeGeneration;
@@ -1216,17 +1372,35 @@ class MangaServerService extends ChangeNotifier {
   String _resolveValidActiveUrl({
     required String preferred,
     required List<String> candidates,
+    String serverFingerprint = '',
+    List<String> confirmedDerivedUrls = const <String>[],
   }) {
     final effectiveCandidates = resolveCandidateUrls(candidates);
+    final normalizedCustom = candidates
+        .map((u) => normalizeMangaServerBaseUrl(u) ?? u.trim())
+        .where((u) => u.isNotEmpty)
+        .toSet();
+    final normalizedConfirmed = confirmedDerivedUrls
+        .map((u) => normalizeMangaServerBaseUrl(u) ?? u.trim())
+        .where((u) => u.isNotEmpty)
+        .toSet();
     final normalizedPreferred =
         normalizeMangaServerBaseUrl(preferred) ?? preferred.trim();
     if (normalizedPreferred.isNotEmpty &&
         effectiveCandidates.contains(normalizedPreferred)) {
-      return normalizedPreferred;
+      final isUserEntered = normalizedCustom.contains(normalizedPreferred);
+      final isVerifiedDerived =
+          serverFingerprint.isNotEmpty ||
+          normalizedConfirmed.contains(normalizedPreferred);
+      if (isUserEntered || isVerifiedDerived) {
+        return normalizedPreferred;
+      }
     }
-    return effectiveCandidates.isNotEmpty
-        ? effectiveCandidates.first
-        : (candidates.isNotEmpty ? candidates.first : '');
+    // 未确立已校验的活跃地址前，默认返回用户手填的首选地址，而非未验证的派生地址。
+    if (candidates.isNotEmpty) {
+      return candidates.first;
+    }
+    return effectiveCandidates.isNotEmpty ? effectiveCandidates.first : '';
   }
 
   bool _sameNormalizedSet(List<String> a, List<String> b) {
@@ -1241,6 +1415,16 @@ class MangaServerService extends ChangeNotifier {
       final idx = profiles.indexWhere((p) => p.id == serverId);
       if (idx < 0) return;
       profiles[idx] = profiles[idx].copyWith(activeServerUrl: activeUrl);
+      await _persistProfilesAndCredentials(profiles, loadAllCredentials());
+    });
+  }
+
+  Future<void> _updateServerFingerprint(String serverId, String fingerprint) {
+    return _storageWrites.run(() async {
+      final profiles = List<MangaServerProfile>.of(loadProfiles());
+      final idx = profiles.indexWhere((p) => p.id == serverId);
+      if (idx < 0) return;
+      profiles[idx] = profiles[idx].copyWith(serverFingerprint: fingerprint);
       await _persistProfilesAndCredentials(profiles, loadAllCredentials());
     });
   }

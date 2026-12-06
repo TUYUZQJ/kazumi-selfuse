@@ -80,6 +80,8 @@ class _ScaffoldMenu extends State<ScaffoldMenu> with RouteAware {
       GStorage.tryGetSetting(SettingsKeys.navigationSwipe);
   PageController? _pageController;
   int? _animatingTargetIndex;
+  bool _pendingPageSync = false;
+  final Set<String> _mountedSwipeTabIds = <String>{};
   StreamSubscription<void>? _navSettingsSub;
   DateTime? _lastExitPromptAt;
 
@@ -94,16 +96,75 @@ class _ScaffoldMenu extends State<ScaffoldMenu> with RouteAware {
     return _pageController ??= PageController(initialPage: safeIndex);
   }
 
+  void _disposePageControllerDeferred(PageController? controller) {
+    if (controller == null) {
+      return;
+    }
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      controller.dispose();
+    });
+  }
+
+  void _reconcilePageSelection() {
+    if (!mounted || !_useSwipePages) {
+      return;
+    }
+    final activeController = _pageController;
+    if (activeController == null ||
+        activeController.positions.length != 1 ||
+        !activeController.position.hasPixels) {
+      return;
+    }
+    final page = activeController.page;
+    if (page == null) {
+      return;
+    }
+    final settledIndex = page.round().clamp(0, _activeMenu.menuList.length - 1);
+    final settledPath = _activeMenu.fullPathForIndex(settledIndex);
+    if (settledIndex != _selectedIndex || _currentLocation != settledPath) {
+      setState(() {
+        _selectedIndex = settledIndex;
+        _currentLocation = settledPath;
+      });
+    }
+  }
+
   void _scheduleSyncPageController() {
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!mounted || !_useSwipePages) {
+        _pendingPageSync = false;
         return;
       }
+      var didJump = false;
       final activeController = _pageController;
       if (activeController != null && activeController.positions.length == 1) {
         final target = _selectedIndex.clamp(0, _activeMenu.menuList.length - 1);
-        if (activeController.page?.round() != target) {
+        final currentPage = activeController.page;
+        final needsJump =
+            currentPage == null ||
+            (currentPage - target).abs() > 1e-4 ||
+            activeController.position.isScrollingNotifier.value;
+        if (needsJump) {
           activeController.jumpToPage(target);
+          didJump = true;
+        }
+      }
+      if (_pendingPageSync) {
+        if (didJump) {
+          // 等待 jumpToPage 触发下一帧布局回收旧索引占位后，再解除同步锁，
+          // 防止旧索引上的未访问重页面在回收前被 build 实例化。
+          WidgetsBinding.instance.addPostFrameCallback((_) {
+            if (!mounted || !_pendingPageSync) {
+              return;
+            }
+            setState(() {
+              _pendingPageSync = false;
+            });
+          });
+        } else {
+          setState(() {
+            _pendingPageSync = false;
+          });
         }
       }
     });
@@ -131,9 +192,12 @@ class _ScaffoldMenu extends State<ScaffoldMenu> with RouteAware {
       if (_useSwipePages) {
         _ensurePageController();
       } else {
-        _pageController?.dispose();
+        final oldController = _pageController;
         _pageController = null;
         _animatingTargetIndex = null;
+        _pendingPageSync = false;
+        _mountedSwipeTabIds.clear();
+        _disposePageControllerDeferred(oldController);
       }
     }
     if (oldWidget.location != widget.location) {
@@ -206,11 +270,18 @@ class _ScaffoldMenu extends State<ScaffoldMenu> with RouteAware {
         : nextMenu.fullPathForIndex(0);
 
     _animatingTargetIndex = null;
+    PageController? controllerToDispose;
     if (wasUsingSwipe && !willUseSwipe) {
-      _pageController?.dispose();
+      controllerToDispose = _pageController;
       _pageController = null;
+      _pendingPageSync = false;
+      _mountedSwipeTabIds.clear();
     } else if (!wasUsingSwipe && willUseSwipe) {
       _pageController = PageController(initialPage: targetIndex);
+      _pendingPageSync = false;
+    } else if (wasUsingSwipe && willUseSwipe) {
+      // 标签增删/重排时延后一帧跳转 PageController，期间避免在旧偏移位误建未访问的重页面。
+      _pendingPageSync = true;
     }
 
     setState(() {
@@ -219,6 +290,7 @@ class _ScaffoldMenu extends State<ScaffoldMenu> with RouteAware {
       _selectedIndex = targetIndex;
       _currentLocation = targetPath;
     });
+    _disposePageControllerDeferred(controllerToDispose);
 
     if (willUseSwipe) {
       // 延后到下一帧同步 PageController，确保 PageView 已按新的 childCount 与
@@ -230,7 +302,7 @@ class _ScaffoldMenu extends State<ScaffoldMenu> with RouteAware {
         if (!mounted || _useSwipePages) {
           return;
         }
-        _outletKey.currentState?.navigate(targetPath);
+        _outletKey.currentState?.navigate(_currentLocation);
       });
     }
   }
@@ -301,8 +373,15 @@ class _ScaffoldMenu extends State<ScaffoldMenu> with RouteAware {
                   curve: Curves.easeOutCubic,
                 )
                 .whenComplete(() {
+                  if (!mounted) {
+                    return;
+                  }
                   if (_animatingTargetIndex == index) {
                     _animatingTargetIndex = null;
+                    if (controller.positions.length == 1 &&
+                        !controller.position.isScrollingNotifier.value) {
+                      _reconcilePageSelection();
+                    }
                   }
                 }),
           );
@@ -411,9 +490,13 @@ class _ScaffoldMenu extends State<ScaffoldMenu> with RouteAware {
     );
   }
 
-  Widget _outlet(BuildContext context, {BorderRadius? borderRadius}) {
+  Widget _outlet(
+    BuildContext context, {
+    BorderRadius? borderRadius,
+    bool allowSwipeGesture = true,
+  }) {
     final Widget child = _useSwipePages
-        ? _buildSwipeViewport(context)
+        ? _buildSwipeViewport(context, allowSwipeGesture: allowSwipeGesture)
         : NotificationListener<NavigationNotification>(
             // A non-poppable outlet must not override the shell's PopScope state.
             onNotification: (notification) => !notification.canHandlePop,
@@ -431,46 +514,77 @@ class _ScaffoldMenu extends State<ScaffoldMenu> with RouteAware {
     );
   }
 
-  Widget _buildSwipeViewport(BuildContext context) {
+  Widget _buildSwipeViewport(
+    BuildContext context, {
+    required bool allowSwipeGesture,
+  }) {
     final controller = _ensurePageController();
     final items = _activeMenu.menuList;
     final safeIndex = _selectedIndex.clamp(0, items.length - 1);
     final pageBuilder = widget.tabPageBuilder!;
+
+    final pageView = NotificationListener<ScrollEndNotification>(
+      onNotification: (notification) {
+        if (notification.depth == 0) {
+          _animatingTargetIndex = null;
+          _reconcilePageSelection();
+        }
+        return false;
+      },
+      child: PageView.custom(
+        controller: controller,
+        physics: allowSwipeGesture
+            ? const ClampingScrollPhysics()
+            : const NeverScrollableScrollPhysics(),
+        onPageChanged: _onSwipePageChanged,
+        childrenDelegate: SliverChildBuilderDelegate(
+          (context, index) {
+            final item = items[index];
+            final isActiveTab = index == safeIndex;
+            if (_pendingPageSync &&
+                !isActiveTab &&
+                !_mountedSwipeTabIds.contains(item.id)) {
+              return SizedBox.shrink(
+                key: ValueKey<String>('nav-tab-placeholder-${item.id}'),
+              );
+            }
+            _mountedSwipeTabIds.add(item.id);
+            return _KeepAliveTabPage(
+              key: ValueKey<String>('nav-tab-page-${item.id}'),
+              isCovered: _isCovered || !isActiveTab,
+              isActiveTab: isActiveTab,
+              child: pageBuilder(context, item),
+            );
+          },
+          childCount: items.length,
+          findChildIndexCallback: (key) {
+            if (key is ValueKey<String>) {
+              if (key.value.startsWith('nav-tab-page-')) {
+                final id = key.value.substring('nav-tab-page-'.length);
+                final idx = items.indexWhere((item) => item.id == id);
+                return idx >= 0 ? idx : null;
+              }
+              if (key.value.startsWith('nav-tab-placeholder-')) {
+                final id = key.value.substring('nav-tab-placeholder-'.length);
+                final idx = items.indexWhere((item) => item.id == id);
+                return idx >= 0 ? idx : null;
+              }
+            }
+            return null;
+          },
+        ),
+      ),
+    );
 
     return KeyedSubtree(
       key: _swipeViewportKey,
       child: TabSwipeHost(
         controller: controller,
         pageCount: items.length,
+        enabled: allowSwipeGesture,
         // 采用 ClampingScrollPhysics：首尾页不循环越界，与内层横向 Scrollable
         // 通过 GestureArena 协作（内层优先），全屏内层 TabBarView 仅在首尾边界交接。
-        child: PageView.custom(
-          controller: controller,
-          physics: const ClampingScrollPhysics(),
-          onPageChanged: _onSwipePageChanged,
-          childrenDelegate: SliverChildBuilderDelegate(
-            (context, index) {
-              final item = items[index];
-              final isActiveTab = index == safeIndex;
-              return _KeepAliveTabPage(
-                key: ValueKey<String>('nav-tab-page-${item.id}'),
-                isCovered: _isCovered || !isActiveTab,
-                isActiveTab: isActiveTab,
-                child: pageBuilder(context, item),
-              );
-            },
-            childCount: items.length,
-            findChildIndexCallback: (key) {
-              if (key is ValueKey<String> &&
-                  key.value.startsWith('nav-tab-page-')) {
-                final id = key.value.substring('nav-tab-page-'.length);
-                final idx = items.indexWhere((item) => item.id == id);
-                return idx >= 0 ? idx : null;
-              }
-              return null;
-            },
-          ),
-        ),
+        child: pageView,
       ),
     );
   }
@@ -784,7 +898,7 @@ class _ScaffoldMenu extends State<ScaffoldMenu> with RouteAware {
               child: MediaQuery.removePadding(
                 context: context,
                 removeLeft: true,
-                child: _outlet(context),
+                child: _outlet(context, allowSwipeGesture: false),
               ),
             ),
           ],
@@ -873,7 +987,11 @@ class _ScaffoldMenu extends State<ScaffoldMenu> with RouteAware {
             child: MediaQuery.removePadding(
               context: context,
               removeLeft: true,
-              child: _outlet(context, borderRadius: borderRadius),
+              child: _outlet(
+                context,
+                borderRadius: borderRadius,
+                allowSwipeGesture: false,
+              ),
             ),
           ),
         ],

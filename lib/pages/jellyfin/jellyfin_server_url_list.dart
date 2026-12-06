@@ -758,6 +758,13 @@ class _ProbeResultPill extends StatelessWidget {
           backgroundColor: colors.errorContainer,
           foregroundColor: colors.onErrorContainer,
         );
+      case JellyfinEndpointStatus.identityMismatch:
+        return _StatusPill(
+          label: '身份不匹配',
+          icon: Icons.gpp_maybe_outlined,
+          backgroundColor: colors.errorContainer,
+          foregroundColor: colors.onErrorContainer,
+        );
       case JellyfinEndpointStatus.invalidUrl:
       case JellyfinEndpointStatus.unknownError:
         final label = result.reason.trim().isNotEmpty

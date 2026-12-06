@@ -7,9 +7,11 @@ import 'package:dio/dio.dart';
 import 'package:kazumi/services/network/service_host.dart';
 import 'package:kazumi/services/update/update_http_client.dart';
 import 'package:kazumi/services/update/update_manifest.dart';
+import 'package:kazumi/utils/version.dart';
 
 const String defaultUpdateManifestFileName = 'update.json';
 const Duration defaultUpdateProbeTimeout = Duration(seconds: 3);
+const int defaultMaxReachableUpdateSources = 3;
 const int _maxManifestResponseBytes = 512 * 1024;
 
 final RegExp _invalidSourceUrlChars = RegExp(r'[\s\x00-\x1F\x7F]');
@@ -509,18 +511,47 @@ class UpdateSourceProber {
     );
   }
 
-  /// Probes candidate update sources.
+  /// 比较两个可达更新源的结果，返回版本更高的那一个；
+  /// 版本完全相同时保留先出现的更高优先级源（例如局域网/自建优先于公网/GitHub）。
+  static UpdateSourceProbeResult? _pickBetterReachableResult(
+    UpdateSourceProbeResult? currentBest,
+    UpdateSourceProbeResult candidate,
+  ) {
+    if (!candidate.isReachable || candidate.manifest == null) {
+      return currentBest;
+    }
+    if (currentBest == null || currentBest.manifest == null) {
+      return candidate;
+    }
+    final bestManifest = currentBest.manifest!;
+    final candManifest = candidate.manifest!;
+    if (candManifest.buildNumber != bestManifest.buildNumber) {
+      return candManifest.buildNumber > bestManifest.buildNumber
+          ? candidate
+          : currentBest;
+    }
+    final versionCompare =
+        candManifest.appVersion.compareTo(bestManifest.appVersion);
+    if (versionCompare > 0) {
+      return candidate;
+    }
+    // 同等版本时保持原有优先级语义（先出现的源胜出）。
+    return currentBest;
+  }
+
+  /// 探测候选更新源并选出版本最高的可达清单。
   ///
-  /// When [probeAll] is `false` (default), probes strictly in priority order
-  /// (`0, 1, 2, ...`) and stops immediately on the first reachable source
-  /// without contacting subsequent sources.
-  ///
-  /// When [probeAll] is `true`, probes all candidates concurrently and selects
-  /// the first reachable result according to priority order.
+  /// - `probeAll == false`（默认）：按优先级顺序依次探测，命中有效清单后继续核对后续源
+  ///   （最多核对 [maxReachableSources] 个有效可达源，默认 3 个），取 `buildNumber` 最大者；
+  ///   若提供了 [currentVersion] 且已核对的源均不高于当前版本，则继续核对剩余源，确保「全部源都无更新才判定已是最新」。
+  ///   仅当版本相同时按原有优先级（局域网/自建优先）取先命中的源，避免较旧但可达的源屏蔽新版。
+  /// - `probeAll == true`：并发探测全部候选源，在所有有效结果中同样按「最大版本优先、同版本按优先级」选出最佳源。
   Future<UpdateSourceProbeReport> probeSources(
     Iterable<String> rawSources, {
     Duration timeout = defaultUpdateProbeTimeout,
     bool probeAll = false,
+    int maxReachableSources = defaultMaxReachableUpdateSources,
+    AppVersion? currentVersion,
     CancelToken? cancelToken,
   }) async {
     final candidates = normalizeUpdateSourceUrls(rawSources, keepInvalid: true);
@@ -543,10 +574,7 @@ class UpdateSourceProber {
       );
       UpdateSourceProbeResult? selected;
       for (final result in results) {
-        if (result.isReachable) {
-          selected = result;
-          break;
-        }
+        selected = _pickBetterReachableResult(selected, result);
       }
       return UpdateSourceProbeReport(
         results: List<UpdateSourceProbeResult>.unmodifiable(results),
@@ -555,6 +583,8 @@ class UpdateSourceProber {
     }
 
     final results = <UpdateSourceProbeResult>[];
+    UpdateSourceProbeResult? bestReachable;
+    var reachableCount = 0;
     for (final candidate in candidates) {
       if (cancelToken?.isCancelled == true) {
         break;
@@ -566,16 +596,22 @@ class UpdateSourceProber {
       );
       results.add(result);
       if (result.isReachable) {
-        return UpdateSourceProbeReport(
-          results: List<UpdateSourceProbeResult>.unmodifiable(results),
-          selectedResult: result,
-        );
+        reachableCount++;
+        bestReachable = _pickBetterReachableResult(bestReachable, result);
+        if (maxReachableSources > 0 && reachableCount >= maxReachableSources) {
+          final hasNewerUpdate =
+              currentVersion == null ||
+              (bestReachable?.manifest?.isNewerThan(currentVersion) ?? false);
+          if (hasNewerUpdate) {
+            break;
+          }
+        }
       }
     }
 
     return UpdateSourceProbeReport(
       results: List<UpdateSourceProbeResult>.unmodifiable(results),
-      selectedResult: null,
+      selectedResult: bestReachable,
     );
   }
 

@@ -16,6 +16,7 @@ import 'package:kazumi/pages/my/my_controller.dart';
 import 'package:kazumi/plugins/plugins.dart';
 import 'package:kazumi/plugins/plugins_controller.dart';
 import 'package:kazumi/repositories/danmaku_shield_repository.dart';
+import 'package:kazumi/request/apis/danmaku_api.dart';
 import 'package:kazumi/request/config/api_endpoints.dart';
 import 'package:kazumi/request/core/json_decode_pool.dart';
 import 'package:kazumi/services/backup/backup_crypto.dart';
@@ -23,9 +24,12 @@ import 'package:kazumi/services/backup/backup_models.dart';
 import 'package:kazumi/services/jellyfin/jellyfin_service.dart';
 import 'package:kazumi/services/logging/logger.dart';
 import 'package:kazumi/services/network/proxy_manager.dart';
+import 'package:kazumi/services/network/service_host.dart';
+import 'package:kazumi/services/network/service_host_migration.dart';
 import 'package:kazumi/services/storage/history_storage_coordinator.dart';
 import 'package:kazumi/services/storage/storage.dart';
 import 'package:kazumi/services/sync/webdav.dart';
+import 'package:kazumi/services/update/auto_updater.dart';
 import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
 
@@ -1298,8 +1302,26 @@ class BackupService {
     for (final entry in parsed.values.entries) {
       if (entry.value == null) {
         await GStorage.deleteRawSettingByName(entry.key);
+      } else if (mode == BackupRestoreMode.merge &&
+          entry.key == SettingsKeys.serviceHosts.name &&
+          entry.value is String) {
+        final mergedJson = _mergeServiceHostsJson(
+          existingRaw: GStorage.tryGetSetting(SettingsKeys.serviceHosts),
+          incomingRaw: entry.value as String,
+        );
+        await GStorage.putRawSettingByName(entry.key, mergedJson);
       } else {
         await GStorage.putRawSettingByName(entry.key, entry.value);
+      }
+    }
+
+    // 若恢复的是 2.9.7 之前的旧备份（不含 serviceHosts 键）且当前主机表为空，
+    // 重置迁移标记，以便 _refreshLiveState 从恢复的服务 URL 自动提取共享主机。
+    if (!parsed.values.containsKey(SettingsKeys.serviceHosts.name)) {
+      final currentRawHosts =
+          GStorage.tryGetSetting(SettingsKeys.serviceHosts).trim();
+      if (currentRawHosts.isEmpty || currentRawHosts == '[]') {
+        await GStorage.putSetting(SettingsKeys.serviceHostsMigrated, false);
       }
     }
 
@@ -1347,7 +1369,18 @@ class BackupService {
     required bool clearMissingKeys,
   }) async {
     var writtenCount = 0;
+    final dandanIdKey = SettingsKeys.dandanAppId.name;
+    final dandanSecretKey = SettingsKeys.dandanAppSecret.name;
+    final dandanId = (decryptedSecrets[dandanIdKey] ?? '').trim();
+    final dandanSecret = (decryptedSecrets[dandanSecretKey] ?? '').trim();
+    final hasCompleteDandanPair = dandanId.isNotEmpty && dandanSecret.isNotEmpty;
+
     for (final keyName in BackupSchema.sensitiveSettingKeys) {
+      if (!clearMissingKeys &&
+          (keyName == dandanIdKey || keyName == dandanSecretKey)) {
+        // 弹弹play AppId / AppSecret 必须成对恢复，避免残缺备份覆盖半边破坏现有本地凭据。
+        continue;
+      }
       final value = decryptedSecrets[keyName];
       if (value != null && value.isNotEmpty) {
         await GStorage.putRawSettingByName(keyName, value);
@@ -1356,8 +1389,61 @@ class BackupService {
         await GStorage.deleteRawSettingByName(keyName);
       }
     }
+    if (!clearMissingKeys && hasCompleteDandanPair) {
+      await GStorage.putRawSettingByName(dandanIdKey, dandanId);
+      await GStorage.putRawSettingByName(dandanSecretKey, dandanSecret);
+      writtenCount += 2;
+    }
     await GStorage.flushSettings();
     return writtenCount;
+  }
+
+  String _mergeServiceHostsJson({
+    required String existingRaw,
+    required String incomingRaw,
+  }) {
+    List<ServiceHost> decode(String raw) {
+      final trimmed = raw.trim();
+      if (trimmed.isEmpty || trimmed == '[]') {
+        return const [];
+      }
+      try {
+        final decoded = jsonDecode(trimmed);
+        if (decoded is! List) return const [];
+        return decoded
+            .map(ServiceHost.fromJson)
+            .whereType<ServiceHost>()
+            .toList(growable: false);
+      } catch (_) {
+        return const [];
+      }
+    }
+
+    final incoming = decode(incomingRaw);
+    final existing = decode(existingRaw);
+    final merged = <ServiceHost>[];
+    final seenHosts = <String>{};
+    final seenIds = <String>{};
+    for (final item in [...incoming, ...existing]) {
+      final normalized = normalizeServiceHost(item.host);
+      if (normalized.isEmpty || !seenHosts.add(normalized)) {
+        continue;
+      }
+      var id = item.id.trim();
+      if (id.isEmpty || !seenIds.add(id)) {
+        var suffix = 2;
+        final baseId = id.isEmpty ? 'host_$normalized' : id;
+        while (!seenIds.add('${baseId}_$suffix')) {
+          suffix++;
+        }
+        id = '${baseId}_$suffix';
+      }
+      merged.add(item.copyWith(id: id, host: normalized));
+    }
+    final sorted = sortServiceHosts(merged);
+    return jsonEncode(
+      sorted.map((item) => item.toJson()).toList(growable: false),
+    );
   }
 
   Future<({int playbackMemory, int danmakuSourceMemory})>
@@ -1629,6 +1715,21 @@ class BackupService {
     _collectController.loadCollectibles();
     _historyController.init();
     await _myController.loadShieldList();
+    ServiceHostRegistry.instance.reloadFromStorage(notify: true);
+    if (GStorage.isSettingReady &&
+        !GStorage.tryGetSetting(SettingsKeys.serviceHostsMigrated) &&
+        ServiceHostRegistry.instance.isEmpty) {
+      try {
+        await migrateServiceHostsIfNeeded();
+      } catch (e) {
+        KazumiLogger().w(
+          'BackupService: skipped post-restore service host migration',
+          error: e,
+        );
+      }
+    }
+    DanmakuApi.invalidateProbeCache();
+    AutoUpdater().invalidateProbeCache();
     _jellyfinService.reloadFromStorage();
     _webDav.initialized = false;
     try {

@@ -14,7 +14,6 @@ import 'package:kazumi/services/manga_server/manga_server_exception.dart';
 import 'package:kazumi/services/manga_server/manga_server_network_utils.dart';
 import 'package:kazumi/services/manga_server/manga_server_probe.dart';
 import 'package:kazumi/services/manga_server/manga_server_service.dart';
-import 'package:kazumi/services/network/service_host.dart';
 
 enum _EditorAction { probing, testing, saving, deleting }
 
@@ -90,15 +89,9 @@ class _MangaServerEditorPageState extends State<MangaServerEditorPage> {
     if (_urlEntries.isEmpty) {
       _urlEntries.add(MangaServerUrlEntry());
     }
-    ServiceHostRegistry.instance.addListener(_onServiceHostsChanged);
-    if (!identical(
-      widget.mangaServerService.hostRegistry,
-      ServiceHostRegistry.instance,
-    )) {
-      widget.mangaServerService.hostRegistry.addListener(
-        _onServiceHostsChanged,
-      );
-    }
+    widget.mangaServerService.hostRegistry.addListener(
+      _onServiceHostsChanged,
+    );
   }
 
   @override
@@ -108,22 +101,12 @@ class _MangaServerEditorPageState extends State<MangaServerEditorPage> {
       oldWidget.mangaServerService.hostRegistry,
       widget.mangaServerService.hostRegistry,
     )) {
-      if (!identical(
-        oldWidget.mangaServerService.hostRegistry,
-        ServiceHostRegistry.instance,
-      )) {
-        oldWidget.mangaServerService.hostRegistry.removeListener(
-          _onServiceHostsChanged,
-        );
-      }
-      if (!identical(
-        widget.mangaServerService.hostRegistry,
-        ServiceHostRegistry.instance,
-      )) {
-        widget.mangaServerService.hostRegistry.addListener(
-          _onServiceHostsChanged,
-        );
-      }
+      oldWidget.mangaServerService.hostRegistry.removeListener(
+        _onServiceHostsChanged,
+      );
+      widget.mangaServerService.hostRegistry.addListener(
+        _onServiceHostsChanged,
+      );
     }
   }
 
@@ -131,6 +114,7 @@ class _MangaServerEditorPageState extends State<MangaServerEditorPage> {
     if (mounted) {
       setState(() {
         _previewActiveUrl = null;
+        _hasPreviewActiveOverride = false;
         _localProbeResults = const <String, MangaServerEndpointProbeResult>{};
       });
     }
@@ -138,15 +122,9 @@ class _MangaServerEditorPageState extends State<MangaServerEditorPage> {
 
   @override
   void dispose() {
-    ServiceHostRegistry.instance.removeListener(_onServiceHostsChanged);
-    if (!identical(
-      widget.mangaServerService.hostRegistry,
-      ServiceHostRegistry.instance,
-    )) {
-      widget.mangaServerService.hostRegistry.removeListener(
-        _onServiceHostsChanged,
-      );
-    }
+    widget.mangaServerService.hostRegistry.removeListener(
+      _onServiceHostsChanged,
+    );
     for (final entry in _urlEntries) {
       entry.dispose();
     }

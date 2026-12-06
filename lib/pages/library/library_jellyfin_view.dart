@@ -1554,7 +1554,7 @@ class _ConfigSignature {
     return _ConfigSignature(
       isConfigured: config.isConfigured,
       serverUrls: List<String>.unmodifiable(
-        config.candidateServerUrls.map((url) {
+        config.allCandidateServerUrls.map((url) {
           var trimmed = url.trim();
           while (trimmed.endsWith('/')) {
             trimmed = trimmed.substring(0, trimmed.length - 1);

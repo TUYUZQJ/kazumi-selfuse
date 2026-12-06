@@ -735,6 +735,22 @@ class _ProbeResultPill extends StatelessWidget {
           backgroundColor: colors.errorContainer,
           foregroundColor: colors.onErrorContainer,
         );
+      case MangaServerEndpointStatus.identityMismatch:
+        return _StatusPill(
+          label: '身份不匹配',
+          icon: Icons.gpp_maybe_outlined,
+          backgroundColor: colors.errorContainer,
+          foregroundColor: colors.onErrorContainer,
+        );
+      case MangaServerEndpointStatus.confirmationRequired:
+        return _StatusPill(
+          label: '需确认派生地址',
+          icon: Icons.verified_user_outlined,
+          backgroundColor:
+              isDark ? const Color(0xFF452C0A) : const Color(0xFFFEF3C7),
+          foregroundColor:
+              isDark ? const Color(0xFFFCD34D) : const Color(0xFF92400E),
+        );
       case MangaServerEndpointStatus.invalidUrl:
       case MangaServerEndpointStatus.unknownError:
         final label = result.reason.trim().isNotEmpty

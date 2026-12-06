@@ -29,7 +29,15 @@ List<ServiceHost> extractServiceHostsFromUrls({
   final rawHosts = <({String host, ServiceHostType type})>[];
 
   for (final rawUrl in allUrls) {
-    final normalized = normalizeServiceHost(rawUrl);
+    final trimmed = rawUrl.trim();
+    if (trimmed.isEmpty) {
+      continue;
+    }
+    // 过滤损坏 JSON 残留的非 URL 脏字符串，避免把无效片段迁移进共享主机表
+    if (ServiceEndpointSpec.extractFromUrl(trimmed) == null) {
+      continue;
+    }
+    final normalized = normalizeServiceHost(trimmed);
     if (normalized.isEmpty || !seenHosts.add(normalized)) {
       continue;
     }

@@ -2,6 +2,7 @@ import 'dart:io';
 import 'dart:typed_data';
 
 import 'package:kazumi/request/core/network_config.dart';
+import 'package:kazumi/services/network/service_host.dart';
 import 'package:kazumi/services/network/system_proxy_service.dart';
 import 'package:kazumi/services/storage/storage.dart';
 
@@ -51,7 +52,9 @@ bool isUpdatePrivateOrLoopbackHost(String host) {
   return false;
 }
 
-bool shouldBypassUpdateProxy(Uri uri) => isUpdatePrivateOrLoopbackHost(uri.host);
+bool shouldBypassUpdateProxy(Uri uri) =>
+    isUpdatePrivateOrLoopbackHost(uri.host) ||
+    ServiceHostRegistry.instance.isManagedNonPublicHost(uri.host);
 
 HttpClient createUpdateHttpClient(
   Uri targetUri, {

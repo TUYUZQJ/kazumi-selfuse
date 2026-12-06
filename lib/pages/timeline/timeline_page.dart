@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:flutter_mobx/flutter_mobx.dart';
 import 'package:flutter_modular/flutter_modular.dart';
@@ -37,15 +39,31 @@ class TimelinePage extends StatefulWidget {
 
 class _TimelinePageState extends State<TimelinePage> {
   TimelineController get _controller => widget.controller;
-  late final bool _showRating;
+  late bool _showRating;
+  StreamSubscription<void>? _settingsSub;
 
   @override
   void initState() {
     super.initState();
-    _showRating = GStorage.getSetting(SettingsKeys.showRating);
+    _showRating = GStorage.tryGetSetting(SettingsKeys.showRating);
+    _settingsSub = GStorage.tryWatchSettings(const [
+      SettingsKeys.showRating,
+    ]).listen((_) {
+      if (!mounted) return;
+      final next = GStorage.tryGetSetting(SettingsKeys.showRating);
+      if (next != _showRating) {
+        setState(() => _showRating = next);
+      }
+    });
     if (_controller.bangumiCalendar.isEmpty) {
       _controller.loadSeason(_controller.selectedDate);
     }
+  }
+
+  @override
+  void dispose() {
+    _settingsSub?.cancel();
+    super.dispose();
   }
 
   String _seasonLabel(DateTime date) {

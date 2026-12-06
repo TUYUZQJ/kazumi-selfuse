@@ -58,32 +58,50 @@ void main() {
   });
 
   group('buildDanmakuRequestHeaders', () {
-    test('自建服务不带签名头', () {
-      final headers = buildDanmakuRequestHeaders(
+    test('自建服务不带签名头，有 token 时通过请求头传递', () {
+      final headersNoToken = buildDanmakuRequestHeaders(
         base: 'http://192.168.1.10:9321',
         appId: 'should-not-be-used',
         appSecret: 'should-not-be-used',
         path: '/api/v2/bangumi/1',
         timestamp: 1700000000,
       );
-      expect(headers.containsKey('X-AppId'), isFalse);
-      expect(headers.containsKey('X-Signature'), isFalse);
-      expect(headers.containsKey('X-Timestamp'), isFalse);
-      expect(headers['user-agent'], isNotNull);
+      expect(headersNoToken.containsKey('X-AppId'), isFalse);
+      expect(headersNoToken.containsKey('X-Signature'), isFalse);
+      expect(headersNoToken.containsKey('X-Timestamp'), isFalse);
+      expect(headersNoToken.containsKey('Authorization'), isFalse);
+      expect(headersNoToken.containsKey('X-Token'), isFalse);
+      expect(headersNoToken['user-agent'], isNotNull);
+
+      final headersWithToken = buildDanmakuRequestHeaders(
+        base: 'http://192.168.1.10:9321',
+        appId: 'should-not-be-used',
+        appSecret: 'should-not-be-used',
+        path: '/api/v2/bangumi/1',
+        token: 'my-self-token',
+        timestamp: 1700000000,
+      );
+      expect(headersWithToken.containsKey('X-AppId'), isFalse);
+      expect(headersWithToken.containsKey('X-Signature'), isFalse);
+      expect(headersWithToken['Authorization'], 'Bearer my-self-token');
+      expect(headersWithToken['X-Token'], 'my-self-token');
     });
 
-    test('官方服务带完整签名头', () {
+    test('官方服务带完整签名头且不泄漏自建 token', () {
       final headers = buildDanmakuRequestHeaders(
         base: officialDanmakuApiServer,
         appId: 'appid-123',
         appSecret: 'secret-456',
         path: '/api/v2/bangumi/1',
+        token: 'self-hosted-token-must-not-leak',
         timestamp: 1700000000,
       );
       expect(headers['X-AppId'], 'appid-123');
       expect(headers['X-Timestamp'], 1700000000);
       expect(headers['X-Auth'], 1);
       expect((headers['X-Signature'] as String).isNotEmpty, isTrue);
+      expect(headers.containsKey('Authorization'), isFalse);
+      expect(headers.containsKey('X-Token'), isFalse);
     });
   });
 

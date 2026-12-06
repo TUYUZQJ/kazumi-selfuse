@@ -357,7 +357,7 @@ class _DerivedSourceUrlRow extends StatelessWidget {
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     final colors = theme.colorScheme;
-    final hostType = classifyServiceHost(url);
+    final hostType = ServiceHostRegistry.instance.effectiveTypeForHost(url);
 
     return Container(
       padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),

@@ -182,3 +182,40 @@ $env:HTTPS_PROXY='http://127.0.0.1:7890'   # 需要外网时
 5. **不许碰**：`pubspec.yaml` 版本号、`release.ps1`、`.github/`、发布产物
 6. **报告格式**：根因（贴关键代码行）→ 改了什么+为什么 → analyze/test 输出 → 行为变化一句话
 7. **发现是别人的改动造成的回归**，直接指出，不要悄悄绕过
+
+---
+
+## 十、可用的外部子代理（按需调用）
+
+主代理（统筹调度）除了自己的 subagent，还可以调用本机这两个 CLI 作为**独立视角**的子代理。
+两者都要设代理环境变量，且都通过 **stdin** 传任务书（长中文文本不要直接当命令行参数）。
+
+### 10.1 Codex CLI（OpenAI Codex，独立模型视角）
+
+```powershell
+$env:HTTPS_PROXY='http://127.0.0.1:7890'; $env:HTTP_PROXY='http://127.0.0.1:7890'
+Get-Content '<TOOLS>\codex_brief_<主题>.md' -Raw |
+  codex exec --sandbox danger-full-access --skip-git-repo-check -
+```
+
+- 适合：**独立第三方审查**、找 bug、交叉验证（不同模型能发现主代理的盲区）
+- 注意：它有自己的安全边界，涉及"提取/复用他人密钥"这类要求会被拒绝，brief 要写清楚边界
+- 配额有限，只在难任务上用
+
+### 10.2 DSH（本机 Harness，具备文件/命令/子代理能力）
+
+```powershell
+# 一般通过会话消息调度，不适合在构建脚本里直接调用
+```
+
+### 10.3 网页通道（Gemini / AI Studio）
+
+本机已装 `gemini-web-agent` 技能，前提是 **CDP 端口 9229 上的隔离 Chrome Profile 已登录 Google 账号**。
+若 `web_doctor` 报「额度页/远程开关超时」「aistudio 等待输入框超时」，说明该 Profile 未登录，
+需要人工在那个窗口里登录一次；未登录时**直接回退本地模型**，不要卡在网页通道上重试。
+
+### 10.4 并发与档位
+
+- 并行子代理**上限 10 个**
+- **子代理模型档位不得低于 Neon**
+- 派工 brief 里显式写这两条，否则可能被降级

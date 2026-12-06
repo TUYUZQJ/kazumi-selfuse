@@ -110,12 +110,25 @@ class DanmakuClient {
     CancelToken? cancelToken,
     DandanCredentials? credentialsOverride,
   }) async {
-    final uri = Uri.parse(url);
+    var effectiveUrl = url;
+    var uri = Uri.parse(effectiveUrl);
     // 根据本次实际请求的 URL 判定是否官方服务，避免自建候选全部失败回退官方时漏签或误带自定义 token。
-    final official = isOfficialDanmakuServer(url);
+    final official = isOfficialDanmakuServer(effectiveUrl);
+    if (official && uri.scheme.toLowerCase() == 'http') {
+      final customPort =
+          uri.hasPort && uri.port != 80 && uri.port != 443 ? uri.port : null;
+      uri = Uri(
+        scheme: 'https',
+        host: uri.host,
+        port: customPort,
+        path: uri.path.isEmpty ? null : uri.path,
+        query: uri.hasQuery ? uri.query : null,
+      );
+      effectiveUrl = uri.toString();
+    }
 
     if (!official) {
-      // 自建服务（如 danmu_api）：不签名，按需带 token。
+      // 自建服务（如 danmu_api）：不签名，自建 token 通过请求头传递，绝不拼进 URL query。
       final token = resolveDanmakuApiToken();
       final requestHeaders = <String, dynamic>{
         ...buildDanmakuRequestHeaders(
@@ -123,6 +136,7 @@ class DanmakuClient {
           appId: '',
           appSecret: '',
           path: uri.path,
+          token: token,
           userAgent: getRandomUA(),
         ),
         ...headers,
@@ -130,7 +144,7 @@ class DanmakuClient {
       try {
         final response = await _dio.get<dynamic>(
           url,
-          queryParameters: mergeDanmakuTokenQuery(queryParameters, token),
+          queryParameters: queryParameters,
           options: Options(headers: requestHeaders),
           cancelToken: cancelToken,
         );
@@ -144,7 +158,7 @@ class DanmakuClient {
           try {
             final retry = await _dio.get<dynamic>(
               url,
-              queryParameters: mergeDanmakuTokenQuery(queryParameters, token),
+              queryParameters: queryParameters,
               options: Options(headers: requestHeaders),
               cancelToken: cancelToken,
             );
@@ -173,7 +187,7 @@ class DanmakuClient {
 
     try {
       final response = await _dio.get<dynamic>(
-        url,
+        effectiveUrl,
         queryParameters: queryParameters,
         options: Options(headers: requestHeaders),
         cancelToken: cancelToken,
@@ -206,6 +220,12 @@ class DanmakuClient {
       appSecret: trimmedAppSecret,
     );
 
+    final secretsToRedact = <String>[trimmedAppId, trimmedAppSecret];
+    String? sanitizeText(String? value) {
+      if (value == null) return null;
+      return redactSecretsInText(value, secretsToRedact);
+    }
+
     try {
       final response = await _dio.get<dynamic>(
         url,
@@ -213,10 +233,10 @@ class DanmakuClient {
         cancelToken: cancelToken,
       );
       final statusCode = response.statusCode ?? 200;
-      final xErrorHeader = _extractServerErrorMessage(response.headers);
+      final xErrorHeader = sanitizeText(_extractServerErrorMessage(response.headers));
       final data = response.data;
       if (data is Map && data['success'] == false) {
-        final bodyError = _extractBodyErrorMessage(data);
+        final bodyError = sanitizeText(_extractBodyErrorMessage(data));
         return DandanConnectionTestResult(
           success: false,
           statusCode: statusCode,
@@ -234,8 +254,8 @@ class DanmakuClient {
       );
     } on DioException catch (e) {
       final statusCode = e.response?.statusCode;
-      final xErrorHeader = _extractServerErrorMessage(e.response?.headers);
-      final bodyError = _extractBodyErrorMessage(e.response?.data);
+      final xErrorHeader = sanitizeText(_extractServerErrorMessage(e.response?.headers));
+      final bodyError = sanitizeText(_extractBodyErrorMessage(e.response?.data));
       if (statusCode != null) {
         return DandanConnectionTestResult(
           success: false,
@@ -248,10 +268,11 @@ class DanmakuClient {
         );
       }
       final mapped = await NetworkErrorMapper.mapException(e);
+      final safeMessage = redactSecretsInText(mapped.message, secretsToRedact);
       return DandanConnectionTestResult(
         success: false,
-        summary: '连接失败：${mapped.message}',
-        detail: mapped.message,
+        summary: '连接失败：$safeMessage',
+        detail: safeMessage,
       );
     }
   }

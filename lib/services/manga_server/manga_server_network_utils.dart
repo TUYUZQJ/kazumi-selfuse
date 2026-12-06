@@ -8,6 +8,7 @@ import 'package:http/http.dart' as http;
 import 'package:http/io_client.dart';
 import 'package:kazumi/request/core/network_config.dart';
 import 'package:kazumi/services/network/image_file_response.dart';
+import 'package:kazumi/services/network/service_host.dart';
 import 'package:kazumi/services/network/system_proxy_service.dart';
 
 /// Returns true if [host] is a loopback, RFC1918 LAN, Tailscale/CGNAT
@@ -56,7 +57,8 @@ bool isMangaServerPrivateOrLoopbackHost(String host) {
 }
 
 bool shouldBypassMangaServerProxy(Uri uri) =>
-    isMangaServerPrivateOrLoopbackHost(uri.host);
+    isMangaServerPrivateOrLoopbackHost(uri.host) ||
+    ServiceHostRegistry.instance.isManagedNonPublicHost(uri.host);
 
 bool _isPrivateOrLoopbackIPv4(Uint8List bytes) {
   if (bytes.length != 4) return false;

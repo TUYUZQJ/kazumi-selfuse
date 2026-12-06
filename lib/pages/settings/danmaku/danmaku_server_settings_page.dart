@@ -5,9 +5,11 @@ import 'package:kazumi/bean/settings/settings_detail_scaffold.dart';
 import 'package:kazumi/bean/widget/tonal_card.dart';
 import 'package:kazumi/request/apis/danmaku_api.dart';
 import 'package:kazumi/request/core/dio_factory.dart';
+import 'package:kazumi/request/core/dio_logger_interceptor.dart';
 import 'package:kazumi/services/network/service_host.dart';
 import 'package:kazumi/services/storage/settings_keys.dart';
 import 'package:kazumi/services/storage/storage.dart';
+import 'package:kazumi/utils/dandan_credentials.dart';
 import 'package:kazumi/utils/danmaku_server.dart';
 import 'package:kazumi/utils/http_headers.dart';
 
@@ -25,6 +27,7 @@ class DanmakuServerSettingsPage extends StatefulWidget {
 class _DanmakuServerSettingsPageState extends State<DanmakuServerSettingsPage> {
   final _serverController = TextEditingController();
   final _tokenController = TextEditingController();
+  CancelToken? _testCancelToken;
 
   bool _busy = false;
   String? _feedback;
@@ -48,6 +51,11 @@ class _DanmakuServerSettingsPageState extends State<DanmakuServerSettingsPage> {
 
   @override
   void dispose() {
+    final activeToken = _testCancelToken;
+    _testCancelToken = null;
+    if (activeToken != null && !activeToken.isCancelled) {
+      activeToken.cancel('page_disposed');
+    }
     ServiceHostRegistry.instance.removeListener(_onSharedHostsOrInputChanged);
     _serverController.removeListener(_onSharedHostsOrInputChanged);
     _serverController.dispose();
@@ -60,23 +68,35 @@ class _DanmakuServerSettingsPageState extends State<DanmakuServerSettingsPage> {
       _busy = true;
       _feedback = null;
     });
-    final servers = parseDanmakuServerList(_serverController.text);
-    await GStorage.putSetting(
-      SettingsKeys.danmakuApiServer,
-      servers.join('\n'),
-    );
-    await GStorage.putSetting(
-      SettingsKeys.danmakuApiToken,
-      _tokenController.text.trim(),
-    );
-    await GStorage.flushSettings();
-    DanmakuApi.invalidateProbeCache();
-    if (!mounted) return;
-    setState(() {
-      _busy = false;
-      _feedback = '已保存';
-      _feedbackError = false;
-    });
+    try {
+      final servers = parseDanmakuServerList(_serverController.text);
+      await GStorage.putSetting(
+        SettingsKeys.danmakuApiServer,
+        servers.join('\n'),
+      );
+      await GStorage.putSetting(
+        SettingsKeys.danmakuApiToken,
+        _tokenController.text.trim(),
+      );
+      await GStorage.flushSettings();
+      DanmakuApi.invalidateProbeCache();
+      if (!mounted) return;
+      setState(() {
+        _feedback = '已保存';
+        _feedbackError = false;
+      });
+    } catch (e) {
+      if (!mounted) return;
+      final safeErr = redactSecretsInText(e.toString(), [_tokenController.text]);
+      setState(() {
+        _feedback = '保存失败：$safeErr';
+        _feedbackError = true;
+      });
+    } finally {
+      if (mounted) {
+        setState(() => _busy = false);
+      }
+    }
   }
 
   Future<void> _clear() async {
@@ -84,18 +104,30 @@ class _DanmakuServerSettingsPageState extends State<DanmakuServerSettingsPage> {
       _busy = true;
       _feedback = null;
     });
-    await GStorage.putSetting(SettingsKeys.danmakuApiServer, '');
-    await GStorage.putSetting(SettingsKeys.danmakuApiToken, '');
-    await GStorage.flushSettings();
-    DanmakuApi.invalidateProbeCache();
-    _serverController.clear();
-    _tokenController.clear();
-    if (!mounted) return;
-    setState(() {
-      _busy = false;
-      _feedback = '已恢复为官方弹弹play 服务';
-      _feedbackError = false;
-    });
+    try {
+      await GStorage.putSetting(SettingsKeys.danmakuApiServer, '');
+      await GStorage.putSetting(SettingsKeys.danmakuApiToken, '');
+      await GStorage.flushSettings();
+      DanmakuApi.invalidateProbeCache();
+      if (!mounted) return;
+      _serverController.clear();
+      _tokenController.clear();
+      setState(() {
+        _feedback = '已恢复为官方弹弹play 服务';
+        _feedbackError = false;
+      });
+    } catch (e) {
+      if (!mounted) return;
+      final safeErr = redactSecretsInText(e.toString(), [_tokenController.text]);
+      setState(() {
+        _feedback = '恢复官方失败：$safeErr';
+        _feedbackError = true;
+      });
+    } finally {
+      if (mounted) {
+        setState(() => _busy = false);
+      }
+    }
   }
 
   /// 逐个有效候选地址测一遍（含共享服务主机派生出的自建候选），把每个地址的结果单独展示 ——
@@ -120,96 +152,144 @@ class _DanmakuServerSettingsPageState extends State<DanmakuServerSettingsPage> {
     var anyOk = false;
     String? firstWorkingCustomBase;
 
-    for (final base in candidates) {
-      final url = '$base/api/v2/search/episodes';
-      final isDerivedHost =
-          !isOfficialDanmakuServer(base) && !customSet.contains(base);
-      final sourceTag = isDerivedHost ? ' [共享主机]' : '';
-      final sw = Stopwatch()..start();
-      try {
-        final response = await DioFactory.apiDio.get<dynamic>(
-          url,
-          queryParameters: mergeDanmakuTokenQuery(
-            {'anime': '进击的巨人', 'v2': 'true'},
-            token,
-          ),
-          options: Options(
-            headers: buildDanmakuRequestHeaders(
-              base: base,
-              appId: '',
-              appSecret: '',
-              path: '/api/v2/search/episodes',
-              userAgent: getRandomUA(),
-            ),
-            // 单地址 6 秒：多个地址时总体等待不会太久
-            receiveTimeout: const Duration(seconds: 6),
-            connectTimeout: const Duration(seconds: 6),
-          ),
-        );
-        sw.stop();
-        final data = response.data;
-        final animes = (data is Map && data['animes'] is List)
-            ? (data['animes'] as List)
-            : const <dynamic>[];
-        anyOk = true;
-        // 记录首个可用的自定义地址，避免被后续可用地址覆盖，也不把派生候选写回输入框
-        if (firstWorkingCustomBase == null && customSet.contains(base)) {
-          firstWorkingCustomBase = base;
-        }
-        lines.add(animes.isEmpty
-            ? '✅ $base$sourceTag  ${sw.elapsedMilliseconds}ms（服务可达，但没返回番剧，可能没启用采集源）'
-            : '✅ $base$sourceTag  ${sw.elapsedMilliseconds}ms（${animes.length} 部番剧）');
-      } on DioException catch (e) {
-        sw.stop();
-        final code = e.response?.statusCode;
-        final reasons = switch (e.type) {
-          DioExceptionType.connectionTimeout => '连接超时（手机到该地址不通）',
-          DioExceptionType.connectionError => '连不上（不在同一网络 / 端口没开 / 被 VPN 排除）',
-          DioExceptionType.receiveTimeout || DioExceptionType.sendTimeout =>
-            '响应超时（连上了但服务太慢）',
-          DioExceptionType.badResponse => code == 401
-              ? 'HTTP 401（需要 token）'
-              : code == 404
-                  ? 'HTTP 404（地址路径不对）'
-                  : 'HTTP $code',
-          DioExceptionType.badCertificate => '证书错误（自建服务请用 http）',
-          DioExceptionType.cancel => '已取消',
-          DioExceptionType.unknown =>
-            '请求失败 ${e.error ?? ''}（常见原因：该地址被 VPN 的分应用代理排除，或 DNS 解析失败）',
-          DioExceptionType.transformTimeout => '解析超时',
-        };
-        lines.add('❌ $base$sourceTag  ${sw.elapsedMilliseconds}ms  $reasons');
-      } catch (e) {
-        sw.stop();
-        lines.add('❌ $base$sourceTag  ${sw.elapsedMilliseconds}ms  $e');
-      }
+    final prevCancel = _testCancelToken;
+    if (prevCancel != null && !prevCancel.isCancelled) {
+      prevCancel.cancel('superseded');
     }
+    final cancelToken = CancelToken();
+    _testCancelToken = cancelToken;
 
-    if (!mounted) return;
-    setState(() {
-      _busy = false;
-      _feedbackError = !anyOk;
-      _feedback = lines.join('\n');
-    });
-    if (anyOk) {
-      // 有可用的地址就自动保存，不需要用户再点一次；
-      // 仅置顶首个可用的自定义地址，避免把共享主机派生候选污染写回输入框。
-      if (customUrls.isNotEmpty) {
-        final saved = List<String>.of(customUrls);
-        if (firstWorkingCustomBase != null) {
-          saved.remove(firstWorkingCustomBase);
-          saved.insert(0, firstWorkingCustomBase);
+    try {
+      for (final base in candidates) {
+        if (cancelToken.isCancelled || !mounted) {
+          return;
         }
-        _serverController.text = saved.join('\n');
+        final official = isOfficialDanmakuServer(base);
+        final isDerivedHost = !official && !customSet.contains(base);
+        final sourceTag = isDerivedHost ? ' [共享主机]' : '';
+
+        final safeBase = redactSecretsInText(
+          DioLoggerInterceptor.redactUri(Uri.tryParse(base) ?? Uri(path: base)),
+          <String>[token],
+        );
+        String appId = '';
+        String appSecret = '';
+        if (official) {
+          final creds = resolveDandanCredentials();
+          if (!creds.isConfigured) {
+            lines.add('❌ $safeBase  未配置弹弹play凭据（请前往「弹幕服务凭据」配置）');
+            continue;
+          }
+          appId = creds.appId;
+          appSecret = creds.appSecret;
+        }
+
+        final secretsToRedact = <String>[token, appId, appSecret];
+        final url = '$base/api/v2/search/episodes';
+        // 自建 token 一律走 HTTP Header（Authorization / X-Token），不拼进 URL query。
+        const queryParams = <String, dynamic>{'anime': '进击的巨人', 'v2': 'true'};
+        final sw = Stopwatch()..start();
+        try {
+          final response = await DioFactory.apiDio.get<dynamic>(
+            url,
+            queryParameters: queryParams,
+            cancelToken: cancelToken,
+            options: Options(
+              headers: buildDanmakuRequestHeaders(
+                base: base,
+                appId: appId,
+                appSecret: appSecret,
+                path: '/api/v2/search/episodes',
+                token: official ? '' : token,
+                userAgent: getRandomUA(),
+              ),
+              // 单地址 6 秒：多个地址时总体等待不会太久
+              receiveTimeout: const Duration(seconds: 6),
+              connectTimeout: const Duration(seconds: 6),
+            ),
+          );
+          sw.stop();
+          final data = response.data;
+          if (data is Map && data['success'] == false) {
+            final rawErr = (data['errorMessage'] ?? '服务端返回失败').toString();
+            final safeErr = redactSecretsInText(rawErr, secretsToRedact);
+            lines.add('❌ $safeBase$sourceTag  ${sw.elapsedMilliseconds}ms  $safeErr');
+            continue;
+          }
+          final animes = (data is Map && data['animes'] is List)
+              ? (data['animes'] as List)
+              : const <dynamic>[];
+          anyOk = true;
+          // 记录首个可用的自定义地址，避免被后续可用地址覆盖，也不把派生候选写回输入框
+          if (firstWorkingCustomBase == null && customSet.contains(base)) {
+            firstWorkingCustomBase = base;
+          }
+          lines.add(animes.isEmpty
+              ? '✅ $safeBase$sourceTag  ${sw.elapsedMilliseconds}ms（服务可达，但没返回番剧，可能没启用采集源）'
+              : '✅ $safeBase$sourceTag  ${sw.elapsedMilliseconds}ms（${animes.length} 部番剧）');
+        } on DioException catch (e) {
+          sw.stop();
+          final code = e.response?.statusCode;
+          final safeInnerError = redactSecretsInText(
+            '${e.error ?? ''}',
+            secretsToRedact,
+          );
+          final reasons = switch (e.type) {
+            DioExceptionType.connectionTimeout => '连接超时（手机到该地址不通）',
+            DioExceptionType.connectionError => '连不上（不在同一网络 / 端口没开 / 被 VPN 排除）',
+            DioExceptionType.receiveTimeout || DioExceptionType.sendTimeout =>
+              '响应超时（连上了但服务太慢）',
+            DioExceptionType.badResponse => code == 401
+                ? 'HTTP 401（需要 token）'
+                : code == 404
+                    ? 'HTTP 404（地址路径不对）'
+                    : 'HTTP $code',
+            DioExceptionType.badCertificate => '证书错误（自建服务请用 http）',
+            DioExceptionType.cancel => '已取消',
+            DioExceptionType.unknown =>
+              '请求失败 $safeInnerError（常见原因：该地址被 VPN 的分应用代理排除，或 DNS 解析失败）',
+            DioExceptionType.transformTimeout => '解析超时',
+          };
+          lines.add('❌ $safeBase$sourceTag  ${sw.elapsedMilliseconds}ms  $reasons');
+        } catch (e) {
+          sw.stop();
+          final safeError = redactSecretsInText(e.toString(), secretsToRedact);
+          lines.add('❌ $safeBase$sourceTag  ${sw.elapsedMilliseconds}ms  $safeError');
+        }
       }
-      await _save();
-      if (!mounted) return;
-      final saveNote = firstWorkingCustomBase != null
-          ? '已自动保存（首个可用自定义地址已排到第一行）'
-          : '已自动保存';
+
+      if (!mounted || cancelToken.isCancelled) return;
       setState(() {
-        _feedback = '${lines.join('\n')}\n$saveNote';
+        _feedbackError = !anyOk;
+        _feedback = lines.join('\n');
       });
+      if (anyOk) {
+        // 有可用的地址就自动保存，不需要用户再点一次；
+        // 仅置顶首个可用的自定义地址，避免把共享主机派生候选污染写回输入框。
+        if (customUrls.isNotEmpty) {
+          final saved = List<String>.of(customUrls);
+          if (firstWorkingCustomBase != null) {
+            saved.remove(firstWorkingCustomBase);
+            saved.insert(0, firstWorkingCustomBase);
+          }
+          _serverController.text = saved.join('\n');
+        }
+        await _save();
+        if (!mounted || cancelToken.isCancelled) return;
+        final saveNote = firstWorkingCustomBase != null
+            ? '已自动保存（首个可用自定义地址已排到第一行）'
+            : '已自动保存';
+        setState(() {
+          _feedback = '${lines.join('\n')}\n$saveNote';
+        });
+      }
+    } finally {
+      if (identical(_testCancelToken, cancelToken)) {
+        _testCancelToken = null;
+      }
+      if (mounted) {
+        setState(() => _busy = false);
+      }
     }
   }
 
@@ -278,7 +358,9 @@ class _DanmakuServerSettingsPageState extends State<DanmakuServerSettingsPage> {
                         borderRadius: BorderRadius.circular(6),
                       ),
                       child: Text(
-                        classifyServiceHost(url).displayName,
+                        ServiceHostRegistry.instance
+                            .effectiveTypeForHost(url)
+                            .displayName,
                         style: theme.textTheme.labelSmall?.copyWith(
                           color: colorScheme.onSecondaryContainer,
                         ),
@@ -377,22 +459,27 @@ class _DanmakuServerSettingsPageState extends State<DanmakuServerSettingsPage> {
               const SizedBox(height: 8),
               Wrap(
                 spacing: 8,
+                runSpacing: 8,
                 children: [
                   ActionChip(
                     label: const Text('官方弹弹play'),
-                    onPressed: () async {
-                      setState(() => _serverController.text = '');
-                      await _save();
-                    },
+                    onPressed: _busy
+                        ? null
+                        : () async {
+                            setState(() => _serverController.text = '');
+                            await _save();
+                          },
                   ),
                   ActionChip(
                     label: const Text('自建 danmu_api'),
-                    onPressed: () async {
-                      setState(() => _serverController.text =
-                          'http://192.168.1.10:9321');
-                      // 选中预设即保存，避免"选了但没点保存 → 仍然提示缺凭据"
-                      await _save();
-                    },
+                    onPressed: _busy
+                        ? null
+                        : () async {
+                            setState(() => _serverController.text =
+                                'http://192.168.1.10:9321');
+                            // 选中预设即保存，避免"选了但没点保存 → 仍然提示缺凭据"
+                            await _save();
+                          },
                   ),
                 ],
               ),
@@ -407,20 +494,20 @@ class _DanmakuServerSettingsPageState extends State<DanmakuServerSettingsPage> {
                 ),
               ),
               const SizedBox(height: 16),
-              Row(
+              Wrap(
+                spacing: 8,
+                runSpacing: 8,
                 children: [
                   FilledButton.icon(
                     onPressed: _busy ? null : _save,
                     icon: const Icon(Icons.save_rounded),
                     label: const Text('保存'),
                   ),
-                  const SizedBox(width: 8),
                   OutlinedButton.icon(
                     onPressed: _busy ? null : _test,
                     icon: const Icon(Icons.network_check_rounded),
                     label: const Text('测试连接'),
                   ),
-                  const SizedBox(width: 8),
                   TextButton(
                     onPressed: _busy ? null : _clear,
                     child: const Text('恢复官方'),

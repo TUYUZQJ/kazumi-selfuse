@@ -1,9 +1,11 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
 
 import 'package:dio/dio.dart';
 import 'package:dio/io.dart';
 import 'package:kazumi/modules/manga_server/manga_server_models.dart';
+import 'package:kazumi/services/logging/logger.dart';
 import 'package:kazumi/services/manga_server/manga_server_exception.dart';
 import 'package:kazumi/services/manga_server/manga_server_network_utils.dart';
 import 'package:kazumi/services/network/service_host.dart';
@@ -18,25 +20,29 @@ const Duration mangaServerProbeTimeout = Duration(seconds: 2);
 ///   防止切回局域网后仍长期粘滞在远程地址上。
 bool shouldPreferCachedMangaServerUrl(
   String? cachedUrl,
-  Iterable<String> candidates,
-) {
+  Iterable<String> candidates, {
+  ServiceHostRegistry? hostRegistry,
+}) {
   final trimmed = (cachedUrl ?? '').trim();
   if (trimmed.isEmpty) {
     return false;
   }
+  final registry = hostRegistry ?? ServiceHostRegistry.instance;
   final normalized = normalizeMangaServerBaseUrl(trimmed) ?? trimmed;
-  if (classifyServiceHost(normalized) == ServiceHostType.lan) {
+  if (registry.effectiveTypeForHost(normalized) == ServiceHostType.lan) {
     return true;
   }
   return !candidates.any((url) {
     final clean = normalizeMangaServerBaseUrl(url) ?? url.trim();
     if (clean.isEmpty) return false;
-    return classifyServiceHost(clean) == ServiceHostType.lan;
+    return registry.effectiveTypeForHost(clean) == ServiceHostType.lan;
   });
 }
 
 enum MangaServerEndpointStatus {
   reachable,
+  identityMismatch,
+  confirmationRequired,
   timeout,
   connectionRefused,
   certificateError,
@@ -54,6 +60,7 @@ class MangaServerEndpointProbeResult {
     required this.reason,
     this.statusCode,
     this.latency,
+    this.serverFingerprint,
   });
 
   final String url;
@@ -62,12 +69,19 @@ class MangaServerEndpointProbeResult {
   final int? statusCode;
   final Duration? latency;
 
+  /// 探测响应中提取的稳定实例标识（例如 `installId` / `serverId` / 自定义实例头）。
+  final String? serverFingerprint;
+
   bool get isReachable => status == MangaServerEndpointStatus.reachable;
 
   String get statusLabel {
     switch (status) {
       case MangaServerEndpointStatus.reachable:
         return '可连接';
+      case MangaServerEndpointStatus.identityMismatch:
+        return '服务器身份不匹配';
+      case MangaServerEndpointStatus.confirmationRequired:
+        return '需确认派生地址';
       case MangaServerEndpointStatus.timeout:
         return '超时';
       case MangaServerEndpointStatus.connectionRefused:
@@ -95,16 +109,19 @@ class MangaServerEndpointProbeResult {
         other.status == status &&
         other.reason == reason &&
         other.statusCode == statusCode &&
-        other.latency == latency;
+        other.latency == latency &&
+        other.serverFingerprint == serverFingerprint;
   }
 
   @override
-  int get hashCode => Object.hash(url, status, reason, statusCode, latency);
+  int get hashCode =>
+      Object.hash(url, status, reason, statusCode, latency, serverFingerprint);
 
   @override
   String toString() =>
       'MangaServerEndpointProbeResult(url: $url, status: ${status.name}, '
       'reason: $reason, statusCode: $statusCode, '
+      'serverFingerprint: $serverFingerprint, '
       'latencyMs: ${latency?.inMilliseconds})';
 }
 
@@ -251,6 +268,88 @@ class MangaServerEndpointProber {
     );
   }
 
+  /// 身份校验规则（P0-1）：
+  /// - 若已绑定稳定实例指纹 [expectedFingerprint] 且探测结果返回了指纹，两者不一致时直接排除；
+  ///   若 [allowUserEnteredIdentityOverride] 为 `true`（用户显式测试并保存手填地址），仅允许手填地址覆盖绑定。
+  /// - 位于 [derivedUrls] 中的共享主机派生地址，必须满足以下之一才能成为活跃地址：
+  ///   1. 探测返回了稳定实例指纹且与 [expectedFingerprint] 精确匹配；
+  ///   2. 无法提供实例指纹时，该派生地址已位于用户显式确认的 [confirmedDerivedUrls] 中。
+  ///   否则一律剔除并记录可诊断日志，防止向局域网内其他 Komga/Kavita 实例发送凭据或 API Key。
+  MangaServerEndpointProbeResult _verifyEndpointIdentity(
+    MangaServerEndpointProbeResult result, {
+    required String expectedFingerprint,
+    required Set<String> normalizedDerivedUrls,
+    required Set<String> normalizedConfirmedDerivedUrls,
+    required bool allowUserEnteredIdentityOverride,
+  }) {
+    if (!result.isReachable) {
+      return result;
+    }
+    final normalizedUrl =
+        normalizeMangaServerBaseUrl(result.url) ?? result.url.trim();
+    final isDerived = normalizedDerivedUrls.contains(normalizedUrl);
+    final isConfirmedDerived =
+        normalizedConfirmedDerivedUrls.contains(normalizedUrl);
+    final actualFingerprint = (result.serverFingerprint ?? '').trim();
+
+    // 若两端均具备稳定实例指纹且不一致：除显式换机重绑的手填地址外一律拒绝。
+    if (expectedFingerprint.isNotEmpty &&
+        actualFingerprint.isNotEmpty &&
+        actualFingerprint != expectedFingerprint &&
+        !(allowUserEnteredIdentityOverride && !isDerived)) {
+      KazumiLogger().w(
+        'MangaServerProbe: 排除地址 ${result.url}${isDerived ? ' [派生]' : ''}：'
+        '实例指纹不匹配（expected=$expectedFingerprint, actual=$actualFingerprint）',
+      );
+      return MangaServerEndpointProbeResult(
+        url: result.url,
+        status: MangaServerEndpointStatus.identityMismatch,
+        statusCode: result.statusCode,
+        latency: result.latency,
+        serverFingerprint: result.serverFingerprint,
+        reason: isDerived
+            ? '派生地址指向其他漫画服务器实例（标识不匹配），已排除'
+            : '服务器实例标识不匹配（可能已更换主机，请前往设置页重新测试保存）',
+      );
+    }
+
+    if (isDerived) {
+      final fingerprintMatched = expectedFingerprint.isNotEmpty &&
+          actualFingerprint.isNotEmpty &&
+          actualFingerprint == expectedFingerprint;
+      if (fingerprintMatched || isConfirmedDerived) {
+        return result;
+      }
+      if (expectedFingerprint.isNotEmpty && actualFingerprint.isEmpty) {
+        KazumiLogger().w(
+          'MangaServerProbe: 排除派生地址 ${result.url}：未返回实例指纹（期望 $expectedFingerprint）',
+        );
+        return MangaServerEndpointProbeResult(
+          url: result.url,
+          status: MangaServerEndpointStatus.identityMismatch,
+          statusCode: result.statusCode,
+          latency: result.latency,
+          serverFingerprint: result.serverFingerprint,
+          reason: '派生地址未提供实例标识，已拒绝自动选中',
+        );
+      }
+      KazumiLogger().w(
+        'MangaServerProbe: 排除未确认的派生地址 ${result.url}：'
+        'Komga/Kavita 未提供可比对的公开实例标识，需用户显式确认',
+      );
+      return MangaServerEndpointProbeResult(
+        url: result.url,
+        status: MangaServerEndpointStatus.confirmationRequired,
+        statusCode: result.statusCode,
+        latency: result.latency,
+        serverFingerprint: result.serverFingerprint,
+        reason: '无法自动校验派生地址身份，需用户显式确认后才能切换',
+      );
+    }
+
+    return result;
+  }
+
   Future<MangaServerProbeReport> probeCandidates(
     Iterable<String> rawCandidates, {
     required MangaServerType serverType,
@@ -260,7 +359,22 @@ class MangaServerEndpointProber {
     bool preferLanOverRemoteCache = false,
     bool waitForAll = false,
     Duration timeout = mangaServerProbeTimeout,
+    ServiceHostRegistry? hostRegistry,
+    String? expectedFingerprint,
+    Set<String> derivedUrls = const <String>{},
+    Set<String> confirmedDerivedUrls = const <String>{},
+    bool allowUserEnteredIdentityOverride = false,
   }) async {
+    final expectedFp = (expectedFingerprint ?? '').trim();
+    final normalizedDerived = <String>{
+      for (final raw in derivedUrls)
+        normalizeMangaServerBaseUrl(raw) ?? raw.trim(),
+    }..remove('');
+    final normalizedConfirmed = <String>{
+      for (final raw in confirmedDerivedUrls)
+        normalizeMangaServerBaseUrl(raw) ?? raw.trim(),
+    }..remove('');
+
     final candidates = normalizeMangaServerUrls(
       rawCandidates,
       keepInvalid: true,
@@ -272,16 +386,29 @@ class MangaServerEndpointProber {
       );
     }
 
+    Future<MangaServerEndpointProbeResult> probeVerified(
+      String url, {
+      CancelToken? cancelToken,
+    }) async {
+      final rawResult = await probeUrl(
+        url,
+        serverType: serverType,
+        allowInsecureTls: allowInsecureTls,
+        timeout: timeout,
+        cancelToken: cancelToken,
+      );
+      return _verifyEndpointIdentity(
+        rawResult,
+        expectedFingerprint: expectedFp,
+        normalizedDerivedUrls: normalizedDerived,
+        normalizedConfirmedDerivedUrls: normalizedConfirmed,
+        allowUserEnteredIdentityOverride: allowUserEnteredIdentityOverride,
+      );
+    }
+
     if (waitForAll) {
       final results = await Future.wait<MangaServerEndpointProbeResult>(
-        candidates.map(
-          (url) => probeUrl(
-            url,
-            serverType: serverType,
-            allowInsecureTls: allowInsecureTls,
-            timeout: timeout,
-          ),
-        ),
+        candidates.map((url) => probeVerified(url)),
       );
       String? selected;
       for (final result in results) {
@@ -306,18 +433,17 @@ class MangaServerEndpointProber {
         useCacheFirst &&
         preferredCachedUrl != null &&
         (!preferLanOverRemoteCache ||
-            shouldPreferCachedMangaServerUrl(preferredCachedUrl, candidates));
+            shouldPreferCachedMangaServerUrl(
+              preferredCachedUrl,
+              candidates,
+              hostRegistry: hostRegistry,
+            ));
     if (allowCacheFastPath) {
       final normalizedCached = normalizeMangaServerBaseUrl(preferredCachedUrl);
       if (normalizedCached != null) {
         final cachedIndex = candidates.indexOf(normalizedCached);
         if (cachedIndex != -1) {
-          final cachedResult = await probeUrl(
-            normalizedCached,
-            serverType: serverType,
-            allowInsecureTls: allowInsecureTls,
-            timeout: timeout,
-          );
+          final cachedResult = await probeVerified(normalizedCached);
           if (cachedResult.isReachable) {
             return MangaServerProbeReport(
               results: List<MangaServerEndpointProbeResult>.unmodifiable(
@@ -393,11 +519,8 @@ class MangaServerEndpointProber {
       final token = CancelToken();
       tokens[index] = token;
       unawaited(
-        probeUrl(
+        probeVerified(
           candidates[index],
-          serverType: serverType,
-          allowInsecureTls: allowInsecureTls,
-          timeout: timeout,
           cancelToken: token,
         ).then(
           (result) {
@@ -496,11 +619,16 @@ class MangaServerEndpointProber {
       // 200 (OK) or 401/403 (auth challenge from active API route) confirms
       // that the server endpoint is alive and TLS handshake succeeded.
       if (statusCode == 200 || statusCode == 401 || statusCode == 403) {
+        final fingerprint = _extractServerFingerprint(
+          response.headers,
+          response.data,
+        );
         return MangaServerEndpointProbeResult(
           url: normalizedUrl,
           status: MangaServerEndpointStatus.reachable,
           statusCode: statusCode,
           latency: stopwatch.elapsed,
+          serverFingerprint: fingerprint,
           reason: '可连接',
         );
       }
@@ -752,5 +880,52 @@ class MangaServerEndpointProber {
       latency: latency,
       reason: fallbackReason,
     );
+  }
+
+  /// 尝试从探测响应头或响应体提取稳定实例指纹（若服务器未公开暴露则返回 `null`）。
+  static String? _extractServerFingerprint(Headers headers, Object? body) {
+    const headerKeys = <String>[
+      'x-server-id',
+      'x-instance-id',
+      'x-kavita-install-id',
+      'x-komga-server-id',
+    ];
+    for (final key in headerKeys) {
+      final value = headers.value(key)?.trim();
+      if (value != null && value.isNotEmpty) {
+        return value;
+      }
+    }
+    Map<String, dynamic>? map;
+    if (body is Map<String, dynamic>) {
+      map = body;
+    } else if (body is Map) {
+      map = body.map((k, v) => MapEntry(k.toString(), v));
+    } else if (body is String && body.trim().startsWith('{')) {
+      try {
+        final decoded = jsonDecode(body);
+        if (decoded is Map<String, dynamic>) {
+          map = decoded;
+        } else if (decoded is Map) {
+          map = decoded.map((k, v) => MapEntry(k.toString(), v));
+        }
+      } catch (_) {
+        map = null;
+      }
+    }
+    if (map == null) {
+      return null;
+    }
+    final raw =
+        map['installId'] ??
+        map['InstallId'] ??
+        map['serverId'] ??
+        map['ServerId'] ??
+        map['instanceId'] ??
+        map['InstanceId'];
+    if (raw is String && raw.trim().isNotEmpty) {
+      return raw.trim();
+    }
+    return null;
   }
 }

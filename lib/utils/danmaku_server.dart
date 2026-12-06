@@ -12,7 +12,7 @@ const String _apiV2Suffix = '/api/v2';
 
 /// 归一化弹幕服务地址：
 /// - 去掉首尾空白
-/// - 缺少协议时补 `http://`
+/// - 缺少协议时补 `http://`（官方弹弹play 域名统一使用 `https://`）
 /// - 去掉结尾的 `/`
 /// - 去掉结尾的 `/api/v2`（后续拼接路径时统一补上）
 ///
@@ -33,6 +33,26 @@ String normalizeDanmakuServerUrl(String raw) {
   }
   while (value.endsWith('/')) {
     value = value.substring(0, value.length - 1);
+  }
+  final parsed = Uri.tryParse(value);
+  final officialHost = Uri.parse(officialDanmakuApiServer).host.toLowerCase();
+  if (parsed != null &&
+      parsed.host.toLowerCase() == officialHost &&
+      parsed.scheme.toLowerCase() == 'http') {
+    final customPort =
+        parsed.hasPort && parsed.port != 80 && parsed.port != 443
+            ? parsed.port
+            : null;
+    value = Uri(
+      scheme: 'https',
+      host: parsed.host,
+      port: customPort,
+      path: parsed.path.isEmpty ? null : parsed.path,
+      query: parsed.hasQuery ? parsed.query : null,
+    ).toString();
+    while (value.endsWith('/')) {
+      value = value.substring(0, value.length - 1);
+    }
   }
   return value;
 }
@@ -180,27 +200,38 @@ String resolveDanmakuApiToken() {
   return GStorage.tryGetSetting(SettingsKeys.danmakuApiToken).trim();
 }
 
-/// 是否使用官方弹弹play 服务（需要签名）。
+/// 是否使用官方弹弹play 服务（需要签名，且仅限 HTTPS 官方域名）。
 bool isOfficialDanmakuServer(String base) {
   final normalized = normalizeDanmakuServerUrl(base);
   final effective = normalized.isEmpty ? officialDanmakuApiServer : normalized;
-  return Uri.tryParse(effective)?.host.toLowerCase() ==
+  final uri = Uri.tryParse(effective);
+  if (uri == null || uri.scheme.toLowerCase() != 'https') {
+    return false;
+  }
+  return uri.host.toLowerCase() ==
       Uri.parse(officialDanmakuApiServer).host.toLowerCase();
 }
 
 /// 构造弹幕请求头：
-/// - 官方服务：带 `X-AppId` / `X-Timestamp` / `X-Signature`
-/// - 自建服务：只带基础头（不签名）
+/// - 官方服务：带 `X-AppId` / `X-Timestamp` / `X-Signature`（绝不附带自建 token）
+/// - 自建服务：不签名；若配置了自建 [token]，通过 HTTP Header（`Authorization: Bearer` 与 `X-Token`）传递，
+///   不把 token 拼进 URL 查询参数，降低日志/代理泄露风险。
 Map<String, dynamic> buildDanmakuRequestHeaders({
   required String base,
   required String appId,
   required String appSecret,
   required String path,
+  String token = '',
   int? timestamp,
   String userAgent = 'kazumi',
 }) {
   final headers = <String, dynamic>{'user-agent': userAgent, 'referer': ''};
   if (!isOfficialDanmakuServer(base)) {
+    final cleanToken = token.trim();
+    if (cleanToken.isNotEmpty) {
+      headers['Authorization'] = 'Bearer $cleanToken';
+      headers['X-Token'] = cleanToken;
+    }
     return headers;
   }
   final ts = timestamp ?? DateTime.now().millisecondsSinceEpoch ~/ 1000;
@@ -218,7 +249,7 @@ Map<String, dynamic> buildDanmakuRequestHeaders({
   return headers;
 }
 
-/// 把 token 合并进查询参数（自建服务）。
+/// 把 token 合并进查询参数（仅保留旧工具函数以兼容单元测试；线上请求一律改由请求头传递）。
 Map<String, dynamic> mergeDanmakuTokenQuery(
   Map<String, dynamic>? query,
   String token,

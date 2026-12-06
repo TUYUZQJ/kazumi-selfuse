@@ -30,6 +30,7 @@ class JellyfinConfig {
     this.userId = '',
     this.serverName = '',
     this.serverVersion = '',
+    this.serverId = '',
     this.deviceId = '',
   });
 
@@ -49,6 +50,8 @@ class JellyfinConfig {
   final String userId;
   final String serverName;
   final String serverVersion;
+  /// 已绑定的 Jellyfin 服务器实例标识（ServerId）。
+  final String serverId;
   final String deviceId;
 
   List<String> get candidateServerUrls {
@@ -139,7 +142,12 @@ class JellyfinConfig {
         return active;
       }
     }
-    return candidates.isNotEmpty ? candidates.first : primaryServerUrl;
+    // 未确立活跃地址前优先使用用户手填的主地址，不将未经身份校验的派生地址直接作为默认地址。
+    final primary = primaryServerUrl;
+    if (primary.isNotEmpty) {
+      return primary;
+    }
+    return candidates.isNotEmpty ? candidates.first : '';
   }
 
   bool get isConfigured =>
@@ -166,6 +174,7 @@ class JellyfinConfig {
     String? userId,
     String? serverName,
     String? serverVersion,
+    String? serverId,
     String? deviceId,
   }) {
     final shouldResetResolved =
@@ -186,6 +195,7 @@ class JellyfinConfig {
       userId: userId ?? this.userId,
       serverName: serverName ?? this.serverName,
       serverVersion: serverVersion ?? this.serverVersion,
+      serverId: serverId ?? this.serverId,
       deviceId: deviceId ?? this.deviceId,
     );
   }
@@ -208,6 +218,7 @@ class JellyfinConfig {
         other.userId == userId &&
         other.serverName == serverName &&
         other.serverVersion == serverVersion &&
+        other.serverId == serverId &&
         other.deviceId == deviceId;
   }
 
@@ -224,6 +235,7 @@ class JellyfinConfig {
         userId,
         serverName,
         serverVersion,
+        serverId,
         deviceId,
       );
 
@@ -234,7 +246,7 @@ class JellyfinConfig {
         'derivedServerUrls: ${derivedServerUrls.length}, '
         'activeServerUrl: $activeServerUrl, '
         'username: $username, userId: $userId, serverName: $serverName, '
-        'serverVersion: $serverVersion, deviceId: $deviceId, '
+        'serverVersion: $serverVersion, serverId: $serverId, deviceId: $deviceId, '
         'hasPassword: ${password.isNotEmpty}, '
         'hasAccessToken: ${accessToken.isNotEmpty})';
   }

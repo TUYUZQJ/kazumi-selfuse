@@ -1079,5 +1079,207 @@ void main() {
         expect(tester.takeException(), isNull);
       },
     );
+
+    testWidgets(
+      '9. interrupted adjacent-tab tap animation reconciles selectedIndex and RouteVisibility',
+      (tester) async {
+        await _resetNavSettings(tester);
+        tester.view.physicalSize = const Size(400, 844);
+        tester.view.devicePixelRatio = 1.0;
+        addTearDown(tester.view.reset);
+
+        bool? popularCovered;
+        final module = _buildShellTestModule(
+          tabPageBuilder: (context, item) {
+            if (item.id == 'popular') {
+              return Builder(
+                builder: (ctx) {
+                  popularCovered = RouteVisibility.isCoveredOf(ctx);
+                  return Center(child: Text('swipe-page:${item.id}'));
+                },
+              );
+            }
+            return Center(child: Text('swipe-page:${item.id}'));
+          },
+        );
+
+        await tester.pumpWidget(
+          ModularApp(
+            module: module,
+            initialRoute: '/tab/popular/',
+            child: Builder(
+              builder: (context) => MaterialApp.router(
+                routerConfig: ModularApp.routerConfigOf(context),
+              ),
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+        expect(popularCovered, isFalse);
+
+        // 点击相邻 Tab「时间表」启动 240ms 滑屏动画，但只推进 40ms（未过 0.5 中点）就按住内容区打断。
+        await tester.tap(find.text('时间表'));
+        await tester.pump(const Duration(milliseconds: 40));
+
+        final hold = await tester.startGesture(const Offset(200, 400));
+        await tester.pump();
+        await hold.up();
+        await tester.pumpAndSettle();
+
+        // PageView 回弹回推荐页（index 0），底栏高亮与 RouteVisibility 必须同步回到 index 0。
+        expect(
+          tester.widget<NavigationBar>(find.byType(NavigationBar)).selectedIndex,
+          0,
+        );
+        expect(popularCovered, isFalse);
+        expect(find.text('swipe-page:popular'), findsOneWidget);
+        expect(tester.takeException(), isNull);
+      },
+    );
+
+    testWidgets(
+      '10. TabSwipeBoundaryBridge cancels outer drag on pointer cancel and prevents mid-drag pullback into opposite outer tab',
+      (tester) async {
+        await _resetNavSettings(tester);
+        tester.view.physicalSize = const Size(400, 844);
+        tester.view.devicePixelRatio = 1.0;
+        addTearDown(tester.view.reset);
+
+        final module = _buildShellTestModule(
+          tabPageBuilder: (context, item) {
+            if (item.id == 'timeline') {
+              return _NestedTabBarViewTab(
+                initialInnerIndex: 0,
+                onInnerIndexChanged: (_) {},
+              );
+            }
+            return Center(child: Text('swipe-page:${item.id}'));
+          },
+        );
+
+        await tester.pumpWidget(
+          ModularApp(
+            module: module,
+            initialRoute: '/tab/timeline/',
+            child: Builder(
+              builder: (context) => MaterialApp.router(
+                routerConfig: ModularApp.routerConfigOf(context),
+              ),
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+        expect(
+          tester.widget<NavigationBar>(find.byType(NavigationBar)).selectedIndex,
+          1,
+        );
+
+        // (a) 边界快速右滑后发生 PointerCancelEvent（模拟系统边缘返回/下拉通知栏打断），
+        // 不得把历史速度当成甩动切到推荐页（index 0）。
+        final canceledGesture = await tester.startGesture(
+          const Offset(80, 400),
+        );
+        await canceledGesture.moveBy(
+          const Offset(35, 0),
+          timeStamp: const Duration(milliseconds: 10),
+        );
+        await tester.pump();
+        await canceledGesture.moveBy(
+          const Offset(45, 0),
+          timeStamp: const Duration(milliseconds: 20),
+        );
+        await tester.pump();
+        await canceledGesture.cancel();
+        await tester.pumpAndSettle();
+        expect(
+          tester.widget<NavigationBar>(find.byType(NavigationBar)).selectedIndex,
+          1,
+        );
+
+        // (b) 处于内层首页（inner-tab-0）先向右拖 40px 露出推荐页，再不松手大幅向左回拉 -260px，
+        // 必须钳位在当前时间表 Tab（index 1），绝不能越界切入追番 Tab（index 2）。
+        final pullback = await tester.startGesture(const Offset(200, 400));
+        await pullback.moveBy(const Offset(30, 0));
+        await tester.pump();
+        await pullback.moveBy(const Offset(40, 0));
+        await tester.pump();
+        await pullback.moveBy(const Offset(-260, 0));
+        await tester.pump();
+        await pullback.up();
+        await tester.pumpAndSettle();
+
+        expect(
+          tester.widget<NavigationBar>(find.byType(NavigationBar)).selectedIndex,
+          1,
+        );
+        expect(find.text('inner-tab-0'), findsOneWidget);
+        expect(tester.takeException(), isNull);
+      },
+    );
+
+    testWidgets(
+      '11. unhiding tabs does not eagerly mount unvisited heavy tab during 1-frame sync, and landscape NavigationRail disables horizontal swipe',
+      (tester) async {
+        await _resetNavSettings(tester);
+        await tester.runAsync(
+          () => saveNavigationTabPreferences(const [
+            NavigationTabPreference(id: 'popular', visible: true),
+            NavigationTabPreference(id: 'timeline', visible: false),
+            NavigationTabPreference(id: 'collect', visible: true),
+            NavigationTabPreference(id: 'library', visible: true),
+            NavigationTabPreference(id: 'my', visible: true),
+          ]),
+        );
+        tester.view.physicalSize = const Size(400, 844);
+        tester.view.devicePixelRatio = 1.0;
+        addTearDown(tester.view.reset);
+
+        final builtIds = <String>[];
+        final module = _buildShellTestModule(
+          tabPageBuilder: (context, item) {
+            builtIds.add(item.id);
+            return Center(child: Text('swipe-page:${item.id}'));
+          },
+        );
+
+        await tester.pumpWidget(
+          ModularApp(
+            module: module,
+            initialRoute: '/tab/my/',
+            child: Builder(
+              builder: (context) => MaterialApp.router(
+                routerConfig: ModularApp.routerConfigOf(context),
+              ),
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+        expect(builtIds.contains('library'), isFalse);
+
+        // 恢复时间表（4 -> 5 个标签，my 从 3 -> 4，library 占到 3）：
+        // 同步期间不得误把未访问的 library 构建出来。
+        await tester.runAsync(resetNavigationTabPreferences);
+        await tester.pumpAndSettle();
+        expect(builtIds.contains('library'), isFalse);
+        expect(
+          tester.widget<NavigationBar>(find.byType(NavigationBar)).selectedIndex,
+          4,
+        );
+
+        // 旋转到横屏（NavigationRail）：水平拖动不应切换侧栏标签。
+        tester.view.physicalSize = const Size(900, 420);
+        await tester.pumpAndSettle();
+        expect(find.byType(NavigationRail), findsOneWidget);
+        await tester.drag(find.byType(PageView), const Offset(320, 0));
+        await tester.pumpAndSettle();
+        expect(
+          tester
+              .widget<NavigationRail>(find.byType(NavigationRail))
+              .selectedIndex,
+          4,
+        );
+        expect(tester.takeException(), isNull);
+      },
+    );
   });
 }

@@ -561,8 +561,8 @@ void main() {
       );
     });
 
-    test('sequential probing stops at Source #1 without calling Source #2',
-        () async {
+    test('sequential probing compares up to 3 reachable sources and preserves '
+        'priority on equal version', () async {
       const lanUrl = 'http://192.168.1.10:8080';
       const tsUrl = 'http://100.64.1.10:8080/apk';
       final manifest = UpdateManifest.fromJson(_buildManifestJson());
@@ -583,6 +583,7 @@ void main() {
         },
       );
 
+      // 同等版本时仍选中优先级更高的 Source #1（LAN）
       final report = await prober.probeSources(
         const <String>[lanUrl, tsUrl],
         probeAll: false,
@@ -590,8 +591,147 @@ void main() {
 
       expect(report.hasMatch, isTrue);
       expect(report.selectedResult!.sourceUrl, lanUrl);
-      expect(probedUrls, const <String>[lanUrl]);
-      expect(report.results.length, 1);
+      expect(probedUrls, const <String>[lanUrl, tsUrl]);
+      expect(report.results.length, 2);
+    });
+
+    test('P0-2: older reachable Source A does not block newer update from Source B',
+        () async {
+      const sourceA = 'http://192.168.1.10:8899';
+      const sourceB = 'https://github.com/owner/repo';
+      final olderManifest = UpdateManifest.fromJson(
+        _buildManifestJson(versionName: '2.9.6', buildNumber: 20906),
+      );
+      final newerManifest = UpdateManifest.fromJson(
+        _buildManifestJson(versionName: '2.9.8', buildNumber: 20908),
+      );
+
+      final prober = UpdateSourceProber(
+        probeOverride: (sourceUrl, {required timeout, cancelToken}) async {
+          final manifest =
+              sourceUrl == sourceA ? olderManifest : newerManifest;
+          return UpdateSourceProbeResult(
+            sourceUrl: sourceUrl,
+            manifestUrl: resolveManifestUri(sourceUrl).toString(),
+            status: UpdateSourceProbeStatus.reachable,
+            statusCode: 200,
+            latency: const Duration(milliseconds: 10),
+            reason: '可连接',
+            manifest: manifest,
+          );
+        },
+      );
+
+      final updater = AutoUpdater.forTest(
+        prober: prober,
+        currentVersionProvider: () => AppVersion.parse('2.9.6+20906'),
+        sourceUrlsLoader: () => const <String>[sourceA, sourceB],
+        sourceUrlsSaver: (_) async {},
+      );
+
+      final outcome = await updater.checkForUpdatesDetailed(recordResult: false);
+      expect(outcome.status, UpdateCheckStatus.updateAvailable);
+      expect(outcome.hasUpdate, isTrue);
+      expect(outcome.updateInfo!.sourceUrl, sourceB);
+      expect(outcome.updateInfo!.manifest.buildNumber, 20908);
+
+      // 当全部源都无更新时才判定「已是最新」
+      final upToDateUpdater = AutoUpdater.forTest(
+        prober: prober,
+        currentVersionProvider: () => AppVersion.parse('2.9.8+20908'),
+        sourceUrlsLoader: () => const <String>[sourceA, sourceB],
+        sourceUrlsSaver: (_) async {},
+      );
+      final upToDateOutcome =
+          await upToDateUpdater.checkForUpdatesDetailed(recordResult: false);
+      expect(upToDateOutcome.status, UpdateCheckStatus.upToDate);
+      expect(upToDateOutcome.hasUpdate, isFalse);
+    });
+
+    test('P0-2: caps reachable source comparisons at 3 and picks highest buildNumber in both modes',
+        () async {
+      const s1 = 'http://192.168.1.10:8899';
+      const s2 = 'http://100.64.1.2:8899';
+      const s3 = 'https://mirror1.example.com';
+      const s4 = 'https://mirror2.example.com';
+      final manifests = <String, UpdateManifest>{
+        s1: UpdateManifest.fromJson(
+          _buildManifestJson(versionName: '2.9.6', buildNumber: 20906),
+        ),
+        s2: UpdateManifest.fromJson(
+          _buildManifestJson(versionName: '2.9.7', buildNumber: 20907),
+        ),
+        s3: UpdateManifest.fromJson(
+          _buildManifestJson(versionName: '2.9.8', buildNumber: 20908),
+        ),
+        s4: UpdateManifest.fromJson(
+          _buildManifestJson(versionName: '2.9.9', buildNumber: 20909),
+        ),
+      };
+
+      final calledSeq = <String>[];
+      final prober = UpdateSourceProber(
+        probeOverride: (sourceUrl, {required timeout, cancelToken}) async {
+          calledSeq.add(sourceUrl);
+          return UpdateSourceProbeResult(
+            sourceUrl: sourceUrl,
+            manifestUrl: resolveManifestUri(sourceUrl).toString(),
+            status: UpdateSourceProbeStatus.reachable,
+            statusCode: 200,
+            reason: '可连接',
+            manifest: manifests[sourceUrl],
+          );
+        },
+      );
+
+      // 默认最多核对 3 个有效可达源：在 s3 处停止，不请求 s4，取 buildNumber 最大的 s3
+      final seqReport = await prober.probeSources(
+        const <String>[s1, s2, s3, s4],
+        probeAll: false,
+      );
+      expect(calledSeq, const <String>[s1, s2, s3]);
+      expect(seqReport.selectedResult!.sourceUrl, s3);
+      expect(seqReport.selectedResult!.manifest!.buildNumber, 20908);
+
+      // probeAll 模式全量比较并取最大 buildNumber（s4）
+      final allReport = await prober.probeSources(
+        const <String>[s1, s2, s3, s4],
+        probeAll: true,
+      );
+      expect(allReport.selectedResult!.sourceUrl, s4);
+      expect(allReport.selectedResult!.manifest!.buildNumber, 20909);
+
+      // 自审回归：前 3 个自建源均可达但为旧版（<= 当前版本），第 4 个兜底源（如 GitHub）有新版时，
+      // AutoUpdater 不得在 3 个旧源处提前停下，必须继续核对到第 4 个源并报告可更新！
+      final staleSelfHosted = UpdateManifest.fromJson(
+        _buildManifestJson(versionName: '2.9.6', buildNumber: 20906),
+      );
+      final freshGithub = UpdateManifest.fromJson(
+        _buildManifestJson(versionName: '2.9.8', buildNumber: 20908),
+      );
+      final stale3Prober = UpdateSourceProber(
+        probeOverride: (sourceUrl, {required timeout, cancelToken}) async {
+          return UpdateSourceProbeResult(
+            sourceUrl: sourceUrl,
+            manifestUrl: resolveManifestUri(sourceUrl).toString(),
+            status: UpdateSourceProbeStatus.reachable,
+            statusCode: 200,
+            reason: '可连接',
+            manifest: sourceUrl == s4 ? freshGithub : staleSelfHosted,
+          );
+        },
+      );
+      final stale3Updater = AutoUpdater.forTest(
+        prober: stale3Prober,
+        currentVersionProvider: () => AppVersion.parse('2.9.6+20906'),
+        sourceUrlsLoader: () => const <String>[s1, s2, s3, s4],
+        sourceUrlsSaver: (_) async {},
+      );
+      final stale3Outcome =
+          await stale3Updater.checkForUpdatesDetailed(recordResult: false);
+      expect(stale3Outcome.status, UpdateCheckStatus.updateAvailable);
+      expect(stale3Outcome.updateInfo!.sourceUrl, s4);
+      expect(stale3Outcome.updateInfo!.manifest.buildNumber, 20908);
     });
 
     test('sequential probing falls back to Source #2 on HTTP 500, invalid '
@@ -765,10 +905,11 @@ void main() {
           final okUrl = 'http://127.0.0.1:${okServer.port}/apk';
           final prober = UpdateSourceProber();
 
-          // Sequential short-circuit: okUrl first -> slowServer is never touched
+          // Explicit maxReachableSources: 1 short-circuits without touching slowServer
           final shortCircuitReport = await prober.probeSources(
             <String>[okUrl, slowUrl],
             probeAll: false,
+            maxReachableSources: 1,
             timeout: const Duration(milliseconds: 350),
           );
           expect(shortCircuitReport.hasMatch, isTrue);

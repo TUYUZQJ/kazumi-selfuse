@@ -49,6 +49,7 @@ class JellyfinService extends ChangeNotifier {
   DateTime? _lastSuccessfulProbeAt;
   List<String> _lastSuccessfulProbeCandidates = const <String>[];
   Future<JellyfinProbeReport>? _inFlightPreferCachedProbe;
+  int _invalidationGeneration = 0;
   final Map<String, String> _seriesOriginalLanguageCache = <String, String>{};
 
   static const Set<String> _excludedCollectionTypes = <String>{
@@ -125,6 +126,7 @@ class JellyfinService extends ChangeNotifier {
 
   /// 清除自动探测 TTL 缓存及探测记录（网络切换或共享主机变更时触发）。
   void invalidateProbeCache() {
+    _invalidationGeneration++;
     _clearProbeCache();
     _skipCacheFastPathNextProbe = true;
     _lastProbeResults = const <String, JellyfinEndpointProbeResult>{};
@@ -235,16 +237,26 @@ class JellyfinService extends ChangeNotifier {
         : legacyServerUrl.trim();
     final effectiveCandidates = resolveCandidateServerUrls(candidates);
     final derivedUrls = deriveServerUrlsFromHosts(candidates);
+    final savedServerId = GStorage.getSetting(SettingsKeys.jellyfinServerId).trim();
     final storedActive =
         GStorage.getSetting(SettingsKeys.jellyfinActiveServerUrl).trim();
     final normalizedStoredActive = normalizeJellyfinBaseUrl(storedActive);
+    final derivedSet = derivedUrls
+        .map((u) => normalizeJellyfinBaseUrl(u) ?? u.trim())
+        .where((u) => u.isNotEmpty)
+        .toSet();
     String activeUrl = '';
     if (normalizedStoredActive != null &&
         effectiveCandidates.contains(normalizedStoredActive)) {
-      activeUrl = normalizedStoredActive;
+      // 未绑定 ServerId 时禁止沿用历史遗留的派生活跃地址（防止旧版升级/备份恢复绕过身份校验）。
+      if (savedServerId.isNotEmpty || !derivedSet.contains(normalizedStoredActive)) {
+        activeUrl = normalizedStoredActive;
+      }
     } else if (storedActive.isNotEmpty &&
         effectiveCandidates.contains(storedActive)) {
-      activeUrl = storedActive;
+      if (savedServerId.isNotEmpty || !derivedSet.contains(storedActive)) {
+        activeUrl = storedActive;
+      }
     }
 
     final hasResolvedDiff =
@@ -265,6 +277,7 @@ class JellyfinService extends ChangeNotifier {
       userId: GStorage.getSetting(SettingsKeys.jellyfinUserId),
       serverName: GStorage.getSetting(SettingsKeys.jellyfinServerName),
       serverVersion: GStorage.getSetting(SettingsKeys.jellyfinServerVersion),
+      serverId: GStorage.getSetting(SettingsKeys.jellyfinServerId),
       deviceId: GStorage.getSetting(SettingsKeys.jellyfinDeviceId),
     );
   }
@@ -289,15 +302,22 @@ class JellyfinService extends ChangeNotifier {
     final primaryUrl = normalizedUrls.isNotEmpty ? normalizedUrls.first : '';
     final trimmedUsername = username.trim();
 
-    final oldCandidates = old.allCandidateServerUrls
+    // 仅基于用户手填地址判断是否为同一服务器，避免共享主机派生地址导致换机时不重置会话与 ServerId。
+    final oldCustomCandidates = old.candidateServerUrls
         .map((url) => normalizeJellyfinBaseUrl(url) ?? url.trim())
+        .where((url) => url.isNotEmpty)
+        .toSet();
+    final newCustomCandidates = normalizedUrls
+        .map((url) => normalizeJellyfinBaseUrl(url) ?? url.trim())
+        .where((url) => url.isNotEmpty)
         .toSet();
     final newResolvedUrls = resolveCandidateServerUrls(normalizedUrls);
     final newCandidates = newResolvedUrls
         .map((url) => normalizeJellyfinBaseUrl(url) ?? url.trim())
         .toSet();
     final hasServerOverlap =
-        oldCandidates.isNotEmpty && oldCandidates.any(newCandidates.contains);
+        oldCustomCandidates.isNotEmpty &&
+        oldCustomCandidates.any(newCustomCandidates.contains);
     final shouldResetSession =
         !hasServerOverlap ||
         trimmedUsername != old.username.trim() ||
@@ -306,9 +326,13 @@ class JellyfinService extends ChangeNotifier {
     final oldActiveNormalized =
         normalizeJellyfinBaseUrl(old.activeServerUrl) ??
         old.activeServerUrl.trim();
+    final oldActiveIsUserEntered =
+        newCustomCandidates.contains(oldActiveNormalized);
     final nextActiveUrl =
-        oldActiveNormalized.isNotEmpty &&
-            newCandidates.contains(oldActiveNormalized)
+        !shouldResetSession &&
+            oldActiveNormalized.isNotEmpty &&
+            newCandidates.contains(oldActiveNormalized) &&
+            (oldActiveIsUserEntered || old.serverId.trim().isNotEmpty)
         ? oldActiveNormalized
         : '';
 
@@ -329,6 +353,7 @@ class JellyfinService extends ChangeNotifier {
       await GStorage.putSetting(SettingsKeys.jellyfinUserId, '');
       await GStorage.putSetting(SettingsKeys.jellyfinServerName, '');
       await GStorage.putSetting(SettingsKeys.jellyfinServerVersion, '');
+      await GStorage.putSetting(SettingsKeys.jellyfinServerId, '');
       await GStorage.putSetting(SettingsKeys.jellyfinLibraryCache, '');
     }
 
@@ -355,6 +380,7 @@ class JellyfinService extends ChangeNotifier {
     await GStorage.putSetting(SettingsKeys.jellyfinUserId, '');
     await GStorage.putSetting(SettingsKeys.jellyfinServerName, '');
     await GStorage.putSetting(SettingsKeys.jellyfinServerVersion, '');
+    await GStorage.putSetting(SettingsKeys.jellyfinServerId, '');
     await GStorage.putSetting(SettingsKeys.jellyfinLibraryCache, '');
     _lastProbeResults = const <String, JellyfinEndpointProbeResult>{};
     _clearProbeCache();
@@ -367,12 +393,24 @@ class JellyfinService extends ChangeNotifier {
     bool waitForAll = true,
     bool persistActive = false,
   }) async {
+    final config = loadConfig();
+    final normalizedRawCustom = normalizeJellyfinServerUrls(rawUrls);
+    final oldCustomSet = config.candidateServerUrls
+        .map((url) => normalizeJellyfinBaseUrl(url) ?? url.trim())
+        .toSet();
+    final hasCustomOverlap =
+        oldCustomSet.isNotEmpty && normalizedRawCustom.any(oldCustomSet.contains);
     final resolvedUrls = resolveCandidateServerUrls(rawUrls);
+    final derivedUrls = deriveServerUrlsFromHosts(rawUrls).toSet();
     final report = await _prober.probeCandidates(
       resolvedUrls,
       useCacheFirst: false,
       waitForAll: waitForAll,
       preserveOrder: _hostRegistry.enabledHosts.isNotEmpty,
+      hostRegistry: _hostRegistry,
+      expectedServerId: hasCustomOverlap ? config.serverId : '',
+      derivedUrls: derivedUrls,
+      allowUserEnteredIdentityOverride: true,
     );
     _lastProbeResults = Map<String, JellyfinEndpointProbeResult>.unmodifiable(
       <String, JellyfinEndpointProbeResult>{
@@ -384,6 +422,16 @@ class JellyfinService extends ChangeNotifier {
         SettingsKeys.jellyfinActiveServerUrl,
         report.selectedUrl!,
       );
+      final selectedServerId =
+          report.resultFor(report.selectedUrl!)?.serverId?.trim() ?? '';
+      if (selectedServerId.isNotEmpty &&
+          !derivedUrls.contains(report.selectedUrl!)) {
+        await GStorage.putSetting(
+          SettingsKeys.jellyfinServerId,
+          selectedServerId,
+        );
+      }
+      _clearProbeCache();
     }
     notifyListeners();
     return report;
@@ -457,42 +505,59 @@ class JellyfinService extends ChangeNotifier {
     required bool preferCached,
     required bool waitForAll,
   }) async {
+    final probeGeneration = _invalidationGeneration;
+    final derivedUrls = config.derivedServerUrls
+        .map((url) => normalizeJellyfinBaseUrl(url) ?? url.trim())
+        .where((url) => url.isNotEmpty)
+        .toSet();
     final report = await _prober.probeCandidates(
       candidates,
       preferredCachedUrl: config.activeServerUrl,
       useCacheFirst: preferCached && !_skipCacheFastPathNextProbe,
       waitForAll: waitForAll,
       preserveOrder: _hostRegistry.enabledHosts.isNotEmpty,
+      hostRegistry: _hostRegistry,
+      expectedServerId: config.serverId,
+      derivedUrls: derivedUrls,
     );
 
-    if (report.usedCachedUrl) {
-      final merged = Map<String, JellyfinEndpointProbeResult>.from(
-        _lastProbeResults,
-      );
-      for (final result in report.results) {
-        merged[result.url] = result;
+    final isStale = probeGeneration != _invalidationGeneration;
+    if (!isStale) {
+      if (report.usedCachedUrl) {
+        final merged = Map<String, JellyfinEndpointProbeResult>.from(
+          _lastProbeResults,
+        );
+        for (final result in report.results) {
+          merged[result.url] = result;
+        }
+        _lastProbeResults =
+            Map<String, JellyfinEndpointProbeResult>.unmodifiable(merged);
+      } else {
+        _lastProbeResults =
+            Map<String, JellyfinEndpointProbeResult>.unmodifiable(
+              <String, JellyfinEndpointProbeResult>{
+                for (final result in report.results) result.url: result,
+              },
+            );
       }
-      _lastProbeResults = Map<String, JellyfinEndpointProbeResult>.unmodifiable(
-        merged,
-      );
-    } else {
-      _lastProbeResults = Map<String, JellyfinEndpointProbeResult>.unmodifiable(
-        <String, JellyfinEndpointProbeResult>{
-          for (final result in report.results) result.url: result,
-        },
-      );
     }
 
     final selected = report.selectedUrl;
     if (selected == null || selected.isEmpty) {
-      _lastSuccessfulProbeReport = null;
-      _lastSuccessfulProbeAt = null;
-      _lastSuccessfulProbeCandidates = const <String>[];
-      notifyListeners();
+      if (!isStale) {
+        _lastSuccessfulProbeReport = null;
+        _lastSuccessfulProbeAt = null;
+        _lastSuccessfulProbeCandidates = const <String>[];
+        notifyListeners();
+      }
       throw JellyfinException(
         report.formatFailureMessage(),
         kind: report.toErrorKind(),
       );
+    }
+
+    if (isStale) {
+      return report;
     }
 
     _skipCacheFastPathNextProbe = false;
@@ -505,6 +570,18 @@ class JellyfinService extends ChangeNotifier {
     if (selected != config.activeServerUrl) {
       await GStorage.putSetting(SettingsKeys.jellyfinActiveServerUrl, selected);
       KazumiLogger().i('Jellyfin: 自动切换当前生效地址 -> $selected');
+    }
+
+    // 首次配置（尚无已保存 ServerId）且命中用户手填地址时，自动记住其 ServerId。
+    final selectedServerId = report.resultFor(selected)?.serverId?.trim() ?? '';
+    if (config.serverId.trim().isEmpty &&
+        selectedServerId.isNotEmpty &&
+        !derivedUrls.contains(selected)) {
+      await GStorage.putSetting(
+        SettingsKeys.jellyfinServerId,
+        selectedServerId,
+      );
+      KazumiLogger().i('Jellyfin: 首次绑定服务器标识 ServerId=$selectedServerId');
     }
 
     notifyListeners();
@@ -573,12 +650,26 @@ class JellyfinService extends ChangeNotifier {
       );
     }
 
+    final oldConfig = loadConfig();
+    final oldCustomSet = oldConfig.candidateServerUrls
+        .map((url) => normalizeJellyfinBaseUrl(url) ?? url.trim())
+        .toSet();
+    final hasCustomOverlap =
+        oldCustomSet.isNotEmpty && candidates.any(oldCustomSet.contains);
+    final probeExpectedServerId =
+        hasCustomOverlap ? oldConfig.serverId.trim() : '';
+    final derivedUrls = deriveServerUrlsFromHosts(candidates).toSet();
+
     final probeCandidates = resolveCandidateServerUrls(candidates);
     final probeReport = await _prober.probeCandidates(
       probeCandidates,
       useCacheFirst: false,
       waitForAll: true,
       preserveOrder: _hostRegistry.enabledHosts.isNotEmpty,
+      hostRegistry: _hostRegistry,
+      expectedServerId: probeExpectedServerId,
+      derivedUrls: derivedUrls,
+      allowUserEnteredIdentityOverride: true,
     );
     _lastProbeResults = Map<String, JellyfinEndpointProbeResult>.unmodifiable(
       <String, JellyfinEndpointProbeResult>{
@@ -624,9 +715,16 @@ class JellyfinService extends ChangeNotifier {
       SettingsKeys.jellyfinServerName,
       result.serverName,
     );
+    final resolvedServerId = result.serverId.trim().isNotEmpty
+        ? result.serverId.trim()
+        : (probeReport.resultFor(activeUrl)?.serverId?.trim() ?? '');
     await GStorage.putSetting(
       SettingsKeys.jellyfinServerVersion,
       result.serverVersion,
+    );
+    await GStorage.putSetting(
+      SettingsKeys.jellyfinServerId,
+      resolvedServerId,
     );
     _clearProbeCache();
     notifyListeners();
@@ -660,6 +758,20 @@ class JellyfinService extends ChangeNotifier {
       password: config.password,
     );
 
+    final expectedId = config.serverId.trim();
+    final actualId = result.serverId.trim();
+    if (expectedId.isNotEmpty &&
+        actualId.isNotEmpty &&
+        actualId != expectedId) {
+      KazumiLogger().w(
+        'Jellyfin: 认证返回的 ServerId 不匹配（expected=$expectedId, actual=$actualId），拒绝保存会话',
+      );
+      throw const JellyfinException(
+        '目标 Jellyfin 服务器身份与已保存实例不一致，请前往设置页重新测试并保存',
+        kind: JellyfinErrorKind.network,
+      );
+    }
+
     await GStorage.putSetting(
       SettingsKeys.jellyfinAccessToken,
       result.accessToken,
@@ -673,6 +785,12 @@ class JellyfinService extends ChangeNotifier {
       SettingsKeys.jellyfinServerVersion,
       result.serverVersion,
     );
+    if (actualId.isNotEmpty && expectedId.isEmpty) {
+      await GStorage.putSetting(
+        SettingsKeys.jellyfinServerId,
+        actualId,
+      );
+    }
     notifyListeners();
     return loadConfig();
   }

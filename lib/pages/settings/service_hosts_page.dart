@@ -1,3 +1,4 @@
+import 'package:dio/dio.dart';
 import 'package:flutter/material.dart';
 import 'package:kazumi/bean/dialog/dialog_helper.dart';
 import 'package:kazumi/bean/settings/settings_detail_scaffold.dart';
@@ -33,7 +34,10 @@ class _ServiceHostsPageState extends State<ServiceHostsPage> {
   late ServiceHostProber _prober;
 
   bool _probing = false;
+  CancelToken? _probeCancelToken;
+  Set<String> _probingHostIds = const <String>{};
   bool _importing = false;
+  bool _dialogOpen = false;
   String? _statusMessage;
   bool _statusIsError = false;
   Map<String, ServiceHostProbeSummary> _probeResults = const {};
@@ -50,19 +54,35 @@ class _ServiceHostsPageState extends State<ServiceHostsPage> {
   void didUpdateWidget(covariant ServiceHostsPage oldWidget) {
     super.didUpdateWidget(oldWidget);
     final nextRegistry = widget.registry ?? ServiceHostRegistry.instance;
-    if (!identical(_registry, nextRegistry)) {
+    final registryChanged = !identical(_registry, nextRegistry);
+    final proberChanged = widget.prober != oldWidget.prober;
+    if (registryChanged || proberChanged) {
+      final activeToken = _probeCancelToken;
+      _probeCancelToken = null;
+      if (activeToken != null && !activeToken.isCancelled) {
+        activeToken.cancel('widget_updated');
+      }
+      _probing = false;
+      _probingHostIds = const <String>{};
+    }
+    if (registryChanged) {
       _registry.removeListener(_onRegistryChanged);
       _registry = nextRegistry;
       _registry.addListener(_onRegistryChanged);
       _probeResults = const {};
     }
-    if (widget.prober != oldWidget.prober) {
+    if (proberChanged) {
       _prober = widget.prober ?? ServiceHostProber();
     }
   }
 
   @override
   void dispose() {
+    final activeToken = _probeCancelToken;
+    _probeCancelToken = null;
+    if (activeToken != null && !activeToken.isCancelled) {
+      activeToken.cancel('page_disposed');
+    }
     _registry.removeListener(_onRegistryChanged);
     super.dispose();
   }
@@ -113,66 +133,91 @@ class _ServiceHostsPageState extends State<ServiceHostsPage> {
   }
 
   Future<void> _openHostEditorDialog({ServiceHost? existing}) async {
-    final saved = await showDialog<bool>(
-      context: context,
-      builder: (dialogContext) => _ServiceHostEditorDialog(
-        registry: _registry,
-        existing: existing,
-      ),
-    );
-    if (saved == true && mounted) {
-      _showStatusBanner(existing == null ? '已添加服务主机' : '已更新服务主机');
+    if (_dialogOpen) {
+      return;
+    }
+    _dialogOpen = true;
+    try {
+      final saved = await showDialog<bool>(
+        context: context,
+        builder: (dialogContext) => _ServiceHostEditorDialog(
+          registry: _registry,
+          existing: existing,
+        ),
+      );
+      if (saved == true && mounted) {
+        _showStatusBanner(existing == null ? '已添加服务主机' : '已更新服务主机');
+      }
+    } finally {
+      _dialogOpen = false;
     }
   }
 
   Future<void> _confirmDeleteHost(ServiceHost host) async {
-    final confirmed = await showDialog<bool>(
-      context: context,
-      builder: (dialogContext) {
-        final colorScheme = Theme.of(dialogContext).colorScheme;
-        return AlertDialog(
-          title: const Text('删除服务主机'),
-          content: Text(
-            '确定要删除「${host.displayLabel}」（${host.host}）吗？各服务原有地址配置不会被修改。',
-          ),
-          actions: [
-            TextButton(
-              onPressed: () => Navigator.of(dialogContext).pop(false),
-              child: const Text('取消'),
+    if (_dialogOpen) {
+      return;
+    }
+    _dialogOpen = true;
+    bool? confirmed;
+    try {
+      confirmed = await showDialog<bool>(
+        context: context,
+        builder: (dialogContext) {
+          final colorScheme = Theme.of(dialogContext).colorScheme;
+          return AlertDialog(
+            title: const Text('删除服务主机'),
+            content: Text(
+              '确定要删除「${host.displayLabel}」（${host.host}）吗？各服务原有地址配置不会被修改。',
             ),
-            FilledButton(
-              style: FilledButton.styleFrom(
-                backgroundColor: colorScheme.error,
-                foregroundColor: colorScheme.onError,
+            actions: [
+              TextButton(
+                onPressed: () => Navigator.of(dialogContext).pop(false),
+                child: const Text('取消'),
               ),
-              onPressed: () => Navigator.of(dialogContext).pop(true),
-              child: const Text('删除'),
-            ),
-          ],
-        );
-      },
-    );
+              FilledButton(
+                style: FilledButton.styleFrom(
+                  backgroundColor: colorScheme.error,
+                  foregroundColor: colorScheme.onError,
+                ),
+                onPressed: () => Navigator.of(dialogContext).pop(true),
+                child: const Text('删除'),
+              ),
+            ],
+          );
+        },
+      );
+    } finally {
+      _dialogOpen = false;
+    }
     if (confirmed != true) {
       return;
     }
-    await _registry.removeHost(host.id);
-    if (!mounted) {
-      return;
-    }
-    setState(() {
-      _probeResults = Map<String, ServiceHostProbeSummary>.of(_probeResults)
-        ..remove(host.id);
-    });
-    _showStatusBanner('已删除主机「${host.displayLabel}」');
-  }
-
-  Future<void> _toggleHostEnabled(ServiceHost host, bool enabled) async {
-    await _registry.setHostEnabled(host.id, enabled);
-    if (!enabled && mounted) {
+    try {
+      await _registry.removeHost(host.id);
+      if (!mounted) {
+        return;
+      }
       setState(() {
         _probeResults = Map<String, ServiceHostProbeSummary>.of(_probeResults)
           ..remove(host.id);
       });
+      _showStatusBanner('已删除主机「${host.displayLabel}」');
+    } catch (error) {
+      _showStatusBanner('删除失败：$error', isError: true);
+    }
+  }
+
+  Future<void> _toggleHostEnabled(ServiceHost host, bool enabled) async {
+    try {
+      await _registry.setHostEnabled(host.id, enabled);
+      if (!enabled && mounted) {
+        setState(() {
+          _probeResults = Map<String, ServiceHostProbeSummary>.of(_probeResults)
+            ..remove(host.id);
+        });
+      }
+    } catch (error) {
+      _showStatusBanner('更新状态失败：$error', isError: true);
     }
   }
 
@@ -182,8 +227,16 @@ class _ServiceHostsPageState extends State<ServiceHostsPage> {
     if (_probing || enabledHosts.isEmpty) {
       return;
     }
+    final previousToken = _probeCancelToken;
+    if (previousToken != null && !previousToken.isCancelled) {
+      previousToken.cancel('superseded');
+    }
+    final cancelToken = CancelToken();
+    _probeCancelToken = cancelToken;
+
     setState(() {
       _probing = true;
+      _probingHostIds = enabledHosts.map((h) => h.id).toSet();
       _statusMessage = null;
       _statusIsError = false;
     });
@@ -192,8 +245,9 @@ class _ServiceHostsPageState extends State<ServiceHostsPage> {
       final results = await _prober.probeAllHosts(
         hosts,
         targets: targets,
+        cancelToken: cancelToken,
       );
-      if (!mounted) {
+      if (!mounted || cancelToken.isCancelled) {
         return;
       }
       // 过滤探测期间已被修改/停用/删除的旧主机结果，避免错配到新编辑的地址上
@@ -211,17 +265,23 @@ class _ServiceHostsPageState extends State<ServiceHostsPage> {
       }
       setState(() {
         _probing = false;
+        _probingHostIds = const <String>{};
         _probeResults = filteredResults;
       });
       _showStatusBanner('已完成 ${filteredResults.length} 台主机的服务探测');
     } catch (error) {
-      if (!mounted) {
+      if (!mounted || cancelToken.isCancelled) {
         return;
       }
       setState(() {
         _probing = false;
+        _probingHostIds = const <String>{};
       });
       _showStatusBanner('探测失败：$error', isError: true);
+    } finally {
+      if (identical(_probeCancelToken, cancelToken)) {
+        _probeCancelToken = null;
+      }
     }
   }
 
@@ -362,7 +422,7 @@ class _ServiceHostsPageState extends State<ServiceHostsPage> {
                   if (i > 0) const SizedBox(height: 12),
                   _ServiceHostCard(
                     host: hosts[i],
-                    probing: _probing,
+                    probing: _probing && _probingHostIds.contains(hosts[i].id),
                     probeSummary: _probeResults[hosts[i].id],
                     targetsByKind: targetsByKind,
                     onToggleEnabled: (value) =>
@@ -918,27 +978,31 @@ class _ServiceHostEditorDialogState extends State<_ServiceHostEditorDialog> {
         ? classifyServiceHost(normalizedPreview)
         : null;
 
-    return AlertDialog(
-      title: Text(_isEditing ? '编辑服务主机' : '添加服务主机'),
-      content: SingleChildScrollView(
-        child: SizedBox(
-          width: 420,
-          child: Form(
-            key: _formKey,
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                TextFormField(
-                  key: const ValueKey<String>('service_host_input'),
-                  controller: _hostController,
-                  autofocus: !_isEditing,
-                  decoration: InputDecoration(
-                    labelText: '主机地址（IP 或域名）',
-                    hintText: '例如 192.168.1.10 或 100.64.1.2 或 nas.tail.ts.net',
-                    border: const OutlineInputBorder(),
-                    errorText: _hostError,
-                  ),
+    return PopScope(
+      canPop: !_saving,
+      child: AlertDialog(
+        title: Text(_isEditing ? '编辑服务主机' : '添加服务主机'),
+        content: SingleChildScrollView(
+          child: SizedBox(
+            width: 420,
+            child: Form(
+              key: _formKey,
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  TextFormField(
+                    key: const ValueKey<String>('service_host_input'),
+                    controller: _hostController,
+                    autofocus: !_isEditing,
+                    maxLength: 253,
+                    decoration: InputDecoration(
+                      labelText: '主机地址（IP 或域名）',
+                      hintText: '例如 192.168.1.10 或 100.64.1.2 或 nas.tail.ts.net',
+                      border: const OutlineInputBorder(),
+                      counterText: '',
+                      errorText: _hostError,
+                    ),
                   onChanged: (_) {
                     setState(() {
                       if (_hostError != null) {
@@ -984,15 +1048,17 @@ class _ServiceHostEditorDialogState extends State<_ServiceHostEditorDialog> {
                   ),
                 ],
                 const SizedBox(height: 16),
-                TextFormField(
-                  key: const ValueKey<String>('service_host_label_input'),
-                  controller: _labelController,
-                  decoration: const InputDecoration(
-                    labelText: '标签名称（可选）',
-                    hintText: '例如 家里电脑、Tailscale',
-                    border: OutlineInputBorder(),
+                  TextFormField(
+                    key: const ValueKey<String>('service_host_label_input'),
+                    controller: _labelController,
+                    maxLength: 64,
+                    decoration: const InputDecoration(
+                      labelText: '标签名称（可选）',
+                      hintText: '例如 家里电脑、Tailscale',
+                      border: OutlineInputBorder(),
+                      counterText: '',
+                    ),
                   ),
-                ),
                 const SizedBox(height: 16),
                 Text(
                   '网络类型',
@@ -1021,16 +1087,17 @@ class _ServiceHostEditorDialogState extends State<_ServiceHostEditorDialog> {
           ),
         ),
       ),
-      actions: [
-        TextButton(
-          onPressed: _saving ? null : () => Navigator.of(context).pop(false),
-          child: const Text('取消'),
-        ),
-        FilledButton(
-          onPressed: _saving ? null : _submit,
-          child: const Text('保存'),
-        ),
-      ],
+        actions: [
+          TextButton(
+            onPressed: _saving ? null : () => Navigator.of(context).pop(false),
+            child: const Text('取消'),
+          ),
+          FilledButton(
+            onPressed: _saving ? null : _submit,
+            child: const Text('保存'),
+          ),
+        ],
+      ),
     );
   }
 }

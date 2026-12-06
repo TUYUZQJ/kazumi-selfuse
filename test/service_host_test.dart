@@ -12,8 +12,11 @@ import 'package:kazumi/pages/settings/service_hosts_page.dart';
 import 'package:kazumi/pages/settings/settings_search_index.dart';
 import 'package:kazumi/request/apis/danmaku_api.dart';
 import 'package:kazumi/request/clients/danmaku_client.dart';
+import 'package:kazumi/request/core/network_config.dart';
+import 'package:kazumi/services/jellyfin/jellyfin_network_utils.dart';
 import 'package:kazumi/services/jellyfin/jellyfin_probe.dart';
 import 'package:kazumi/services/jellyfin/jellyfin_service.dart';
+import 'package:kazumi/services/manga_server/manga_server_network_utils.dart';
 import 'package:kazumi/services/manga_server/manga_server_probe.dart';
 import 'package:kazumi/services/manga_server/manga_server_service.dart';
 import 'package:kazumi/services/network/network_connectivity_monitor.dart';
@@ -22,11 +25,18 @@ import 'package:kazumi/services/network/service_host_migration.dart';
 import 'package:kazumi/services/network/service_host_prober.dart';
 import 'package:kazumi/services/storage/storage.dart';
 import 'package:kazumi/services/update/auto_updater.dart';
+import 'package:kazumi/services/update/update_http_client.dart';
 import 'package:kazumi/services/update/update_manifest.dart';
 import 'package:kazumi/services/update/update_source_prober.dart';
 import 'package:kazumi/utils/danmaku_server.dart';
 import 'package:kazumi/utils/version.dart';
 import 'package:path_provider_platform_interface/path_provider_platform_interface.dart';
+
+class _DirectHttpOverrides extends HttpOverrides {}
+
+Future<T> _runWithDirectHttp<T>(Future<T> Function() action) {
+  return HttpOverrides.runWithHttpOverrides(action, _DirectHttpOverrides());
+}
 
 class _TestPathProvider extends PathProviderPlatform {
   _TestPathProvider(this.path);
@@ -278,6 +288,7 @@ void main() {
       await GStorage.putSetting(SettingsKeys.jellyfinServerUrl, '');
       await GStorage.putSetting(SettingsKeys.jellyfinServerUrls, '');
       await GStorage.putSetting(SettingsKeys.jellyfinActiveServerUrl, '');
+      await GStorage.putSetting(SettingsKeys.jellyfinServerId, '');
       await GStorage.putSetting(SettingsKeys.jellyfinUsername, '');
       await GStorage.putSetting(SettingsKeys.jellyfinPassword, '');
       await GStorage.putSetting(SettingsKeys.mangaServers, '[]');
@@ -308,7 +319,7 @@ void main() {
       );
       expect(unchanged, custom);
 
-      // Registry 非空：按 LAN(派生→自有) → Tailscale(派生→自有) → 公网(派生→自有)
+      // Registry 非空：用户手填地址优先级永远高于派生地址，各自组内按 LAN → Tailscale → 公网排序
       final merged = mergeServiceCandidateUrls(
         customUrls: custom,
         hosts: const [
@@ -336,11 +347,11 @@ void main() {
       );
 
       expect(merged, const [
-        'http://192.168.2.20:8096',
         'http://192.168.1.10:8096',
-        'http://100.64.1.2:8096',
         'http://100.64.9.9:8096',
         'https://public.example.com:8096',
+        'http://192.168.2.20:8096',
+        'http://100.64.1.2:8096',
       ]);
     });
 
@@ -406,8 +417,8 @@ void main() {
 
       final effective = updater.getEffectiveSourceUrls();
       expect(effective, const [
-        'http://192.168.2.20:8899',
         'http://192.168.1.10:8899',
+        'http://192.168.2.20:8899',
         'http://100.64.1.2:8899',
         'https://github.com/owner/repo',
       ]);
@@ -415,10 +426,12 @@ void main() {
       final outcome = await updater.checkForUpdatesDetailed(recordResult: false);
       expect(outcome.hasUpdate, isTrue);
       expect(outcome.updateInfo!.sourceUrl, 'http://100.64.1.2:8899');
+      // 命中第 1 个可达源后会继续核对后续源（防止被旧版源屏蔽新版），最终仍选中最高版本源。
       expect(probedOrder, const [
-        'http://192.168.2.20:8899',
         'http://192.168.1.10:8899',
+        'http://192.168.2.20:8899',
         'http://100.64.1.2:8899',
+        'https://github.com/owner/repo',
       ]);
     });
 
@@ -430,6 +443,7 @@ void main() {
         jsonEncode(['http://192.168.1.10:8096']),
       );
       await GStorage.putSetting(SettingsKeys.jellyfinUsername, 'tester');
+      await GStorage.putSetting(SettingsKeys.jellyfinServerId, 'srv-home-01');
 
       final emptyReg = ServiceHostRegistry.forTest();
       final svcEmpty = JellyfinService(hostRegistry: emptyReg);
@@ -476,6 +490,7 @@ void main() {
               reason: '可连接',
               statusCode: 200,
               latency: const Duration(milliseconds: 8),
+              serverId: 'srv-home-01',
             );
           }
           if (url == 'http://100.64.1.2:8096') {
@@ -485,6 +500,7 @@ void main() {
               reason: '可连接',
               statusCode: 200,
               latency: const Duration(milliseconds: 65),
+              serverId: 'srv-home-01',
             );
           }
           return JellyfinEndpointProbeResult(
@@ -570,6 +586,7 @@ void main() {
               reason: '可连接',
               statusCode: 200,
               latency: const Duration(milliseconds: 5),
+              serverFingerprint: 'komga-home-01',
             );
           }
           if (url == 'http://100.64.1.2:25600') {
@@ -579,6 +596,7 @@ void main() {
               reason: '可连接',
               statusCode: 200,
               latency: const Duration(milliseconds: 50),
+              serverFingerprint: 'komga-home-01',
             );
           }
           return MangaServerEndpointProbeResult(
@@ -602,6 +620,7 @@ void main() {
         authMode: MangaServerAuthMode.apiKey,
         credentials: const MangaServerCredentials(apiKey: 'demo-key'),
         allowInsecureTls: false,
+        serverFingerprint: 'komga-home-01',
       );
 
       // 外出：命中派生 Tailscale 地址
@@ -677,20 +696,29 @@ void main() {
         const ['http://home.example.com:9321', 'http://100.64.1.2:9321'],
       );
 
-      // Jellyfin 保留手动覆盖为 LAN 的域名优先顺序
+      // Jellyfin：同档内用户手填 LAN 优先于派生 LAN；手填不可达时按手动覆盖的 LAN 类型优先选中派生域名（需通过 ServerId 校验）
       await GStorage.putSetting(
         SettingsKeys.jellyfinServerUrls,
         jsonEncode(['http://192.168.1.10:8096']),
       );
       await GStorage.putSetting(SettingsKeys.jellyfinUsername, 'tester');
+      await GStorage.putSetting(SettingsKeys.jellyfinServerId, 'srv-override-01');
       final jfProber = JellyfinEndpointProber(
         probeOverride: (url, {required timeout, cancelToken}) async {
+          if (url == 'http://192.168.1.10:8096') {
+            return JellyfinEndpointProbeResult(
+              url: url,
+              status: JellyfinEndpointStatus.connectionRefused,
+              reason: '拒绝连接',
+            );
+          }
           return JellyfinEndpointProbeResult(
             url: url,
             status: JellyfinEndpointStatus.reachable,
             reason: '可连接',
             statusCode: 200,
             latency: const Duration(milliseconds: 10),
+            serverId: 'srv-override-01',
           );
         },
       );
@@ -713,6 +741,9 @@ void main() {
           required timeout,
           cancelToken,
         }) async {
+          final fp = serverType == MangaServerType.komga
+              ? 'fp-komga-a'
+              : 'fp-kavita-b';
           if (url.contains('192.168.1.10') && lanOk) {
             return MangaServerEndpointProbeResult(
               url: url,
@@ -720,6 +751,7 @@ void main() {
               reason: '可连接',
               statusCode: 200,
               latency: const Duration(milliseconds: 5),
+              serverFingerprint: fp,
             );
           }
           if (url.contains('100.64.1.2')) {
@@ -729,6 +761,7 @@ void main() {
               reason: '可连接',
               statusCode: 200,
               latency: const Duration(milliseconds: 40),
+              serverFingerprint: fp,
             );
           }
           return MangaServerEndpointProbeResult(
@@ -746,6 +779,7 @@ void main() {
         authMode: MangaServerAuthMode.apiKey,
         credentials: const MangaServerCredentials(apiKey: 'k1'),
         allowInsecureTls: false,
+        serverFingerprint: 'fp-komga-a',
       );
       final sB = await msService.saveServer(
         type: MangaServerType.kavita,
@@ -754,6 +788,7 @@ void main() {
         authMode: MangaServerAuthMode.apiKey,
         credentials: const MangaServerCredentials(apiKey: 'k2'),
         allowInsecureTls: false,
+        serverFingerprint: 'fp-kavita-b',
       );
       await msService.probeAndSelectServer(sA.id);
       await msService.probeAndSelectServer(sB.id);
@@ -803,8 +838,8 @@ void main() {
 
       final candidates = resolveDanmakuApiCandidates(registry: reg);
       expect(candidates, const [
-        'http://192.168.2.20:9321',
         'http://192.168.1.10:9321',
+        'http://192.168.2.20:9321',
         'http://100.64.1.2:9321',
         officialDanmakuApiServer,
       ]);
@@ -814,7 +849,11 @@ void main() {
       dio.httpClientAdapter = _FakeDanmakuHttpAdapter((options) async {
         requestedUrls.add(options.uri.toString());
         if (options.uri.host == '100.64.1.2') {
-          expect(options.queryParameters['token'], 'tok123');
+          // 自建弹幕 token 通过 HTTP Header 传递，不得拼进 URL query
+          expect(options.queryParameters.containsKey('token'), isFalse);
+          expect(options.uri.query.contains('tok123'), isFalse);
+          expect(options.headers['Authorization'], 'Bearer tok123');
+          expect(options.headers['X-Token'], 'tok123');
           expect(options.headers.containsKey('X-Signature'), isFalse);
           return ResponseBody.fromString(
             '{"animes":[]}',
@@ -1065,6 +1104,863 @@ void main() {
           await importServiceHostsFromExistingSettings(registry: reg);
       expect(manualImported, 4);
       reg.dispose();
+    });
+  });
+
+  group('7. 2.9.7 对抗性回归（畸形主机、首事件切网、在途探测、手动类型代理旁路、探测隔离）', () {
+    test('拒绝畸形/非 ASCII/非法协议/越界端口输入，并正确识别展开 IPv6 回环与去重 ID', () async {
+      const invalidInputs = <String>[
+        '',
+        '   ',
+        '我的电脑',
+        'http://我的电脑:8096',
+        'ftp://192.168.1.10',
+        'javascript:alert(1)',
+        'http://nas.local:99999',
+        'http://nas.local:0',
+        '192.168.1.999',
+        '12345',
+        'foo..bar',
+        '-bad-.example.com',
+        'user:pass@192.168.1.10',
+        'not_a_url',
+      ];
+      for (final raw in invalidInputs) {
+        expect(
+          normalizeServiceHost(raw),
+          isEmpty,
+          reason: '"$raw" 应被拒绝',
+        );
+      }
+
+      expect(
+        ServiceEndpointSpec.extractFromUrl('http://192.168.1.10:99999'),
+        isNull,
+      );
+      expect(
+        classifyServiceHost('0:0:0:0:0:0:0:1'),
+        ServiceHostType.lan,
+      );
+      expect(
+        deriveServiceUrl(host: 'http://192.168.1.10.', port: 8096),
+        'http://192.168.1.10:8096',
+      );
+
+      // 重复 ID 在 importHosts 时应自动重新分配，防止互相覆盖
+      final reg = ServiceHostRegistry.forTest();
+      await reg.importHosts(const [
+        ServiceHost(
+          id: 'dup_id',
+          label: 'LAN',
+          host: '192.168.1.10',
+          type: ServiceHostType.lan,
+        ),
+        ServiceHost(
+          id: 'dup_id',
+          label: 'TS',
+          host: '100.64.1.2',
+          type: ServiceHostType.tailscale,
+        ),
+      ]);
+      expect(reg.hosts.length, 2);
+      expect(reg.hosts.map((h) => h.id).toSet().length, 2);
+
+      // 并发写操作串行化不丢状态
+      await Future.wait([
+        reg.setHostEnabled(reg.hosts[0].id, false),
+        reg.setHostEnabled(reg.hosts[1].id, false),
+      ]);
+      expect(reg.enabledHosts, isEmpty);
+      reg.dispose();
+    });
+
+    test('NetworkConnectivityMonitor 初始化基线后，首次真实网络切换即触发缓存清理且 stop 重置基线', () async {
+      final controller = StreamController<List<ConnectivityResult>>.broadcast();
+      var invalidations = 0;
+      final monitor = NetworkConnectivityMonitor.forTest(
+        connectivityStream: controller.stream,
+        initialConnectivityLoader: () async => const [
+          ConnectivityResult.mobile,
+          ConnectivityResult.vpn,
+        ],
+      );
+      monitor.registerInvalidationHook(() => invalidations++);
+      monitor.start();
+      await Future<void>.delayed(Duration.zero);
+
+      // 首次真实流事件切到 Wi-Fi，必须立即触发缓存失效而非被当成基线吞掉
+      controller.add(const [ConnectivityResult.wifi]);
+      await Future<void>.delayed(Duration.zero);
+      expect(invalidations, 1);
+
+      // 重复同一状态不重复触发
+      controller.add(const [ConnectivityResult.wifi]);
+      await Future<void>.delayed(Duration.zero);
+      expect(invalidations, 1);
+
+      // stop() 应清空旧基线，重启后首次切换再次生效
+      await monitor.stop();
+      monitor.start();
+      await Future<void>.delayed(Duration.zero);
+      controller.add(const [ConnectivityResult.ethernet]);
+      await Future<void>.delayed(Duration.zero);
+      expect(invalidations, 2);
+
+      await monitor.stop();
+      monitor.dispose();
+      await controller.close();
+    });
+
+    test('手动覆盖为局域网的域名在代理旁路与 LAN 优先缓存判定中均生效，IPv6 ULA/Tailscale 也旁路代理', () async {
+      const config = NetworkConfig(proxyHost: '127.0.0.1', proxyPort: 7890);
+      expect(NetworkConfig.isLanOrLoopbackHost('fd7a:115c:a1e0::1'), isTrue);
+      expect(NetworkConfig.isLanOrLoopbackHost('fc00::1'), isTrue);
+      expect(NetworkConfig.isLanOrLoopbackHost('fe80::1'), isTrue);
+      expect(NetworkConfig.isLanOrLoopbackHost('0:0:0:0:0:0:0:1'), isTrue);
+      expect(NetworkConfig.isLanOrLoopbackHost('::ffff:192.168.1.10'), isTrue);
+
+      await ServiceHostRegistry.instance.replaceAll(const [
+        ServiceHost(
+          id: 'manual_lan',
+          label: '内网域名',
+          host: 'home.example.com',
+          type: ServiceHostType.lan,
+          typeOverridden: true,
+        ),
+        ServiceHost(
+          id: 'ts',
+          label: 'TS',
+          host: '100.64.1.2',
+          type: ServiceHostType.tailscale,
+        ),
+      ]);
+      addTearDown(() async {
+        await ServiceHostRegistry.instance.clear();
+      });
+
+      final uri = Uri.parse('http://home.example.com:8096/System/Info/Public');
+      expect(config.shouldBypassProxy(uri), isTrue);
+      expect(shouldBypassJellyfinProxy(uri), isTrue);
+      expect(shouldBypassMangaServerProxy(uri), isTrue);
+      expect(shouldBypassUpdateProxy(uri), isTrue);
+
+      // 缓存为 Tailscale，但候选中存在手动标记为 LAN 的 home.example.com -> 不应粘滞在 Tailscale
+      expect(
+        shouldPreferCachedJellyfinUrl(
+          'http://100.64.1.2:8096',
+          const ['http://home.example.com:8096', 'http://100.64.1.2:8096'],
+        ),
+        isFalse,
+      );
+      expect(
+        shouldPreferCachedMangaServerUrl(
+          'http://100.64.1.2:25600',
+          const ['http://home.example.com:25600', 'http://100.64.1.2:25600'],
+        ),
+        isFalse,
+      );
+    });
+
+    test('在途旧探测完成晚于 invalidateProbeCache 时，不得回写脏缓存与 activeServerUrl', () async {
+      await GStorage.putSetting(
+        SettingsKeys.jellyfinServerUrls,
+        jsonEncode(['http://192.168.1.10:8096', 'http://100.64.1.2:8096']),
+      );
+      await GStorage.putSetting(SettingsKeys.jellyfinActiveServerUrl, '');
+      await GStorage.flushSettings();
+
+      final completer = Completer<JellyfinEndpointProbeResult>();
+      var callCount = 0;
+      final prober = JellyfinEndpointProber(
+        probeOverride: (url, {required timeout, cancelToken}) {
+          callCount++;
+          if (callCount <= 2) {
+            if (url == 'http://100.64.1.2:8096') {
+              return completer.future;
+            }
+            return Future.value(
+              JellyfinEndpointProbeResult(
+                url: url,
+                status: JellyfinEndpointStatus.connectionRefused,
+                reason: '拒绝连接',
+              ),
+            );
+          }
+          return Future.value(
+            JellyfinEndpointProbeResult(
+              url: url,
+              status: JellyfinEndpointStatus.reachable,
+              reason: '可连接',
+              statusCode: 200,
+              latency: const Duration(milliseconds: 5),
+            ),
+          );
+        },
+      );
+
+      final reg = ServiceHostRegistry.forTest();
+      final service = JellyfinService(prober: prober, hostRegistry: reg);
+
+      final staleFuture = service.probeAndSelectServer(preferCached: false);
+      await Future<void>.delayed(Duration.zero);
+
+      // 探测在途时发生网络切换失效
+      service.invalidateProbeCache();
+
+      // 旧 Tailscale 探测随后返回成功 -> 不应写入 activeServerUrl 或缓存
+      completer.complete(
+        const JellyfinEndpointProbeResult(
+          url: 'http://100.64.1.2:8096',
+          status: JellyfinEndpointStatus.reachable,
+          reason: '可连接',
+          statusCode: 200,
+          latency: Duration(milliseconds: 80),
+        ),
+      );
+      await staleFuture;
+
+      expect(
+        GStorage.getSetting(SettingsKeys.jellyfinActiveServerUrl),
+        isEmpty,
+      );
+
+      // 下一次探测仍然发起新探测（不会被旧结果填进 TTL 缓存），命中 LAN
+      final fresh = await service.probeAndSelectServer();
+      expect(fresh.selectedUrl, 'http://192.168.1.10:8096');
+
+      service.dispose();
+      reg.dispose();
+    });
+
+    test('ServiceHostProber 单格异常不会拖垮其他健康主机的并发探测', () async {
+      final prober = ServiceHostProber(
+        probeOverride: (host, target, timeout) async {
+          if (host.id == 'bad') {
+            throw StateError('boom');
+          }
+          return ServiceCellProbeResult(
+            kind: target.kind,
+            status: ServiceCellProbeStatus.reachable,
+            statusCode: 200,
+            latency: const Duration(milliseconds: 4),
+          );
+        },
+      );
+      const hosts = [
+        ServiceHost(
+          id: 'bad',
+          label: '坏主机',
+          host: '192.168.1.99',
+          type: ServiceHostType.lan,
+        ),
+        ServiceHost(
+          id: 'good',
+          label: '好主机',
+          host: '192.168.1.10',
+          type: ServiceHostType.lan,
+        ),
+      ];
+      const targets = [
+        ServiceProbeTarget(
+          kind: ManagedServiceKind.jellyfin,
+          configured: true,
+          spec: ServiceEndpointSpec(scheme: 'http', port: 8096),
+          probePath: '/System/Info/Public',
+        ),
+      ];
+
+      final results = await prober.probeAllHosts(hosts, targets: targets);
+      expect(
+        results['bad']?.cellFor(ManagedServiceKind.jellyfin)?.status,
+        ServiceCellProbeStatus.unknownError,
+      );
+      expect(
+        results['good']?.cellFor(ManagedServiceKind.jellyfin)?.status,
+        ServiceCellProbeStatus.reachable,
+      );
+    });
+  });
+
+  group('8. 2.9.8 收口回归（P0-1 身份校验 / P1-1 同类型切网 / P1-2 并发上限与页面销毁取消）', () {
+    setUp(() async {
+      await GStorage.putSetting(SettingsKeys.serviceHosts, '[]');
+      await GStorage.putSetting(SettingsKeys.jellyfinServerUrl, '');
+      await GStorage.putSetting(SettingsKeys.jellyfinServerUrls, '');
+      await GStorage.putSetting(SettingsKeys.jellyfinActiveServerUrl, '');
+      await GStorage.putSetting(SettingsKeys.jellyfinServerId, '');
+      await GStorage.putSetting(SettingsKeys.jellyfinUsername, '');
+      await GStorage.putSetting(SettingsKeys.jellyfinPassword, '');
+      await GStorage.putSetting(SettingsKeys.jellyfinAccessToken, '');
+      await GStorage.putSetting(SettingsKeys.jellyfinUserId, '');
+      await GStorage.putSetting(SettingsKeys.mangaServers, '[]');
+      await GStorage.putSetting(SettingsKeys.mangaServerCredentials, '{}');
+      await GStorage.flushSettings();
+      ServiceHostRegistry.instance.resetMemoryForTest();
+    });
+
+    test('P0-1 Jellyfin：两台假服务器（一匹配一不匹配）必选匹配实例；都不匹配时不自动选中', () async {
+      await _runWithDirectHttp(() async {
+        final rogueServer = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+        final mineServer = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+        try {
+          rogueServer.listen((request) {
+            request.response
+              ..statusCode = HttpStatus.ok
+              ..headers.contentType = ContentType.json
+              ..write(
+                jsonEncode({
+                  'Id': 'other-person-jellyfin-id',
+                  'ServerName': 'Rogue LAN Jellyfin',
+                  'Version': '10.9.0',
+                }),
+              );
+            unawaited(request.response.close());
+          });
+          mineServer.listen((request) {
+            request.response
+              ..statusCode = HttpStatus.ok
+              ..headers.contentType = ContentType.json
+              ..write(
+                jsonEncode({
+                  'Id': 'my-trusted-jellyfin-id',
+                  'ServerName': 'My Home Jellyfin',
+                  'Version': '10.9.11',
+                }),
+              );
+            unawaited(request.response.close());
+          });
+
+          final rogueUrl = 'http://127.0.0.1:${rogueServer.port}';
+          final mineUrl = 'http://127.0.0.1:${mineServer.port}';
+          final prober = JellyfinEndpointProber();
+
+          // 1. 即使不匹配的服务器排在前面，也必须排除并选中 ServerId 匹配的那台
+          final matchedReport = await prober.probeCandidates(
+            <String>[rogueUrl, mineUrl],
+            useCacheFirst: false,
+            waitForAll: true,
+            expectedServerId: 'my-trusted-jellyfin-id',
+            derivedUrls: <String>{rogueUrl, mineUrl},
+          );
+          expect(matchedReport.selectedUrl, mineUrl);
+          expect(
+            matchedReport.resultFor(rogueUrl)?.status,
+            JellyfinEndpointStatus.identityMismatch,
+          );
+          expect(
+            matchedReport.resultFor(mineUrl)?.status,
+            JellyfinEndpointStatus.reachable,
+          );
+          expect(
+            matchedReport.resultFor(mineUrl)?.serverId,
+            'my-trusted-jellyfin-id',
+          );
+
+          // 2. 两台都不匹配时，绝不自动选中任何地址
+          final mismatchReport = await prober.probeCandidates(
+            <String>[rogueUrl, mineUrl],
+            useCacheFirst: false,
+            waitForAll: true,
+            expectedServerId: 'completely-different-server-id',
+            derivedUrls: <String>{rogueUrl, mineUrl},
+          );
+          expect(mismatchReport.selectedUrl, isNull);
+          expect(
+            mismatchReport.resultFor(rogueUrl)?.status,
+            JellyfinEndpointStatus.identityMismatch,
+          );
+          expect(
+            mismatchReport.resultFor(mineUrl)?.status,
+            JellyfinEndpointStatus.identityMismatch,
+          );
+        } finally {
+          await rogueServer.close(force: true);
+          await mineServer.close(force: true);
+        }
+      });
+    });
+
+    test('P0-1 Jellyfin：首次配置拒绝未绑定派生地址并记住 ServerId；换机自动探测拦截，显式测试保存后更新绑定', () async {
+      await _runWithDirectHttp(() async {
+        final serverV1 = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+        try {
+          var currentServerId = 'jf-machine-old';
+          serverV1.listen((request) async {
+            if (request.uri.path == '/System/Info/Public') {
+              request.response
+                ..statusCode = HttpStatus.ok
+                ..headers.contentType = ContentType.json
+                ..write(
+                  jsonEncode({
+                    'Id': currentServerId,
+                    'ServerName': 'NAS',
+                    'Version': '10.9.11',
+                  }),
+                );
+            } else if (request.uri.path == '/Users/AuthenticateByName') {
+              request.response
+                ..statusCode = HttpStatus.ok
+                ..headers.contentType = ContentType.json
+                ..write(
+                  jsonEncode({
+                    'AccessToken': 'tok-ok',
+                    'ServerId': currentServerId,
+                    'User': {'Id': 'u1', 'Name': 'tester'},
+                  }),
+                );
+            } else {
+              request.response.statusCode = HttpStatus.notFound;
+            }
+            await request.response.close();
+          });
+
+          final userUrl = 'http://127.0.0.1:${serverV1.port}';
+          final derivedProber = JellyfinEndpointProber(
+            probeOverride: (url, {required timeout, cancelToken}) async {
+              if (url == 'http://192.168.2.20:${serverV1.port}') {
+                return JellyfinEndpointProbeResult(
+                  url: url,
+                  status: JellyfinEndpointStatus.reachable,
+                  statusCode: 200,
+                  reason: '可连接',
+                  serverId: 'jf-machine-other',
+                );
+              }
+              if (url == 'http://100.64.1.2:${serverV1.port}') {
+                return JellyfinEndpointProbeResult(
+                  url: url,
+                  status: JellyfinEndpointStatus.reachable,
+                  statusCode: 200,
+                  reason: '可连接',
+                  serverId: currentServerId,
+                );
+              }
+              return JellyfinEndpointProber().probeUrl(
+                url,
+                timeout: timeout,
+                cancelToken: cancelToken,
+              );
+            },
+          );
+
+          final reg = ServiceHostRegistry.forTest(
+            initialHosts: const [
+              ServiceHost(
+                id: 'rogue_lan',
+                label: '其他局域网机',
+                host: '192.168.2.20',
+                type: ServiceHostType.lan,
+              ),
+              ServiceHost(
+                id: 'my_ts',
+                label: '我的 TS',
+                host: '100.64.1.2',
+                type: ServiceHostType.tailscale,
+              ),
+            ],
+          );
+          final service = JellyfinService(prober: derivedProber, hostRegistry: reg);
+          try {
+            // 1. 首次配置：无已保存 ServerId，手填地址优先且记住 ServerId
+            await service.testAndSaveConnection(
+              serverUrls: <String>[userUrl],
+              username: 'tester',
+              password: 'pw',
+            );
+            expect(service.loadConfig().serverId, 'jf-machine-old');
+            expect(service.loadConfig().activeServerUrl, userUrl);
+
+            // 2. 换机（同一 IP 背后换成了新机器 ServerId）：自动探测必须拦截，不得自动连上
+            currentServerId = 'jf-machine-new';
+            service.invalidateProbeCache();
+            await expectLater(
+              service.probeAndSelectServer(preferCached: false),
+              throwsA(anything),
+            );
+
+            // 3. 用户显式点击「测试并保存」（手填地址）：允许更新绑定到新机器 ServerId
+            await service.testAndSaveConnection(
+              serverUrls: <String>[userUrl],
+              username: 'tester',
+              password: 'pw',
+            );
+            expect(service.loadConfig().serverId, 'jf-machine-new');
+
+            // 4. 自审回归：换机修改全部手填地址（saveConfig），即使存在相同端口的共享主机派生地址，
+            //    也必须清空旧 ServerId 与旧活跃地址；且无 ServerId 时 loadConfig 绝不采信历史派生活跃地址。
+            await GStorage.putSetting(
+              SettingsKeys.jellyfinActiveServerUrl,
+              'http://100.64.1.2:${serverV1.port}',
+            );
+            await service.saveConfig(
+              serverUrls: <String>['http://192.168.88.88:${serverV1.port}'],
+              username: 'tester',
+              password: 'pw',
+            );
+            expect(service.loadConfig().serverId, isEmpty);
+            expect(service.loadConfig().activeServerUrl, isEmpty);
+            // 模拟旧版升级/备份恢复残留派生活跃地址且无 ServerId -> loadConfig 必须过滤掉派生 activeServerUrl
+            await GStorage.putSetting(
+              SettingsKeys.jellyfinActiveServerUrl,
+              'http://100.64.1.2:${serverV1.port}',
+            );
+            expect(service.loadConfig().activeServerUrl, isEmpty);
+            expect(
+              service.loadConfig().effectiveServerUrl,
+              'http://192.168.88.88:${serverV1.port}',
+            );
+          } finally {
+            service.dispose();
+            reg.dispose();
+          }
+        } finally {
+          await serverV1.close(force: true);
+        }
+      });
+    });
+
+    test('P0-1 Komga/Kavita：指纹匹配才自动切换派生地址；无指纹时退化为用户显式确认', () async {
+      final reg = ServiceHostRegistry.forTest(
+        initialHosts: const [
+          ServiceHost(
+            id: 'ts',
+            label: 'TS',
+            host: '100.64.1.2',
+            type: ServiceHostType.tailscale,
+          ),
+          ServiceHost(
+            id: 'rogue',
+            label: '陌生主机',
+            host: '192.168.2.99',
+            type: ServiceHostType.lan,
+          ),
+        ],
+      );
+
+      String? tsFingerprint;
+      const rogueFingerprint = 'wrong-instance';
+      final prober = MangaServerEndpointProber(
+        probeOverride: (
+          url, {
+          required serverType,
+          required allowInsecureTls,
+          required timeout,
+          cancelToken,
+        }) async {
+          if (url == 'http://192.168.1.10:25600') {
+            return MangaServerEndpointProbeResult(
+              url: url,
+              status: MangaServerEndpointStatus.connectionRefused,
+              reason: '拒绝连接',
+            );
+          }
+          if (url == 'http://192.168.2.99:25600') {
+            return MangaServerEndpointProbeResult(
+              url: url,
+              status: MangaServerEndpointStatus.reachable,
+              statusCode: 401,
+              reason: '可连接',
+              serverFingerprint: rogueFingerprint,
+            );
+          }
+          if (url == 'http://100.64.1.2:25600') {
+            return MangaServerEndpointProbeResult(
+              url: url,
+              status: MangaServerEndpointStatus.reachable,
+              statusCode: 401,
+              reason: '可连接',
+              serverFingerprint: tsFingerprint,
+            );
+          }
+          return MangaServerEndpointProbeResult(
+            url: url,
+            status: MangaServerEndpointStatus.timeout,
+            reason: '超时',
+          );
+        },
+      );
+
+      final service = MangaServerService(prober: prober, hostRegistry: reg);
+      addTearDown(() {
+        service.dispose();
+        reg.dispose();
+      });
+
+      // 场景 A：无公开实例指纹 -> 未确认的派生地址一律被拒（退化为用户显式确认）
+      final savedNoFp = await service.saveServer(
+        type: MangaServerType.komga,
+        name: 'NoFP Komga',
+        serverUrls: const ['http://192.168.1.10:25600'],
+        authMode: MangaServerAuthMode.apiKey,
+        credentials: const MangaServerCredentials(apiKey: 'k'),
+        allowInsecureTls: false,
+      );
+      await expectLater(
+        service.probeAndSelectServer(savedNoFp.id, preferCached: false),
+        throwsA(anything),
+      );
+      expect(
+        service.lastProbeResultsFor(savedNoFp.id)['http://100.64.1.2:25600']?.status,
+        MangaServerEndpointStatus.confirmationRequired,
+      );
+
+      // 用户显式确认该派生地址后，允许自动选中
+      await service.confirmDerivedServerUrl(
+        savedNoFp.id,
+        'http://100.64.1.2:25600',
+      );
+      final confirmedReport = await service.probeAndSelectServer(
+        savedNoFp.id,
+        preferCached: false,
+      );
+      expect(confirmedReport.selectedUrl, 'http://100.64.1.2:25600');
+
+      // 场景 B：有实例指纹 -> 排除不匹配的局域网陌生实例，精准选中指纹匹配的 Tailscale 实例
+      tsFingerprint = 'my-komga-fp';
+      final savedWithFp = await service.saveServer(
+        type: MangaServerType.komga,
+        name: 'WithFP Komga',
+        serverUrls: const ['http://192.168.1.10:25600'],
+        authMode: MangaServerAuthMode.apiKey,
+        credentials: const MangaServerCredentials(apiKey: 'k'),
+        allowInsecureTls: false,
+        serverFingerprint: 'my-komga-fp',
+      );
+      final fpReport = await service.probeAndSelectServer(
+        savedWithFp.id,
+        preferCached: false,
+      );
+      expect(fpReport.selectedUrl, 'http://100.64.1.2:25600');
+      expect(
+        fpReport.resultFor('http://192.168.2.99:25600')?.status,
+        MangaServerEndpointStatus.identityMismatch,
+      );
+
+      // 场景 C：替换全部手填地址（换机）必须清除旧指纹、旧确认列表和旧派生活跃地址
+      final replaced = await service.saveServer(
+        id: savedWithFp.id,
+        type: MangaServerType.komga,
+        name: 'New Komga',
+        serverUrls: const ['http://192.168.99.99:25600'],
+        authMode: MangaServerAuthMode.apiKey,
+        credentials: const MangaServerCredentials(apiKey: 'k'),
+        allowInsecureTls: false,
+      );
+      expect(replaced.serverFingerprint, isEmpty);
+      expect(replaced.confirmedDerivedUrls, isEmpty);
+      expect(replaced.activeServerUrl, 'http://192.168.99.99:25600');
+      expect(replaced.effectiveServerUrl, 'http://192.168.99.99:25600');
+    });
+
+    test('P1-1 同类型网络（Wi-Fi → Wi-Fi）网段变化触发一次失效；无网段标识时回到前台退化失效一次', () async {
+      // 1. 同类型网络（{wifi} → {wifi}），网段指纹变化 -> 触发一次失效
+      var currentFingerprint = 'wlan0:v4:192.168.1.42';
+      final controller = StreamController<List<ConnectivityResult>>.broadcast();
+      var invalidations = 0;
+      final monitor = NetworkConnectivityMonitor.forTest(
+        connectivityStream: controller.stream,
+        initialConnectivityLoader: () async => const [ConnectivityResult.wifi],
+        networkFingerprintLoader: () async => currentFingerprint,
+      );
+      monitor.registerInvalidationHook(() => invalidations++);
+      monitor.start();
+      await Future<void>.delayed(Duration.zero);
+
+      // 同一 Wi-Fi 同一网段重复事件 -> 不误触发
+      controller.add(const [ConnectivityResult.wifi]);
+      await Future<void>.delayed(Duration.zero);
+      expect(invalidations, 0);
+
+      // 切换到另一个局域网 Wi-Fi（仍为 {wifi}，但网段指纹变化）-> 触发一次失效
+      currentFingerprint = 'wlan0:v4:192.168.50.18';
+      controller.add(const [ConnectivityResult.wifi]);
+      await Future<void>.delayed(Duration.zero);
+      expect(invalidations, 1);
+
+      // 新网段稳定后再收到重复事件 -> 不重复触发
+      controller.add(const [ConnectivityResult.wifi]);
+      await Future<void>.delayed(Duration.zero);
+      expect(invalidations, 1);
+
+      await monitor.stop();
+      monitor.dispose();
+      await controller.close();
+
+      // 2. 无法获取网段/SSID 标识 -> 退化为「回到前台强制失效一次短期缓存」
+      final fallbackController =
+          StreamController<List<ConnectivityResult>>.broadcast();
+      var fallbackInvalidations = 0;
+      final fallbackMonitor = NetworkConnectivityMonitor.forTest(
+        connectivityStream: fallbackController.stream,
+        initialConnectivityLoader: () async => const [ConnectivityResult.wifi],
+        networkFingerprintLoader: () async => null,
+      );
+      fallbackMonitor.registerInvalidationHook(() => fallbackInvalidations++);
+      fallbackMonitor.start();
+      await Future<void>.delayed(Duration.zero);
+
+      fallbackMonitor.handleAppLifecycleState(AppLifecycleState.paused);
+      fallbackMonitor.handleAppLifecycleState(AppLifecycleState.resumed);
+      await Future<void>.delayed(Duration.zero);
+      expect(fallbackInvalidations, 1);
+
+      await fallbackMonitor.stop();
+      fallbackMonitor.dispose();
+      await fallbackController.close();
+    });
+
+    test('P1-2 ServiceHostProber：8 台主机 × 4 服务严格遵守并发上限（≤5）', () async {
+      var activeInFlight = 0;
+      var peakInFlight = 0;
+      var completedCount = 0;
+
+      final prober = ServiceHostProber(
+        maxConcurrency: 5,
+        cancellableProbeOverride: (host, target, timeout, cancelToken) async {
+          activeInFlight++;
+          if (activeInFlight > peakInFlight) {
+            peakInFlight = activeInFlight;
+          }
+          await Future<void>.delayed(const Duration(milliseconds: 12));
+          activeInFlight--;
+          completedCount++;
+          return ServiceCellProbeResult(
+            kind: target.kind,
+            status: ServiceCellProbeStatus.reachable,
+            statusCode: 200,
+            latency: const Duration(milliseconds: 12),
+          );
+        },
+      );
+
+      final hosts = List<ServiceHost>.generate(
+        8,
+        (i) => ServiceHost(
+          id: 'h_$i',
+          label: '主机 $i',
+          host: '192.168.1.${10 + i}',
+          type: ServiceHostType.lan,
+        ),
+      );
+      final targets = const <ServiceProbeTarget>[
+        ServiceProbeTarget(
+          kind: ManagedServiceKind.jellyfin,
+          configured: true,
+          spec: ServiceEndpointSpec(scheme: 'http', port: 8096),
+          probePath: '/System/Info/Public',
+        ),
+        ServiceProbeTarget(
+          kind: ManagedServiceKind.mangaServer,
+          configured: true,
+          spec: ServiceEndpointSpec(scheme: 'http', port: 25600),
+          probePath: '/api/v1/libraries',
+        ),
+        ServiceProbeTarget(
+          kind: ManagedServiceKind.updateSource,
+          configured: true,
+          spec: ServiceEndpointSpec(
+            scheme: 'http',
+            port: 8899,
+            path: '/update.json',
+          ),
+        ),
+        ServiceProbeTarget(
+          kind: ManagedServiceKind.danmaku,
+          configured: true,
+          spec: ServiceEndpointSpec(scheme: 'http', port: 9321),
+          probePath: '/api/v2/search/episodes',
+        ),
+      ];
+
+      final results = await prober.probeAllHosts(hosts, targets: targets);
+      expect(results.length, 8);
+      expect(completedCount, 32);
+      expect(peakInFlight, lessThanOrEqualTo(5));
+      expect(peakInFlight, greaterThan(1));
+    });
+
+    testWidgets('P1-2 ServiceHostsPage：dispose 时立即取消未完成请求，无残留任务启动',
+        (tester) async {
+      final registry = ServiceHostRegistry.forTest(
+        initialHosts: List<ServiceHost>.generate(
+          6,
+          (i) => ServiceHost(
+            id: 'host_$i',
+            label: '主机 $i',
+            host: '192.168.1.${20 + i}',
+            type: ServiceHostType.lan,
+          ),
+        ),
+      );
+      addTearDown(registry.dispose);
+
+      const targets = <ServiceProbeTarget>[
+        ServiceProbeTarget(
+          kind: ManagedServiceKind.jellyfin,
+          configured: true,
+          spec: ServiceEndpointSpec(scheme: 'http', port: 8096),
+          probePath: '/System/Info/Public',
+        ),
+        ServiceProbeTarget(
+          kind: ManagedServiceKind.mangaServer,
+          configured: true,
+          spec: ServiceEndpointSpec(scheme: 'http', port: 25600),
+          probePath: '/api/v1/libraries',
+        ),
+      ];
+
+      var startedRequests = 0;
+      var cancelledCount = 0;
+      CancelToken? capturedToken;
+
+      final prober = ServiceHostProber(
+        maxConcurrency: 4,
+        cancellableProbeOverride: (host, target, timeout, cancelToken) {
+          startedRequests++;
+          capturedToken = cancelToken;
+          final completer = Completer<ServiceCellProbeResult>();
+          cancelToken?.whenCancel.then((_) {
+            cancelledCount++;
+            if (!completer.isCompleted) {
+              completer.complete(
+                ServiceCellProbeResult(
+                  kind: target.kind,
+                  status: ServiceCellProbeStatus.unknownError,
+                ),
+              );
+            }
+          });
+          return completer.future;
+        },
+      );
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: ServiceHostsPage(
+            registry: registry,
+            prober: prober,
+            targetsResolver: () => targets,
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      await tester.tap(
+        find.byKey(const ValueKey<String>('service_hosts_probe_button')),
+      );
+      await tester.pump();
+
+      // 6 主机 × 2 服务 = 12 个任务，但并发上限为 4，仅前 4 个进入执行
+      expect(startedRequests, 4);
+      expect(capturedToken?.isCancelled, isFalse);
+
+      // 销毁页面 -> 取消所有在途请求，排队中的剩余 8 个任务永不启动
+      await tester.pumpWidget(const SizedBox.shrink());
+      await tester.pump();
+
+      expect(capturedToken?.isCancelled, isTrue);
+      expect(cancelledCount, 4);
+      expect(startedRequests, 4);
     });
   });
 }

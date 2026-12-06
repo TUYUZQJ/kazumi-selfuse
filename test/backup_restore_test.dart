@@ -32,6 +32,7 @@ import 'package:kazumi/services/backup/backup_crypto.dart';
 import 'package:kazumi/services/backup/backup_models.dart';
 import 'package:kazumi/services/backup/backup_service.dart';
 import 'package:kazumi/services/jellyfin/jellyfin_service.dart';
+import 'package:kazumi/services/network/service_host.dart';
 import 'package:kazumi/services/storage/storage.dart';
 import 'package:kazumi/services/sync/webdav.dart';
 import 'package:path/path.dart' as p;
@@ -1476,6 +1477,124 @@ void main() {
 
       await toggleAndWait(true);
       expect(GStorage.getSetting(SettingsKeys.prebufferEnabled), isTrue);
+    });
+  });
+
+  group('2.9.7 BackupService regressions (serviceHosts merge/legacy migration & atomic dandan secrets)', () {
+    test('restoring pre-2.9.7 backup without serviceHosts triggers auto-migration even when serviceHostsMigrated was true', () async {
+      await GStorage.putSetting(SettingsKeys.serviceHosts, '[]');
+      await GStorage.putSetting(SettingsKeys.serviceHostsMigrated, true);
+      await GStorage.flushSettings();
+      ServiceHostRegistry.instance.reloadFromStorage(notify: false);
+      expect(ServiceHostRegistry.instance.hosts, isEmpty);
+
+      // 构造一份不含 serviceHosts 键的旧版备份，只带 Jellyfin 旧地址
+      await GStorage.putSetting(
+        SettingsKeys.jellyfinServerUrls,
+        jsonEncode(['http://192.168.1.10:8096', 'http://100.64.1.2:8096']),
+      );
+      await GStorage.flushSettings();
+      final bytes = await backupService.exportBackupBytes(
+        BackupExportOptions(categories: const {BackupCategory.settings}),
+      );
+      final map = jsonDecode(utf8.decode(bytes)) as Map<String, dynamic>;
+      final settingsValues =
+          (map['sections']['settings']['values'] as Map<String, dynamic>);
+      settingsValues.remove(SettingsKeys.serviceHosts.name);
+      map.remove('checksum');
+      final legacyBytes = Uint8List.fromList(utf8.encode(jsonEncode(map)));
+
+      // 清空当前设置模拟全新 2.9.7 安装已标记 migrated=true
+      await GStorage.putSetting(SettingsKeys.jellyfinServerUrls, '[]');
+      await GStorage.putSetting(SettingsKeys.serviceHosts, '[]');
+      await GStorage.putSetting(SettingsKeys.serviceHostsMigrated, true);
+      await GStorage.flushSettings();
+      ServiceHostRegistry.instance.reloadFromStorage(notify: false);
+
+      await backupService.restoreBackupBytes(
+        legacyBytes,
+        categories: const {BackupCategory.settings},
+        mode: BackupRestoreMode.overwrite,
+        createAutoSnapshot: false,
+      );
+
+      expect(
+        ServiceHostRegistry.instance.hosts.map((h) => h.host).toList(),
+        const ['192.168.1.10', '100.64.1.2'],
+      );
+    });
+
+    test('merge restore unions serviceHosts instead of overwriting local hosts', () async {
+      await ServiceHostRegistry.instance.replaceAll(const [
+        ServiceHost(
+          id: 'h_incoming',
+          label: '备份主机',
+          host: '100.64.1.2',
+          type: ServiceHostType.tailscale,
+        ),
+      ]);
+      final backupBytes = await backupService.exportBackupBytes(
+        BackupExportOptions(categories: const {BackupCategory.settings}),
+      );
+
+      await ServiceHostRegistry.instance.replaceAll(const [
+        ServiceHost(
+          id: 'h_local',
+          label: '本机主机',
+          host: '192.168.1.10',
+          type: ServiceHostType.lan,
+        ),
+      ]);
+
+      await backupService.restoreBackupBytes(
+        backupBytes,
+        categories: const {BackupCategory.settings},
+        mode: BackupRestoreMode.merge,
+        createAutoSnapshot: false,
+      );
+
+      expect(
+        ServiceHostRegistry.instance.hosts.map((h) => h.host).toList(),
+        const ['192.168.1.10', '100.64.1.2'],
+      );
+    });
+
+    test('partial encrypted backup containing only dandanAppId does not corrupt existing local runtime credentials', () async {
+      // 1. 导出仅含 dandanAppId 的残缺加密备份
+      await GStorage.putSetting(SettingsKeys.dandanAppId, 'partial_only_id');
+      await GStorage.putSetting(SettingsKeys.dandanAppSecret, '');
+      await GStorage.flushSettings();
+      final partialBytes = await backupService.exportBackupBytes(
+        BackupExportOptions(
+          categories: const {BackupCategory.settings},
+          includeEncryptedSecrets: true,
+          passphrase: 'TestPass!123',
+        ),
+      );
+
+      // 2. 本地已有完整有效的运行时凭据
+      await GStorage.putSetting(SettingsKeys.dandanAppId, 'local_valid_id');
+      await GStorage.putSetting(
+        SettingsKeys.dandanAppSecret,
+        'local_valid_secret',
+      );
+      await GStorage.flushSettings();
+
+      // 3. 恢复残缺备份：不应把 local_valid_id 覆盖成 partial_only_id
+      await backupService.restoreBackupBytes(
+        partialBytes,
+        categories: const {BackupCategory.settings},
+        mode: BackupRestoreMode.merge,
+        restoreSecrets: true,
+        secretsPassphrase: 'TestPass!123',
+        createAutoSnapshot: false,
+      );
+
+      expect(GStorage.getSetting(SettingsKeys.dandanAppId), 'local_valid_id');
+      expect(
+        GStorage.getSetting(SettingsKeys.dandanAppSecret),
+        'local_valid_secret',
+      );
     });
   });
 }

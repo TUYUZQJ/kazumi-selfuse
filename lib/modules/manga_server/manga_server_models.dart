@@ -187,8 +187,11 @@ class MangaServerProfile {
     this.allowInsecureTls = false,
     this.serverVersion = '',
     this.accountLabel = '',
+    this.serverFingerprint = '',
+    List<String> confirmedDerivedUrls = const <String>[],
     List<String> resolvedCandidateUrls = const <String>[],
   })  : serverUrls = List<String>.unmodifiable(serverUrls),
+        confirmedDerivedUrls = List<String>.unmodifiable(confirmedDerivedUrls),
         resolvedCandidateUrls =
             List<String>.unmodifiable(resolvedCandidateUrls),
         authMode = type == MangaServerType.kavita
@@ -204,6 +207,12 @@ class MangaServerProfile {
   final bool allowInsecureTls;
   final String serverVersion;
   final String accountLabel;
+
+  /// 已绑定的稳定实例指纹（例如 installId / serverId）；为空时派生地址需用户显式确认。
+  final String serverFingerprint;
+
+  /// 用户已显式确认信任的派生地址列表（规范化后的 baseUrl）。
+  final List<String> confirmedDerivedUrls;
 
   /// 仅内存态有效：结合共享服务主机派生后的完整候选地址列表（不持久化至 Hive）。
   final List<String> resolvedCandidateUrls;
@@ -246,17 +255,37 @@ class MangaServerProfile {
     return candidates.isNotEmpty ? candidates.first : '';
   }
 
+  bool _isTrustedActiveUrl(String normalizedActive) {
+    final isUserEntered = candidateServerUrls.any(
+      (candidate) => _stripTrailingSlashes(candidate) == normalizedActive,
+    );
+    if (isUserEntered) {
+      return true;
+    }
+    if (serverFingerprint.trim().isNotEmpty) {
+      return true;
+    }
+    return confirmedDerivedUrls.any(
+      (confirmed) => _stripTrailingSlashes(confirmed) == normalizedActive,
+    );
+  }
+
   String get effectiveServerUrl {
     final active = _stripTrailingSlashes(activeServerUrl);
     final candidates = allCandidateServerUrls;
-    if (active.isNotEmpty) {
+    if (active.isNotEmpty && _isTrustedActiveUrl(active)) {
       for (final candidate in candidates) {
         if (_stripTrailingSlashes(candidate) == active) {
           return candidate;
         }
       }
     }
-    return candidates.isNotEmpty ? candidates.first : primaryServerUrl;
+    // 未确立已验证/已确认的活跃地址前优先返回用户手填地址，不回退到未验证的派生地址。
+    final primary = primaryServerUrl;
+    if (primary.isNotEmpty) {
+      return primary;
+    }
+    return candidates.isNotEmpty ? candidates.first : '';
   }
 
   String get normalizedBaseUrl => _stripTrailingSlashes(effectiveServerUrl);
@@ -279,6 +308,8 @@ class MangaServerProfile {
     bool? allowInsecureTls,
     String? serverVersion,
     String? accountLabel,
+    String? serverFingerprint,
+    List<String>? confirmedDerivedUrls,
     List<String>? resolvedCandidateUrls,
   }) {
     final nextType = type ?? this.type;
@@ -294,6 +325,8 @@ class MangaServerProfile {
       allowInsecureTls: allowInsecureTls ?? this.allowInsecureTls,
       serverVersion: serverVersion ?? this.serverVersion,
       accountLabel: accountLabel ?? this.accountLabel,
+      serverFingerprint: serverFingerprint ?? this.serverFingerprint,
+      confirmedDerivedUrls: confirmedDerivedUrls ?? this.confirmedDerivedUrls,
       resolvedCandidateUrls:
           resolvedCandidateUrls ?? this.resolvedCandidateUrls,
     );
@@ -309,6 +342,10 @@ class MangaServerProfile {
         'allowInsecureTls': allowInsecureTls,
         if (serverVersion.isNotEmpty) 'serverVersion': serverVersion,
         if (accountLabel.isNotEmpty) 'accountLabel': accountLabel,
+        if (serverFingerprint.isNotEmpty)
+          'serverFingerprint': serverFingerprint,
+        if (confirmedDerivedUrls.isNotEmpty)
+          'confirmedDerivedUrls': confirmedDerivedUrls,
       };
 
   static MangaServerProfile? fromJson(Object? raw) {
@@ -330,6 +367,15 @@ class MangaServerProfile {
         }
       }
     }
+    final rawConfirmed = raw['confirmedDerivedUrls'];
+    final confirmed = <String>[];
+    if (rawConfirmed is List) {
+      for (final item in rawConfirmed) {
+        if (item is String && item.trim().isNotEmpty) {
+          confirmed.add(item.trim());
+        }
+      }
+    }
     return MangaServerProfile(
       id: id,
       type: type,
@@ -340,6 +386,8 @@ class MangaServerProfile {
       allowInsecureTls: raw['allowInsecureTls'] == true,
       serverVersion: _asString(raw['serverVersion']).trim(),
       accountLabel: _asString(raw['accountLabel']).trim(),
+      serverFingerprint: _asString(raw['serverFingerprint']).trim(),
+      confirmedDerivedUrls: confirmed,
     );
   }
 
@@ -356,7 +404,9 @@ class MangaServerProfile {
         other.authMode == authMode &&
         other.allowInsecureTls == allowInsecureTls &&
         other.serverVersion == serverVersion &&
-        other.accountLabel == accountLabel;
+        other.accountLabel == accountLabel &&
+        other.serverFingerprint == serverFingerprint &&
+        listEquals(other.confirmedDerivedUrls, confirmedDerivedUrls);
   }
 
   @override
@@ -371,6 +421,8 @@ class MangaServerProfile {
         allowInsecureTls,
         serverVersion,
         accountLabel,
+        serverFingerprint,
+        Object.hashAll(confirmedDerivedUrls),
       );
 
   @override
@@ -409,7 +461,7 @@ class MangaServerConfig {
     final seen = <String>{};
     final baseList = profile.resolvedCandidateUrls.isNotEmpty
         ? profile.resolvedCandidateUrls
-        : <String>[...derivedServerUrls, ...profile.candidateServerUrls];
+        : <String>[...profile.candidateServerUrls, ...derivedServerUrls];
     for (final raw in baseList) {
       final trimmed = raw.trim();
       if (trimmed.isEmpty) continue;
@@ -435,14 +487,18 @@ class MangaServerConfig {
   String get effectiveServerUrl {
     final active = _stripTrailingSlashes(profile.activeServerUrl);
     final candidates = allCandidateServerUrls;
-    if (active.isNotEmpty) {
+    if (active.isNotEmpty && profile._isTrustedActiveUrl(active)) {
       for (final candidate in candidates) {
         if (_stripTrailingSlashes(candidate) == active) {
           return candidate;
         }
       }
     }
-    return candidates.isNotEmpty ? candidates.first : profile.primaryServerUrl;
+    final primary = profile.primaryServerUrl;
+    if (primary.isNotEmpty) {
+      return primary;
+    }
+    return candidates.isNotEmpty ? candidates.first : '';
   }
 
   String get normalizedBaseUrl => _stripTrailingSlashes(effectiveServerUrl);

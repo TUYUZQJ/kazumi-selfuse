@@ -17,6 +17,7 @@ class DanmakuApi {
 
   /// 运行期缓存的最近一次成功命中的自建弹幕服务基地址。
   static String? _activeBaseUrl;
+  static int _invalidationGeneration = 0;
   static bool _hooksRegistered = false;
 
   /// 注册网络切换与共享主机变更监听（幂等），确保切网或修改主机后重新按局域网优先尝试。
@@ -33,6 +34,7 @@ class DanmakuApi {
 
   /// 清除当前缓存的可用自建弹幕服务地址，下次请求重新按优先级探测。
   static void invalidateProbeCache() {
+    _invalidationGeneration++;
     _activeBaseUrl = null;
   }
 
@@ -57,16 +59,21 @@ class DanmakuApi {
   /// 构建本次请求的候选尝试顺序：
   /// - 若缓存地址仍在候选中，且缓存本身为局域网地址或候选中不存在其他自建局域网地址，则优先复用缓存；
   /// - 否则保持 `candidates` 的「局域网优先」顺序，避免回到局域网后滞留在 Tailscale/公网。
-  static List<String> _buildAttemptOrder(List<String> candidates) {
+  static List<String> _buildAttemptOrder(
+    List<String> candidates, {
+    ServiceHostRegistry? registry,
+  }) {
     final active = _activeBaseUrl;
     if (active == null || !candidates.contains(active)) {
       return candidates;
     }
-    final activeIsLan = classifyServiceHost(active) == ServiceHostType.lan;
+    final effectiveRegistry = registry ?? ServiceHostRegistry.instance;
+    final activeIsLan =
+        effectiveRegistry.effectiveTypeForHost(active) == ServiceHostType.lan;
     final hasSelfHostedLan = candidates.any(
       (c) =>
           !isOfficialDanmakuServer(c) &&
-          classifyServiceHost(c) == ServiceHostType.lan,
+          effectiveRegistry.effectiveTypeForHost(c) == ServiceHostType.lan,
     );
     if (activeIsLan || !hasSelfHostedLan) {
       return <String>[
@@ -81,6 +88,8 @@ class DanmakuApi {
   /// 按「局域网优先 + 运行期可用缓存」依次尝试所有弹幕服务地址。
   ///
   /// 只要有一个成功就返回；全部失败时抛出最后一个错误，便于上层给出具体原因。
+  /// 若用户配置了自建服务但全部连接失败、仅末尾官方兜底报缺凭据，则保留自建网络错误，
+  /// 避免误导用户以为必须配置官方弹弹play凭据。
   static Future<dynamic> _getPath(
     String path, {
     Map<String, dynamic>? queryParameters,
@@ -89,31 +98,46 @@ class DanmakuApi {
   }) async {
     _ensureHooksRegistered();
     final effectiveClient = client ?? _client;
+    final generation = _invalidationGeneration;
     final candidates = resolveDanmakuApiCandidates(registry: registry);
-    final ordered = _buildAttemptOrder(candidates);
+    final ordered = _buildAttemptOrder(candidates, registry: registry);
     Object? lastError;
     StackTrace? lastStack;
+    Object? lastSelfHostedError;
+    StackTrace? lastSelfHostedStack;
     for (final base in ordered) {
+      final official = isOfficialDanmakuServer(base);
       try {
         final response = await effectiveClient.get(
           '$base$path',
           queryParameters: queryParameters,
         );
-        if (!isOfficialDanmakuServer(base)) {
+        if (!official && generation == _invalidationGeneration) {
           _activeBaseUrl = base;
         }
         return response;
       } catch (error, stack) {
-        if (base == _activeBaseUrl) {
+        if (generation == _invalidationGeneration && base == _activeBaseUrl) {
           _activeBaseUrl = null;
         }
         lastError = error;
         lastStack = stack;
+        if (!official) {
+          lastSelfHostedError = error;
+          lastSelfHostedStack = stack;
+        }
         KazumiLogger().w(
           'Danmaku: $base 请求失败，尝试下一个弹幕服务地址',
           error: error,
         );
       }
+    }
+    if (lastError is DandanCredentialsMissingException &&
+        lastSelfHostedError != null) {
+      Error.throwWithStackTrace(
+        lastSelfHostedError,
+        lastSelfHostedStack ?? StackTrace.current,
+      );
     }
     Error.throwWithStackTrace(
       lastError ?? Exception('没有可用的弹幕服务地址'),

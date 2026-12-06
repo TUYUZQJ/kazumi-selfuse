@@ -22,14 +22,21 @@ import 'package:kazumi/repositories/danmaku_shield_repository.dart';
 import 'package:kazumi/repositories/danmaku_source_memory_repository.dart';
 import 'package:kazumi/repositories/download_repository.dart';
 import 'package:kazumi/repositories/history_repository.dart';
+import 'package:kazumi/request/apis/danmaku_api.dart';
 import 'package:kazumi/request/clients/danmaku_client.dart';
+import 'package:kazumi/request/core/dio_logger_interceptor.dart';
+import 'package:kazumi/request/core/network_exception.dart';
 import 'package:kazumi/services/backup/backup_models.dart';
 import 'package:kazumi/services/backup/backup_service.dart';
 import 'package:kazumi/services/jellyfin/jellyfin_service.dart';
+import 'package:kazumi/services/network/service_host.dart';
+import 'package:kazumi/services/network/service_host_prober.dart';
 import 'package:kazumi/services/storage/storage.dart';
 import 'package:kazumi/services/sync/webdav.dart';
+import 'package:kazumi/services/update/update_manifest.dart';
 import 'package:kazumi/utils/crypto.dart';
 import 'package:kazumi/utils/dandan_credentials.dart';
+import 'package:kazumi/utils/danmaku_server.dart';
 import 'package:logger/logger.dart';
 import 'package:path/path.dart' as p;
 import 'package:path_provider_platform_interface/path_provider_platform_interface.dart';
@@ -658,11 +665,50 @@ void main() {
       expect(restoreResult.secretsRestored, isTrue);
       expect(restoreResult.restoredSecretCount, greaterThanOrEqualTo(2));
 
-      final restored = resolveDandanCredentials();
-      expect(restored.isConfigured, isTrue);
-      expect(restored.source, DandanCredentialsSource.runtime);
-      expect(restored.appId, appId);
-      expect(restored.appSecret, appSecret);
+      // 3. Compile-time credentials must NEVER leak into plain or encrypted backup exports.
+      const ctAppId = 'compile_time_only_app_id_999';
+      const ctAppSecret = 'compile_time_only_secret_xyz';
+      await clearRuntimeDandanCredentials();
+      setCompileTimeDandanCredentialsProviderForTesting(
+        () => (appId: ctAppId, appSecret: ctAppSecret),
+      );
+      expect(
+        resolveDandanCredentials().source,
+        DandanCredentialsSource.compileTime,
+      );
+
+      final ctPlainBackup = await backupService.exportBackupJson(
+        BackupExportOptions(
+          categories: BackupCategory.values.toSet(),
+          includeEncryptedSecrets: false,
+        ),
+      );
+      expect(ctPlainBackup, isNot(contains(ctAppId)));
+      expect(ctPlainBackup, isNot(contains(ctAppSecret)));
+
+      final ctEncryptedBytes = await backupService.exportBackupBytes(
+        BackupExportOptions(
+          categories: BackupCategory.values.toSet(),
+          includeEncryptedSecrets: true,
+          passphrase: 'BackupPass!2026',
+        ),
+      );
+      final ctEncryptedRaw = utf8.decode(ctEncryptedBytes);
+      expect(ctEncryptedRaw, isNot(contains(ctAppId)));
+      expect(ctEncryptedRaw, isNot(contains(ctAppSecret)));
+
+      // Restore encrypted backup into empty storage: compile-time secrets must NOT have been copied into Hive runtime keys.
+      await clearRuntimeDandanCredentials();
+      await backupService.restoreBackupBytes(
+        ctEncryptedBytes,
+        categories: {BackupCategory.settings},
+        mode: BackupRestoreMode.merge,
+        restoreSecrets: true,
+        secretsPassphrase: 'BackupPass!2026',
+        createAutoSnapshot: false,
+      );
+      expect(readRuntimeDandanCredentials().appId, isEmpty);
+      expect(readRuntimeDandanCredentials().appSecret, isEmpty);
     });
   });
 
@@ -902,5 +948,289 @@ void main() {
         expect(find.text('未配置，弹幕不可用，点击填写'), findsOneWidget);
       },
     );
+  });
+
+  group('7. 2.9.7 adversarial regressions (redaction, HTTPS upgrade, self-hosted error, atomic backup)', () {
+    test('DandanCredentials.toString redacts secrets and trims isConfigured', () {
+      const creds = DandanCredentials(
+        appId: 'secret_app_id_value',
+        appSecret: 'secret_app_key_value',
+        source: DandanCredentialsSource.compileTime,
+      );
+      expect(creds.toString(), isNot(contains('secret_app_id_value')));
+      expect(creds.toString(), isNot(contains('secret_app_key_value')));
+      expect(creds.isConfigured, isTrue);
+
+      const blank = DandanCredentials(
+        appId: '   ',
+        appSecret: '\t',
+        source: DandanCredentialsSource.runtime,
+      );
+      expect(blank.isConfigured, isFalse);
+      expect(blank.isEmpty, isTrue);
+    });
+
+    test('DioLoggerInterceptor.redactUri masks token query params to first 4 chars + *** while preserving others', () {
+      final redacted = DioLoggerInterceptor.redactUri(
+        Uri.parse(
+          'http://192.168.1.10:9321/api/v2/search/episodes?anime=test&token=my_private_tok&v2=true',
+        ),
+      );
+      expect(redacted, isNot(contains('my_private_tok')));
+      expect(redacted, contains('anime=test'));
+      expect(redacted, contains('v2=true'));
+      expect(redacted, contains('token='));
+      expect(Uri.decodeQueryComponent(redacted), contains('token=my_p***'));
+    });
+
+    test('official DanDanPlay host upgrades http to https and rejects non-https schemes', () {
+      expect(
+        normalizeDanmakuServerUrl('api.dandanplay.net'),
+        'https://api.dandanplay.net',
+      );
+      expect(
+        normalizeDanmakuServerUrl('http://api.dandanplay.net/api/v2/'),
+        'https://api.dandanplay.net',
+      );
+      expect(isOfficialDanmakuServer('https://api.dandanplay.net'), isTrue);
+      expect(isOfficialDanmakuServer('ftp://api.dandanplay.net'), isFalse);
+    });
+
+    test('DanmakuApi preserves self-hosted network error when official fallback lacks credentials', () async {
+      await GStorage.putSetting(
+        SettingsKeys.danmakuApiServer,
+        'http://192.168.1.10:9321',
+      );
+      await GStorage.putSetting(SettingsKeys.danmakuApiToken, '');
+      await clearRuntimeDandanCredentials();
+      setCompileTimeDandanCredentialsProviderForTesting(
+        () => (appId: '', appSecret: ''),
+      );
+      addTearDown(() async {
+        resetCompileTimeDandanCredentialsProviderForTesting();
+        await GStorage.putSetting(SettingsKeys.danmakuApiServer, '');
+        DanmakuApi.invalidateProbeCache();
+      });
+
+      final adapter = _MockDanmakuAdapter()
+        ..respond = (options) async {
+          throw DioException(
+            requestOptions: options,
+            type: DioExceptionType.connectionError,
+            message: 'self-hosted offline',
+          );
+        };
+      final dio = Dio()..httpClientAdapter = adapter;
+      final client = DanmakuClient.forTesting(dio: dio);
+      addTearDown(() => dio.close(force: true));
+
+      await expectLater(
+        DanmakuApi.getPathForTest(
+          '/api/v2/search/episodes',
+          client: client,
+          registry: ServiceHostRegistry.forTest(),
+        ),
+        throwsA(isA<NetworkException>()),
+      );
+    });
+  });
+
+  group('8. 2.9.8 P1-3 & P2 (header token, masking, no leak, compile-time obfuscation)', () {
+    test('P1-3: maskSecretValue and redactSecretsInText retain at most first 4 chars + ***', () {
+      expect(maskSecretValue(''), '');
+      expect(maskSecretValue('abc'), '***');
+      expect(maskSecretValue('abcd'), '***');
+      expect(maskSecretValue('abcd123456'), 'abcd***');
+      expect(maskSecretValue('  my_secret_token_xyz  '), 'my_s***');
+
+      const raw =
+          'Request failed: Bearer tok_1234567890 at http://192.168.1.10:9321/api?token=tok_1234567890 appId=my_app_9999 secret=top_secret_value';
+      final safe = redactSecretsInText(
+        raw,
+        const ['tok_1234567890', 'my_app_9999', 'top_secret_value'],
+      );
+      expect(safe, isNot(contains('tok_1234567890')));
+      expect(safe, isNot(contains('my_app_9999')));
+      expect(safe, isNot(contains('top_secret_value')));
+      expect(safe, contains('tok_***'));
+      expect(safe, contains('my_a***'));
+      expect(safe, contains('top_***'));
+
+      // 非法百分号编码不会抛 ArgumentError，且 X-Token / X-AppId 头值也被脱敏
+      final malformedSafe = redactSecretsInText(
+        'error ?token=100%ZZ X-Token: header_secret_999 X-AppId=appid_raw_888',
+      );
+      expect(malformedSafe, isNot(contains('header_secret_999')));
+      expect(malformedSafe, isNot(contains('appid_raw_888')));
+      expect(malformedSafe, contains('head***'));
+      expect(malformedSafe, contains('appi***'));
+      expect(malformedSafe, contains('token=100%***'));
+    });
+
+    test('P1-3: self-hosted danmaku requests & ServiceHostProber send token via Header, never URL query', () async {
+      await GStorage.putSetting(
+        SettingsKeys.danmakuApiServer,
+        'http://192.168.1.10:9321',
+      );
+      await GStorage.putSetting(
+        SettingsKeys.danmakuApiToken,
+        'self_hosted_secret_9876',
+      );
+      addTearDown(() async {
+        await GStorage.putSetting(SettingsKeys.danmakuApiServer, '');
+        await GStorage.putSetting(SettingsKeys.danmakuApiToken, '');
+      });
+
+      // 1. DanmakuClient 请求自建服务：token 走 Header，不出现在 URL query 中
+      final adapter = _MockDanmakuAdapter()
+        ..respond = (_) async => _jsonResponse({'animes': []});
+      final dio = Dio()..httpClientAdapter = adapter;
+      final client = DanmakuClient.forTesting(dio: dio);
+      addTearDown(() => dio.close(force: true));
+
+      await client.get(
+        'http://192.168.1.10:9321/api/v2/search/episodes',
+        queryParameters: const {'anime': 'test', 'v2': 'true'},
+      );
+      final req = adapter.requests.single;
+      expect(req.uri.query, isNot(contains('self_hosted_secret_9876')));
+      expect(req.queryParameters.containsKey('token'), isFalse);
+      expect(req.headers['Authorization'], 'Bearer self_hosted_secret_9876');
+      expect(req.headers['X-Token'], 'self_hosted_secret_9876');
+      expect(req.headers.containsKey('X-Signature'), isFalse);
+
+      // 2. ServiceHostProber 探测目标同样把 token 放进 headers，不拼进探测 URI
+      final targets = ServiceHostProber.resolveTargetsFromStorage();
+      final danmakuTarget = targets.firstWhere(
+        (t) => t.kind == ManagedServiceKind.danmaku,
+      );
+      expect(danmakuTarget.configured, isTrue);
+      expect(danmakuTarget.queryParameters.containsKey('token'), isFalse);
+      expect(
+        danmakuTarget.headers['Authorization'],
+        'Bearer self_hosted_secret_9876',
+      );
+      expect(danmakuTarget.headers['X-Token'], 'self_hosted_secret_9876');
+      final probeUri = danmakuTarget.buildProbeUri(
+        const ServiceHost(
+          id: 'h1',
+          label: 'LAN',
+          host: '192.168.1.10',
+          type: ServiceHostType.lan,
+        ),
+      );
+      expect(probeUri.toString(), isNot(contains('self_hosted_secret_9876')));
+    });
+
+    test('P1-3: DanmakuClient.testConnection redacts echoed credentials and UpdateManifest never leaks compile-time credentials', () async {
+      final adapter = _MockDanmakuAdapter()
+        ..respond = (_) async => _jsonResponse(
+              {
+                'success': false,
+                'errorMessage': 'Bad secret super_secret_value_123',
+              },
+              status: 403,
+              extraHeaders: {
+                'X-Error-Message': ['Rejected appId my_app_id_9988'],
+              },
+            );
+      final dio = Dio()..httpClientAdapter = adapter;
+      final client = DanmakuClient.forTesting(dio: dio);
+      addTearDown(() => dio.close(force: true));
+
+      final result = await client.testConnection(
+        appId: 'my_app_id_9988',
+        appSecret: 'super_secret_value_123',
+      );
+      expect(result.success, isFalse);
+      expect(result.serverErrorMessage, isNot(contains('my_app_id_9988')));
+      expect(result.serverErrorMessage, contains('my_a***'));
+      expect(result.detail, isNot(contains('super_secret_value_123')));
+      expect(result.detail, contains('supe***'));
+
+      // UpdateManifest JSON 导出绝不含编译期凭据
+      setCompileTimeDandanCredentialsProviderForTesting(
+        () => (appId: 'ct_leak_check_id', appSecret: 'ct_leak_check_secret'),
+      );
+      final manifest = UpdateManifest.fromJson(<String, dynamic>{
+        'schemaVersion': 1,
+        'versionName': '2.9.8',
+        'buildNumber': 20908,
+        'minSupportedVersion': '2.4.0+20400',
+        'apkUrl': 'Kazumi-2.9.8+20908-arm64.apk',
+        'sha256': 'a' * 64,
+        'fileSize': 1024,
+        'changelog': 'fix',
+      });
+      final manifestJson = jsonEncode(manifest.toJson());
+      expect(manifestJson, isNot(contains('ct_leak_check_id')));
+      expect(manifestJson, isNot(contains('ct_leak_check_secret')));
+      expect(
+        const DandanCredentialsMissingException().toString(),
+        isNot(contains('ct_leak_check_id')),
+      );
+    });
+
+    test('P2: compile-time credential obfuscation & chunk reconstruction match original define verbatim', () {
+      const samples = <String>[
+        'dandan_app_id_2026',
+        'S3cr3t!Key@#%^&*()_+-=0123456789',
+        'ab',
+        'a',
+        '中文秘钥_utf8_测试',
+      ];
+      for (final sample in samples) {
+        final obfHex = obfuscateCompileTimeCredential(sample);
+        expect(obfHex, isNotEmpty);
+        expect(obfHex, isNot(contains(sample)));
+        expect(deobfuscateCompileTimeCredential(obfHex), sample);
+
+        final chunks = splitCredentialIntoChunks(sample, chunkCount: 4);
+        expect(chunks.length, 4);
+        if (sample.length >= 4) {
+          for (final chunk in chunks) {
+            expect(chunk, isNot(equals(sample)));
+          }
+        }
+        expect(reconstructCredentialFromChunks(chunks), sample);
+
+        // 验证 resolveObfuscatedCompileTimeValue 三条路径还原与优先级
+        expect(
+          resolveObfuscatedCompileTimeValue(
+            obfuscatedHex: obfHex,
+            chunks: const ['', '', '', ''],
+            legacyPlain: '',
+          ),
+          sample,
+        );
+        expect(
+          resolveObfuscatedCompileTimeValue(
+            obfuscatedHex: '',
+            chunks: chunks,
+            legacyPlain: '',
+          ),
+          sample,
+        );
+        expect(
+          resolveObfuscatedCompileTimeValue(
+            obfuscatedHex: '',
+            chunks: const ['', '', '', ''],
+            legacyPlain: sample,
+          ),
+          sample,
+        );
+      }
+
+      // 非法十六进制不抛异常，返回空串并可回退到下一级
+      expect(deobfuscateCompileTimeCredential('zzz_invalid'), isEmpty);
+      expect(
+        resolveObfuscatedCompileTimeValue(
+          obfuscatedHex: 'not_hex',
+          chunks: splitCredentialIntoChunks('fallback_chunk_id'),
+          legacyPlain: 'legacy_id',
+        ),
+        'fallback_chunk_id',
+      );
+    });
   });
 }

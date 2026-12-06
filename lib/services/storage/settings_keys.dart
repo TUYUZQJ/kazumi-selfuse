@@ -851,6 +851,12 @@ class SettingsKeys {
     '',
     group: SettingGroup.jellyfin,
   );
+  /// 已绑定的 Jellyfin 服务器唯一标识（ServerId），用于探测阶段校验派生地址身份。
+  static const jellyfinServerId = SettingKey<String>(
+    'jellyfinServerId',
+    '',
+    group: SettingGroup.jellyfin,
+  );
   static const jellyfinDeviceId = SettingKey<String>(
     'jellyfinDeviceId',
     '',
@@ -1110,6 +1116,7 @@ class SettingsKeys {
     jellyfinUserId,
     jellyfinServerName,
     jellyfinServerVersion,
+    jellyfinServerId,
     jellyfinDeviceId,
     jellyfinServerUrls,
     jellyfinActiveServerUrl,

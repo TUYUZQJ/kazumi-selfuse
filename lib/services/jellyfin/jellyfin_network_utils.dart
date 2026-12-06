@@ -7,6 +7,7 @@ import 'package:http/http.dart' as http;
 import 'package:http/io_client.dart';
 import 'package:kazumi/request/core/network_config.dart';
 import 'package:kazumi/services/network/image_file_response.dart';
+import 'package:kazumi/services/network/service_host.dart';
 import 'package:kazumi/services/network/system_proxy_service.dart';
 
 bool isPrivateOrLoopbackHost(String host) {
@@ -52,7 +53,9 @@ bool isPrivateOrLoopbackHost(String host) {
   return false;
 }
 
-bool shouldBypassJellyfinProxy(Uri uri) => isPrivateOrLoopbackHost(uri.host);
+bool shouldBypassJellyfinProxy(Uri uri) =>
+    isPrivateOrLoopbackHost(uri.host) ||
+    ServiceHostRegistry.instance.isManagedNonPublicHost(uri.host);
 
 bool _isPrivateOrLoopbackIPv4(Uint8List bytes) {
   if (bytes.length != 4) {

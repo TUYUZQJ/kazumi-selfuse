@@ -127,7 +127,9 @@ void main() async {
   // 首次启动时从现有服务配置只读提取共享服务主机，避免影响启动。
   try {
     await migrateServiceHostsIfNeeded();
-  } catch (_) {}
+  } catch (e) {
+    KazumiLogger().w('ServiceHost: startup migration failed', error: e);
+  }
   final showWindowButton = DesktopWindowConfig.showWindowButton;
   if (isDesktop()) {
     await windowManager.ensureInitialized();

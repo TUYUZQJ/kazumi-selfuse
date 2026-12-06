@@ -110,6 +110,7 @@ class AutoUpdater {
 
   ValueNotifier<UpdateStatusSnapshot>? _statusNotifier;
   bool _activeSourceInvalidated = false;
+  int _invalidationGeneration = 0;
 
   final ValueNotifier<UpdateDownloadProgress> _downloadProgress =
       ValueNotifier<UpdateDownloadProgress>(
@@ -184,6 +185,7 @@ class AutoUpdater {
 
   /// 网络状态变化或服务主机变更时清理内存中的活跃更新源缓存，确保下次按局域网优先重新探测。
   void invalidateProbeCache() {
+    _invalidationGeneration++;
     _activeSourceInvalidated = true;
     if (GStorage.isSettingReady) {
       final persistedActive =
@@ -252,6 +254,7 @@ class AutoUpdater {
     bool probeAll = true,
     Duration timeout = defaultUpdateProbeTimeout,
   }) async {
+    final generation = _invalidationGeneration;
     final sources = getEffectiveSourceUrls(overrideUrls: overrideUrls);
     final report = await _prober.probeSources(
       sources,
@@ -259,7 +262,9 @@ class AutoUpdater {
       probeAll: probeAll,
     );
     final matchedSource = report.selectedResult?.sourceUrl;
-    if (matchedSource != null && matchedSource.isNotEmpty) {
+    if (generation == _invalidationGeneration &&
+        matchedSource != null &&
+        matchedSource.isNotEmpty) {
       _activeSourceInvalidated = false;
       await _persistActiveSourceUrl(matchedSource);
       final notifier = _ensureStatusNotifier();
@@ -272,6 +277,7 @@ class AutoUpdater {
     Iterable<String>? overrideUrls,
     bool recordResult = true,
   }) async {
+    final generation = _invalidationGeneration;
     final notifier = _ensureStatusNotifier();
     final localVersion = currentAppVersion;
     notifier.value = notifier.value.copyWith(
@@ -292,8 +298,13 @@ class AutoUpdater {
         return outcome;
       }
 
-      // Priority sequential probing ("按顺序探测，先通先用").
-      final report = await _prober.probeSources(sources, probeAll: false);
+      // 按优先级依次核对最多 3 个有效可达源，取 buildNumber 最大者（同等版本时局域网/自建优先）；
+      // 若前 3 个源均无高于当前版本的清单，则继续核对后续兜底源（如 GitHub），全部源无更新才判「已是最新」。
+      final report = await _prober.probeSources(
+        sources,
+        probeAll: false,
+        currentVersion: localVersion,
+      );
       final selected = report.selectedResult;
       if (selected == null || selected.manifest == null) {
         final outcome = _buildProbeFailureOutcome(report, localVersion);
@@ -363,7 +374,8 @@ class AutoUpdater {
         );
         await _applyCheckOutcome(
           outcome,
-          activeSourceUrl: selected.sourceUrl,
+          activeSourceUrl:
+              generation == _invalidationGeneration ? selected.sourceUrl : null,
           recordResult: recordResult,
         );
         return outcome;
@@ -378,7 +390,8 @@ class AutoUpdater {
       );
       await _applyCheckOutcome(
         outcome,
-        activeSourceUrl: selected.sourceUrl,
+        activeSourceUrl:
+            generation == _invalidationGeneration ? selected.sourceUrl : null,
         recordResult: recordResult,
       );
       return outcome;

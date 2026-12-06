@@ -113,7 +113,10 @@ class _DandanCredentialsSettingsPageState
         _feedbackError = false;
       });
     } catch (e) {
-      KazumiLogger().w('Failed to save DanDanPlay credentials', error: e);
+      final safeError = redactSecretsInText(e.toString(), [appId, appSecret]);
+      KazumiLogger().w(
+        'Failed to save DanDanPlay credentials (appId=${maskSecretValue(appId)}): $safeError',
+      );
       if (!mounted) return;
       setState(() {
         _feedbackMessage = '保存凭据失败，请稍后重试';
@@ -162,15 +165,15 @@ class _DandanCredentialsSettingsPageState
         _feedbackError = false;
       });
     } catch (e) {
+      final safeError = redactSecretsInText(e.toString(), [appId, appSecret]);
       KazumiLogger().w(
-        'DanDanPlay connection test threw unexpectedly',
-        error: e,
+        'DanDanPlay connection test threw unexpectedly (appId=${maskSecretValue(appId)}): $safeError',
       );
       if (!mounted) return;
       setState(() {
         _testResult = DandanConnectionTestResult(
           success: false,
-          summary: '连接失败：$e',
+          summary: '连接失败：$safeError',
         );
         _feedbackMessage = null;
         _feedbackError = false;
@@ -195,10 +198,10 @@ class _DandanCredentialsSettingsPageState
       _feedbackError = false;
     });
     try {
-      _appIdController.clear();
-      _appSecretController.clear();
       await clearRuntimeDandanCredentials();
       if (!mounted) return;
+      _appIdController.clear();
+      _appSecretController.clear();
       final resolved = resolveDandanCredentials();
       setState(() {
         _feedbackMessage =
@@ -208,7 +211,11 @@ class _DandanCredentialsSettingsPageState
         _feedbackError = false;
       });
     } catch (e) {
-      KazumiLogger().w('Failed to clear DanDanPlay credentials', error: e);
+      final safeError = redactSecretsInText(
+        e.toString(),
+        [_appIdController.text, _appSecretController.text],
+      );
+      KazumiLogger().w('Failed to clear DanDanPlay credentials: $safeError');
       if (!mounted) return;
       setState(() {
         _feedbackMessage = '清除凭据失败，请稍后重试';

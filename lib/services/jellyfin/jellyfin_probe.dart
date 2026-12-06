@@ -6,6 +6,8 @@ import 'package:dio/dio.dart';
 import 'package:dio/io.dart';
 import 'package:kazumi/services/jellyfin/jellyfin_exception.dart';
 import 'package:kazumi/services/jellyfin/jellyfin_network_utils.dart';
+import 'package:kazumi/services/logging/logger.dart';
+import 'package:kazumi/services/network/service_host.dart';
 
 /// 常规探测超时。首屏快速探测窗口为 3 秒，加快局域网不可达时向 Tailscale/公网切换；
 /// 若慢链路（如 Tailscale DERP）在此窗口内超时，会由 [jellyfinSlowProbeTimeout] 兜底重试。
@@ -17,17 +19,44 @@ const Duration jellyfinSlowProbeTimeout = Duration(seconds: 15);
 /// 局域网 / 回环地址优先：回到家里时应先命中 LAN，而不是继续走
 /// 慢速的 Tailscale 中继地址。
 ///
-/// 排序优先级：真局域网（RFC1918 / 回环 / .local） < Tailscale（100.64/10、*.ts.net） < 公网。
-List<String> orderJellyfinCandidatesByPreference(Iterable<String> urls) {
+/// 排序优先级：用户手填地址始终优先于共享主机派生地址；
+/// 在各自组内按真局域网（RFC1918 / 回环 / .local） < Tailscale（100.64/10、*.ts.net） < 公网排序。
+List<String> orderJellyfinCandidatesByPreference(
+  Iterable<String> urls, {
+  ServiceHostRegistry? hostRegistry,
+  Set<String> derivedUrls = const <String>{},
+}) {
+  final normalizedDerived = <String>{
+    for (final raw in derivedUrls)
+      normalizeJellyfinBaseUrl(raw) ?? raw.trim(),
+  }..remove('');
   final indexed = urls.toList(growable: false).asMap().entries.toList();
   indexed.sort((a, b) {
-    final rankDiff = _rank(a.value).compareTo(_rank(b.value));
-    return rankDiff != 0 ? rankDiff : a.key.compareTo(b.key);
+    final normA = normalizeJellyfinBaseUrl(a.value) ?? a.value.trim();
+    final normB = normalizeJellyfinBaseUrl(b.value) ?? b.value.trim();
+    final derivedA = normalizedDerived.contains(normA) ? 1 : 0;
+    final derivedB = normalizedDerived.contains(normB) ? 1 : 0;
+    if (derivedA != derivedB) {
+      return derivedA.compareTo(derivedB);
+    }
+    final rankDiff = _rank(
+      a.value,
+      hostRegistry: hostRegistry,
+    ).compareTo(_rank(b.value, hostRegistry: hostRegistry));
+    if (rankDiff != 0) {
+      return rankDiff;
+    }
+    return a.key.compareTo(b.key);
   });
   return indexed.map((entry) => entry.value).toList(growable: false);
 }
 
-int _rank(String url) {
+int _rank(String url, {ServiceHostRegistry? hostRegistry}) {
+  final registry = hostRegistry ?? ServiceHostRegistry.instance;
+  final effectiveType = registry.effectiveTypeForHost(url);
+  if (effectiveType != ServiceHostType.public) {
+    return effectiveType.priority;
+  }
   final host = (Uri.tryParse(url)?.host ?? '').toLowerCase();
   if (host.isEmpty) {
     return 2;
@@ -45,20 +74,24 @@ int _rank(String url) {
 /// 缓存是远程 / Tailscale 地址、但候选里存在真局域网地址时，不优先（让 LAN 先上）。
 bool shouldPreferCachedJellyfinUrl(
   String? cachedUrl,
-  Iterable<String> candidates,
-) {
+  Iterable<String> candidates, {
+  ServiceHostRegistry? hostRegistry,
+}) {
   if (cachedUrl == null || cachedUrl.trim().isEmpty) {
     return false;
   }
-  if (_rank(cachedUrl) == 0) {
+  if (_rank(cachedUrl, hostRegistry: hostRegistry) == 0) {
     return true;
   }
-  final hasLanCandidate = candidates.any((url) => _rank(url) == 0);
+  final hasLanCandidate = candidates.any(
+    (url) => _rank(url, hostRegistry: hostRegistry) == 0,
+  );
   return !hasLanCandidate;
 }
 
 enum JellyfinEndpointStatus {
   reachable,
+  identityMismatch,
   timeout,
   connectionRefused,
   certificateError,
@@ -78,6 +111,7 @@ class JellyfinEndpointProbeResult {
     this.latency,
     this.serverName,
     this.serverVersion,
+    this.serverId,
   });
 
   final String url;
@@ -88,12 +122,17 @@ class JellyfinEndpointProbeResult {
   final String? serverName;
   final String? serverVersion;
 
+  /// `/System/Info/Public` 返回的服务器唯一标识（`Id` / `ServerId`）。
+  final String? serverId;
+
   bool get isReachable => status == JellyfinEndpointStatus.reachable;
 
   String get statusLabel {
     switch (status) {
       case JellyfinEndpointStatus.reachable:
         return '可连接';
+      case JellyfinEndpointStatus.identityMismatch:
+        return '服务器身份不匹配';
       case JellyfinEndpointStatus.timeout:
         return '超时';
       case JellyfinEndpointStatus.connectionRefused:
@@ -123,7 +162,8 @@ class JellyfinEndpointProbeResult {
         other.statusCode == statusCode &&
         other.latency == latency &&
         other.serverName == serverName &&
-        other.serverVersion == serverVersion;
+        other.serverVersion == serverVersion &&
+        other.serverId == serverId;
   }
 
   @override
@@ -135,13 +175,14 @@ class JellyfinEndpointProbeResult {
         latency,
         serverName,
         serverVersion,
+        serverId,
       );
 
   @override
   String toString() {
     return 'JellyfinEndpointProbeResult(url: $url, status: ${status.name}, '
         'reason: $reason, statusCode: $statusCode, '
-        'latencyMs: ${latency?.inMilliseconds})';
+        'serverId: $serverId, latencyMs: ${latency?.inMilliseconds})';
   }
 }
 
@@ -270,6 +311,13 @@ class JellyfinEndpointProber {
   /// 先按常规超时探测；若所有候选均未连上且存在"超时"候选（典型场景：局域网快速拒绝连接
   /// 或超时，而手机走 Tailscale DERP 中继需要 >3 秒），仅对超时的候选再用更长超时重试一次，
   /// 避免把"慢但可达"误报成"连不上"。
+  ///
+  /// 身份校验规则（P0-1）：
+  /// - 若提供 [expectedServerId]（已绑定的 ServerId）：任何候选返回的 `serverId` 与之不一致或缺失，
+  ///   一律判定为 [JellyfinEndpointStatus.identityMismatch] 并剔除（除非 [allowUserEnteredIdentityOverride]
+  ///   为 `true` 且该候选为用户手填地址，用于「测试并保存 / 换机」场景）。
+  /// - 若 [expectedServerId] 为空（首次配置尚未绑定 ServerId）：用户手填地址允许采用；
+  ///   位于 [derivedUrls] 中的共享主机派生地址因无法核验归属，一律剔除并记录诊断日志。
   Future<JellyfinProbeReport> probeCandidates(
     Iterable<String> rawCandidates, {
     String? preferredCachedUrl,
@@ -278,6 +326,10 @@ class JellyfinEndpointProber {
     Duration timeout = jellyfinProbeTimeout,
     bool allowSlowRetry = true,
     bool preserveOrder = false,
+    ServiceHostRegistry? hostRegistry,
+    String? expectedServerId,
+    Set<String> derivedUrls = const <String>{},
+    bool allowUserEnteredIdentityOverride = false,
   }) async {
     final report = await _probeCandidatesOnce(
       rawCandidates,
@@ -286,6 +338,10 @@ class JellyfinEndpointProber {
       waitForAll: waitForAll,
       timeout: timeout,
       preserveOrder: preserveOrder,
+      hostRegistry: hostRegistry,
+      expectedServerId: expectedServerId,
+      derivedUrls: derivedUrls,
+      allowUserEnteredIdentityOverride: allowUserEnteredIdentityOverride,
     );
     if (!allowSlowRetry || report.selectedUrl != null || report.results.isEmpty) {
       return report;
@@ -306,6 +362,10 @@ class JellyfinEndpointProber {
       timeout: jellyfinSlowProbeTimeout,
       preferFirstReachable: !waitForAll,
       preserveOrder: preserveOrder,
+      hostRegistry: hostRegistry,
+      expectedServerId: expectedServerId,
+      derivedUrls: derivedUrls,
+      allowUserEnteredIdentityOverride: allowUserEnteredIdentityOverride,
     );
     final mergedByUrl = <String, JellyfinEndpointProbeResult>{
       for (final result in report.results) result.url: result,
@@ -322,6 +382,86 @@ class JellyfinEndpointProber {
     );
   }
 
+  JellyfinEndpointProbeResult _verifyEndpointIdentity(
+    JellyfinEndpointProbeResult result, {
+    required String expectedId,
+    required Set<String> normalizedDerivedUrls,
+    required bool allowUserEnteredIdentityOverride,
+  }) {
+    if (!result.isReachable) {
+      return result;
+    }
+    final normalizedUrl = normalizeJellyfinBaseUrl(result.url) ?? result.url.trim();
+    final isDerived = normalizedDerivedUrls.contains(normalizedUrl);
+    final actualId = (result.serverId ?? '').trim();
+
+    if (expectedId.isEmpty) {
+      // 首次配置尚未绑定 ServerId：允许用户手填地址，禁止未经校验的派生地址自动成为活跃地址。
+      if (isDerived) {
+        KazumiLogger().w(
+          'JellyfinProbe: 排除未校验的派生地址 ${result.url}（尚未绑定已保存的 ServerId）',
+        );
+        return JellyfinEndpointProbeResult(
+          url: result.url,
+          status: JellyfinEndpointStatus.identityMismatch,
+          statusCode: result.statusCode,
+          latency: result.latency,
+          serverName: result.serverName,
+          serverVersion: result.serverVersion,
+          serverId: result.serverId,
+          reason: '首次配置未绑定 ServerId，已拒绝自动选中派生地址',
+        );
+      }
+      return result;
+    }
+
+    // 已有已保存的 ServerId：比对实例身份。
+    if (!isDerived && allowUserEnteredIdentityOverride) {
+      // 用户在设置页显式对「手填地址」执行测试并保存（换机场景），允许替换绑定。
+      return result;
+    }
+
+    if (actualId.isEmpty) {
+      KazumiLogger().w(
+        'JellyfinProbe: 排除地址 ${result.url}${isDerived ? ' [派生]' : ''}：'
+        '未返回 ServerId（期望 $expectedId）',
+      );
+      return JellyfinEndpointProbeResult(
+        url: result.url,
+        status: JellyfinEndpointStatus.identityMismatch,
+        statusCode: result.statusCode,
+        latency: result.latency,
+        serverName: result.serverName,
+        serverVersion: result.serverVersion,
+        serverId: result.serverId,
+        reason: isDerived
+            ? '派生地址未返回服务器标识（ServerId），已拒绝连接'
+            : '服务器未返回标识（ServerId），无法确认实例身份',
+      );
+    }
+
+    if (actualId != expectedId) {
+      KazumiLogger().w(
+        'JellyfinProbe: 排除地址 ${result.url}${isDerived ? ' [派生]' : ''}：'
+        'ServerId 不匹配（expected=$expectedId, actual=$actualId）',
+      );
+      return JellyfinEndpointProbeResult(
+        url: result.url,
+        status: JellyfinEndpointStatus.identityMismatch,
+        statusCode: result.statusCode,
+        latency: result.latency,
+        serverName: result.serverName,
+        serverVersion: result.serverVersion,
+        serverId: result.serverId,
+        reason: isDerived
+            ? '派生地址指向其他 Jellyfin 实例（ServerId 不匹配），已排除'
+            : '服务器身份不匹配（可能已更换主机，请前往设置页重新测试保存）',
+      );
+    }
+
+    return result;
+  }
+
   Future<JellyfinProbeReport> _probeCandidatesOnce(
     Iterable<String> rawCandidates, {
     String? preferredCachedUrl,
@@ -330,14 +470,28 @@ class JellyfinEndpointProber {
     Duration timeout = jellyfinProbeTimeout,
     bool preferFirstReachable = false,
     bool preserveOrder = false,
+    ServiceHostRegistry? hostRegistry,
+    String? expectedServerId,
+    Set<String> derivedUrls = const <String>{},
+    bool allowUserEnteredIdentityOverride = false,
   }) async {
+    final expectedId = (expectedServerId ?? '').trim();
+    final normalizedDerived = <String>{
+      for (final raw in derivedUrls)
+        normalizeJellyfinBaseUrl(raw) ?? raw.trim(),
+    }..remove('');
+
     final normalizedCandidates = normalizeJellyfinServerUrls(
       rawCandidates,
       keepInvalid: true,
     );
     final candidates = preserveOrder
         ? normalizedCandidates
-        : orderJellyfinCandidatesByPreference(normalizedCandidates);
+        : orderJellyfinCandidatesByPreference(
+            normalizedCandidates,
+            hostRegistry: hostRegistry,
+            derivedUrls: normalizedDerived,
+          );
     if (candidates.isEmpty) {
       return const JellyfinProbeReport(
         results: <JellyfinEndpointProbeResult>[],
@@ -345,9 +499,26 @@ class JellyfinEndpointProber {
       );
     }
 
+    Future<JellyfinEndpointProbeResult> probeVerified(
+      String url, {
+      CancelToken? cancelToken,
+    }) async {
+      final rawResult = await probeUrl(
+        url,
+        timeout: timeout,
+        cancelToken: cancelToken,
+      );
+      return _verifyEndpointIdentity(
+        rawResult,
+        expectedId: expectedId,
+        normalizedDerivedUrls: normalizedDerived,
+        allowUserEnteredIdentityOverride: allowUserEnteredIdentityOverride,
+      );
+    }
+
     if (waitForAll) {
       final results = await Future.wait<JellyfinEndpointProbeResult>(
-        candidates.map((url) => probeUrl(url, timeout: timeout)),
+        candidates.map((url) => probeVerified(url)),
       );
       String? selected;
       for (final result in results) {
@@ -368,17 +539,29 @@ class JellyfinEndpointProber {
       null,
     );
 
+    final cachedNorm = preferredCachedUrl == null
+        ? null
+        : (normalizeJellyfinBaseUrl(preferredCachedUrl) ??
+            preferredCachedUrl.trim());
+    final cachedIsDerived =
+        cachedNorm != null && normalizedDerived.contains(cachedNorm);
+    final hasUserEnteredCandidate = candidates.any((url) {
+      final norm = normalizeJellyfinBaseUrl(url) ?? url.trim();
+      return norm.isNotEmpty && !normalizedDerived.contains(norm);
+    });
     if (useCacheFirst &&
         preferredCachedUrl != null &&
-        shouldPreferCachedJellyfinUrl(preferredCachedUrl, candidates)) {
+        !(cachedIsDerived && hasUserEnteredCandidate) &&
+        shouldPreferCachedJellyfinUrl(
+          preferredCachedUrl,
+          candidates,
+          hostRegistry: hostRegistry,
+        )) {
       final normalizedCached = normalizeJellyfinBaseUrl(preferredCachedUrl);
       if (normalizedCached != null) {
         final cachedIndex = candidates.indexOf(normalizedCached);
         if (cachedIndex != -1) {
-          final cachedResult = await probeUrl(
-            normalizedCached,
-            timeout: timeout,
-          );
+          final cachedResult = await probeVerified(normalizedCached);
           if (cachedResult.isReachable) {
             return JellyfinProbeReport(
               results: List<JellyfinEndpointProbeResult>.unmodifiable(
@@ -486,9 +669,8 @@ class JellyfinEndpointProber {
       final token = CancelToken();
       tokens[index] = token;
       unawaited(
-        probeUrl(
+        probeVerified(
           candidates[index],
-          timeout: timeout,
           cancelToken: token,
         ).then(
           (result) {
@@ -573,6 +755,7 @@ class JellyfinEndpointProber {
           latency: stopwatch.elapsed,
           serverName: info.$1,
           serverVersion: info.$2,
+          serverId: info.$3,
           reason: '可连接',
         );
       }
@@ -826,7 +1009,7 @@ class JellyfinEndpointProber {
     );
   }
 
-  static (String?, String?) _extractPublicServerInfo(Object? data) {
+  static (String?, String?, String?) _extractPublicServerInfo(Object? data) {
     Map<String, dynamic>? map;
     if (data is Map<String, dynamic>) {
       map = data;
@@ -845,16 +1028,21 @@ class JellyfinEndpointProber {
       }
     }
     if (map == null) {
-      return (null, null);
+      return (null, null, null);
     }
     final rawName = map['ServerName'] ?? map['serverName'];
     final rawVersion = map['Version'] ?? map['version'];
+    final rawId =
+        map['Id'] ?? map['id'] ?? map['ServerId'] ?? map['serverId'];
     final name = rawName is String && rawName.trim().isNotEmpty
         ? rawName.trim()
         : null;
     final version = rawVersion is String && rawVersion.trim().isNotEmpty
         ? rawVersion.trim()
         : null;
-    return (name, version);
+    final serverId = rawId is String && rawId.trim().isNotEmpty
+        ? rawId.trim()
+        : null;
+    return (name, version, serverId);
   }
 }
