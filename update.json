@@ -1,12 +1,12 @@
 {
-    "schemaVersion":  1,
-    "versionName":  "2.9.9",
-    "buildNumber":  20909,
-    "minSupportedVersion":  "2.4.0+20400",
-    "apkUrl":  "https://github.com/TUYUZQJ/kazumi-selfuse/releases/download/v2.9.9/Kazumi-2.9.9.20909-arm64.apk",
-    "fileSize":  34168963,
-    "sha256":  "06d31583b9af488648906250605ec429821d92cbd8c3103280902cf9a42f5252",
-    "publishedAt":  "2026-12-06",
-    "changelog":  "1. （请在此填写本次更新内容）",
-    "downloadPageUrl":  "./"
+    "schemaVersion": 1,
+    "versionName": "2.9.9",
+    "buildNumber": 20909,
+    "minSupportedVersion": "2.4.0+20400",
+    "apkUrl": "Kazumi-2.9.9+20909-arm64.apk",
+    "fileSize": 34168963,
+    "sha256": "06d31583b9af488648906250605ec429821d92cbd8c3103280902cf9a42f5252",
+    "publishedAt": "2026-12-06",
+    "changelog": "1. 弹幕凭据改为混淆注入：包内不再出现明文 AppId/AppSecret，弹幕开箱可用\n2. 服务主机身份校验：Jellyfin 比对 ServerId、漫画服务器比对实例指纹，派生地址不再把账号密码发给别的机器\n3. 更新源跨源比对：不会被「较旧但可达」的源挡住升级\n4. 同类型换网（Wi-Fi 换网段）会触发重新探测\n5. 主机探测并发上限 5，离开页面自动取消\n6. 弹幕自建 token 改走 Header，全链路脱敏\n7. 左右滑动切换导航（可关）、我的服务主机、双审修复的 18 项阻断级/中风险问题",
+    "downloadPageUrl": "./"
 }
