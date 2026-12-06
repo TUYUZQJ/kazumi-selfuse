@@ -1,5 +1,4 @@
 import 'dart:async';
-import 'dart:io';
 
 import 'package:flutter/material.dart';
 import 'package:flutter_modular/flutter_modular.dart';
@@ -16,6 +15,7 @@ import 'package:kazumi/plugins/plugins_controller.dart';
 import 'package:kazumi/services/platform/app_exit.dart';
 import 'package:kazumi/services/storage/storage.dart';
 import 'package:kazumi/services/update/startup_update_check.dart';
+import 'package:kazumi/services/update/update_source_prober.dart';
 
 class OnboardingPage extends StatefulWidget {
   const OnboardingPage({
@@ -44,56 +44,201 @@ enum _OnboardingStep {
 
 class _OnboardingPageState extends State<OnboardingPage> {
   final _pageController = PageController();
-  final _steps = [
+  final _steps = const [
     _OnboardingStep.welcome,
-    if (Platform.isAndroid) _OnboardingStep.updates,
+    _OnboardingStep.updates,
     _OnboardingStep.mirrors,
     _OnboardingStep.rules,
   ];
   int _currentIndex = 0;
   bool _agreed = false;
   bool _busy = false;
-  late bool _useGithubUpdate;
+  late bool _autoUpdateEnabled;
+  late final TextEditingController _primaryUrlController;
+  late final TextEditingController _backupUrlController;
+  List<String> _extraStoredSourceUrls = const <String>[];
+  String _lastPersistedEncodedUrls = '';
+  String? _primaryUrlError;
+  String? _backupUrlError;
 
   PluginsController get _pluginsController => widget.pluginsController;
+  _OnboardingStep get _currentStep => _steps[_currentIndex];
   bool get _isLastStep => _currentIndex == _steps.length - 1;
+  bool get _hasNoConfiguredSourceUrls =>
+      _primaryUrlController.text.trim().isEmpty &&
+      _backupUrlController.text.trim().isEmpty &&
+      _extraStoredSourceUrls.isEmpty;
 
   @override
   void initState() {
     super.initState();
-    _useGithubUpdate = GStorage.getSetting(SettingsKeys.autoUpdate);
+    _autoUpdateEnabled = GStorage.tryGetSetting(SettingsKeys.autoUpdate);
+    final storedUrls = parseStoredUpdateSourceUrls(
+      GStorage.tryGetSetting(SettingsKeys.updateManifestUrls),
+    );
+    _primaryUrlController = TextEditingController(
+      text: storedUrls.isNotEmpty ? storedUrls[0] : '',
+    );
+    _backupUrlController = TextEditingController(
+      text: storedUrls.length > 1 ? storedUrls[1] : '',
+    );
+    _extraStoredSourceUrls = storedUrls.length > 2
+        ? storedUrls.sublist(2)
+        : const <String>[];
+    _lastPersistedEncodedUrls = encodeUpdateSourceUrls(storedUrls);
   }
 
   @override
   void dispose() {
+    _primaryUrlController.dispose();
+    _backupUrlController.dispose();
     _pageController.dispose();
     super.dispose();
+  }
+
+  ({String? primaryError, String? backupError, List<String>? normalizedUrls})
+      _inspectSourceUrlInputs() {
+    final primaryRaw = _primaryUrlController.text.trim();
+    final backupRaw = _backupUrlController.text.trim();
+    final primaryNormalized =
+        primaryRaw.isEmpty ? null : normalizeUpdateSourceUrl(primaryRaw);
+    final backupNormalized =
+        backupRaw.isEmpty ? null : normalizeUpdateSourceUrl(backupRaw);
+
+    String? primaryError;
+    String? backupError;
+    if (primaryRaw.isNotEmpty && primaryNormalized == null) {
+      primaryError = '请输入完整的 http:// 或 https:// 地址';
+    }
+    if (backupRaw.isNotEmpty && backupNormalized == null) {
+      backupError = '请输入完整的 http:// 或 https:// 地址';
+    } else if (primaryNormalized != null &&
+        backupNormalized != null &&
+        primaryNormalized == backupNormalized) {
+      backupError = '该地址与主源重复';
+    }
+
+    if (primaryError != null || backupError != null) {
+      return (
+        primaryError: primaryError,
+        backupError: backupError,
+        normalizedUrls: null,
+      );
+    }
+
+    final merged = <String>[
+      ?primaryNormalized,
+      ?backupNormalized,
+      ..._extraStoredSourceUrls,
+    ];
+    return (
+      primaryError: null,
+      backupError: null,
+      normalizedUrls: normalizeUpdateSourceUrls(merged),
+    );
+  }
+
+  Future<void> _persistSourceUrls(List<String> urls) async {
+    if (!GStorage.isSettingReady) {
+      return;
+    }
+    final encoded = encodeUpdateSourceUrls(urls);
+    if (encoded == _lastPersistedEncodedUrls) {
+      return;
+    }
+    _lastPersistedEncodedUrls = encoded;
+    await GStorage.putSetting(SettingsKeys.updateManifestUrls, encoded);
+  }
+
+  void _handleSourceUrlChanged() {
+    final inspection = _inspectSourceUrlInputs();
+    setState(() {
+      if (_primaryUrlError != null && inspection.primaryError == null) {
+        _primaryUrlError = null;
+      }
+      if (_backupUrlError != null && inspection.backupError == null) {
+        _backupUrlError = null;
+      }
+    });
+  }
+
+  Future<bool> _validateAndPersistUpdateStep() async {
+    if (!_autoUpdateEnabled) {
+      return true;
+    }
+    final inspection = _inspectSourceUrlInputs();
+    if (inspection.primaryError != null || inspection.backupError != null) {
+      setState(() {
+        _primaryUrlError = inspection.primaryError;
+        _backupUrlError = inspection.backupError;
+      });
+      KazumiDialog.showToast(
+        context: context,
+        message: '请检查更新源地址格式，或清空后跳过',
+      );
+      return false;
+    }
+    if (_primaryUrlError != null || _backupUrlError != null) {
+      setState(() {
+        _primaryUrlError = null;
+        _backupUrlError = null;
+      });
+    }
+    final normalizedUrls = inspection.normalizedUrls;
+    if (normalizedUrls != null) {
+      await _persistSourceUrls(normalizedUrls);
+    }
+    return true;
   }
 
   Widget _buildStep(_OnboardingStep step) => switch (step) {
         _OnboardingStep.welcome => const DisclaimerStep(),
         _OnboardingStep.updates => UpdateSourceStep(
-            useGithubUpdate: _useGithubUpdate,
-            onChanged: (value) {
-              setState(() => _useGithubUpdate = value);
-              unawaited(GStorage.putSetting(SettingsKeys.autoUpdate, value));
+            autoUpdateEnabled: _autoUpdateEnabled,
+            onAutoUpdateChanged: (value) {
+              setState(() {
+                _autoUpdateEnabled = value;
+                if (!value) {
+                  _primaryUrlError = null;
+                  _backupUrlError = null;
+                }
+              });
+              if (GStorage.isSettingReady) {
+                unawaited(GStorage.putSetting(SettingsKeys.autoUpdate, value));
+              }
             },
+            primaryUrlController: _primaryUrlController,
+            backupUrlController: _backupUrlController,
+            primaryUrlError: _primaryUrlError,
+            backupUrlError: _backupUrlError,
+            onSourceUrlChanged: _handleSourceUrlChanged,
           ),
         _OnboardingStep.mirrors => const MirrorSettingsStep(),
         _OnboardingStep.rules => PluginShopStep(controller: _pluginsController),
       };
 
-  String get _primaryLabel => !_agreed
-      ? '同意并继续'
-      : _isLastStep
-          ? '开始使用'
-          : '继续';
+  String get _primaryLabel {
+    if (!_agreed) return '同意并继续';
+    if (_isLastStep) return '开始使用';
+    if (_currentStep == _OnboardingStep.updates &&
+        _autoUpdateEnabled &&
+        _hasNoConfiguredSourceUrls) {
+      return '跳过';
+    }
+    return '继续';
+  }
 
   Future<void> _navigate({required bool forward}) async {
     if (_busy || (!forward && _currentIndex == 0)) return;
     _busy = true;
     try {
       if (forward && !_agreed) setState(() => _agreed = true);
+      if (forward &&
+          _currentStep == _OnboardingStep.updates &&
+          !await _validateAndPersistUpdateStep()) {
+        return;
+      }
+      if (!mounted) return;
       if (forward && _isLastStep) {
         await _finish();
       } else {
@@ -125,14 +270,24 @@ class _OnboardingPageState extends State<OnboardingPage> {
       );
       if (confirmed != true) return;
     }
-    await GStorage.putSetting(SettingsKeys.onboardingCompleted, true);
+    final inspection = _inspectSourceUrlInputs();
+    if (inspection.normalizedUrls != null) {
+      await _persistSourceUrls(inspection.normalizedUrls!);
+    }
+    if (GStorage.isSettingReady) {
+      await GStorage.putSetting(SettingsKeys.onboardingCompleted, true);
+    }
     if (!mounted) return;
     final myController = widget.myController;
     unawaited(runStartupUpdateCheck(
-      isEnabled: () => GStorage.getSetting(SettingsKeys.autoUpdate),
+      isEnabled: () => GStorage.tryGetSetting(SettingsKeys.autoUpdate),
       checkForUpdate: () => myController.checkUpdate(type: 'auto'),
     ));
-    context.navigate(resolveStartupRoute(GStorage.getSetting(SettingsKeys.defaultStartupPage)));
+    context.navigate(
+      resolveStartupRoute(
+        GStorage.tryGetSetting(SettingsKeys.defaultStartupPage),
+      ),
+    );
   }
 
   Widget _buildBottomBar(BuildContext context) {
@@ -210,6 +365,18 @@ class _OnboardingPageState extends State<OnboardingPage> {
                               ? null
                               : const NeverScrollableScrollPhysics(),
                           onPageChanged: (index) {
+                            final previousStep = _steps[_currentIndex];
+                            if (previousStep == _OnboardingStep.updates &&
+                                index != _currentIndex) {
+                              final inspection = _inspectSourceUrlInputs();
+                              if (inspection.normalizedUrls != null) {
+                                unawaited(
+                                  _persistSourceUrls(
+                                    inspection.normalizedUrls!,
+                                  ),
+                                );
+                              }
+                            }
                             setState(() => _currentIndex = index);
                           },
                           children: _steps.map(_buildStep).toList(),

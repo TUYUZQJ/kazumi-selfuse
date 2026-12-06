@@ -252,32 +252,33 @@ class AutoUpdater {
       final report = await _prober.probeSources(sources, probeAll: false);
       final selected = report.selectedResult;
       if (selected == null || selected.manifest == null) {
-        final outcome = UpdateCheckOutcome(
-          status: UpdateCheckStatus.error,
-          checkedAt: _now(),
-          message: '所有更新源均不可达',
-          currentVersion: localVersion,
-          probeReport: report,
-        );
+        final outcome = _buildProbeFailureOutcome(report, localVersion);
         await _applyCheckOutcome(outcome, recordResult: recordResult);
         return outcome;
       }
 
       final manifest = selected.manifest!;
       final Uri manifestUri;
-      final Uri apkUri;
+      final List<Uri> apkCandidates;
       final Uri downloadPageUri;
       try {
         manifestUri = Uri.parse(selected.manifestUrl);
-        apkUri = manifest.resolveApkUri(manifestUri);
+        apkCandidates = manifest.resolveApkCandidateUris(manifestUri);
         downloadPageUri = manifest.resolveDownloadPageUri(manifestUri);
       } on UpdateManifestException catch (e) {
+        final isApkUrlError = e.fieldName == 'apkUrl' ||
+            (e.fieldName == null && e.message.contains('apkUrl'));
         final outcome = UpdateCheckOutcome(
           status: UpdateCheckStatus.error,
           checkedAt: _now(),
-          message: e.message,
+          message: isApkUrlError
+              ? '更新清单中的安装包地址 (apkUrl) 无效：${e.message}'
+              : '更新清单无效：${e.message}',
           currentVersion: localVersion,
           probeReport: report,
+          errorCategory: isApkUrlError
+              ? UpdateErrorCategory.invalidApkUrl
+              : UpdateErrorCategory.invalidManifest,
         );
         await _applyCheckOutcome(outcome, recordResult: recordResult);
         return outcome;
@@ -285,9 +286,10 @@ class AutoUpdater {
         final outcome = UpdateCheckOutcome(
           status: UpdateCheckStatus.error,
           checkedAt: _now(),
-          message: '更新清单地址无效：${e.message}',
+          message: '无法获取更新清单：更新源地址无效（${e.message}）',
           currentVersion: localVersion,
           probeReport: report,
+          errorCategory: UpdateErrorCategory.manifestUnreachable,
         );
         await _applyCheckOutcome(outcome, recordResult: recordResult);
         return outcome;
@@ -299,7 +301,11 @@ class AutoUpdater {
           currentVersion: localVersion,
           sourceUrl: selected.sourceUrl,
           manifestUrl: selected.manifestUrl,
-          apkDownloadUrl: apkUri.toString(),
+          apkDownloadUrl: apkCandidates.first.toString(),
+          fallbackApkDownloadUrls: apkCandidates
+              .skip(1)
+              .map((candidate) => candidate.toString())
+              .toList(growable: false),
           downloadPageUrl: downloadPageUri.toString(),
           sourceLatency: selected.latency,
         );
@@ -341,12 +347,82 @@ class AutoUpdater {
       final outcome = UpdateCheckOutcome(
         status: UpdateCheckStatus.error,
         checkedAt: _now(),
-        message: '检查更新失败：$e',
+        message: '检查更新失败，请稍后重试',
         currentVersion: localVersion,
+        errorCategory: UpdateErrorCategory.other,
       );
       await _applyCheckOutcome(outcome, recordResult: recordResult);
       return outcome;
     }
+  }
+
+  /// 将探测全部失败的报告归类为「清单拿不到」「清单里 apkUrl 不对」或「清单格式无效」。
+  UpdateCheckOutcome _buildProbeFailureOutcome(
+    UpdateSourceProbeReport report,
+    AppVersion localVersion,
+  ) {
+    UpdateSourceProbeResult? invalidApkUrlResult;
+    UpdateSourceProbeResult? invalidManifestResult;
+
+    for (final result in report.results) {
+      if (result.status == UpdateSourceProbeStatus.invalidManifest) {
+        final isApkUrlField = result.invalidField == 'apkUrl' ||
+            (result.invalidField == null && result.reason.contains('apkUrl'));
+        if (isApkUrlField) {
+          invalidApkUrlResult ??= result;
+        } else {
+          invalidManifestResult ??= result;
+        }
+      }
+    }
+
+    if (invalidApkUrlResult != null) {
+      return UpdateCheckOutcome(
+        status: UpdateCheckStatus.error,
+        checkedAt: _now(),
+        message: '更新清单中的安装包地址 (apkUrl) 无效：${invalidApkUrlResult.reason}',
+        currentVersion: localVersion,
+        probeReport: report,
+        errorCategory: UpdateErrorCategory.invalidApkUrl,
+      );
+    }
+
+    if (invalidManifestResult != null) {
+      return UpdateCheckOutcome(
+        status: UpdateCheckStatus.error,
+        checkedAt: _now(),
+        message: '更新清单格式无效：${invalidManifestResult.reason}',
+        currentVersion: localVersion,
+        probeReport: report,
+        errorCategory: UpdateErrorCategory.invalidManifest,
+      );
+    }
+
+    final String detailMessage;
+    if (report.results.length == 1) {
+      final first = report.results.first;
+      final detail = first.reason.trim().isNotEmpty
+          ? first.reason.trim()
+          : first.statusLabel;
+      detailMessage = '无法获取更新清单：$detail';
+    } else if (report.results.isNotEmpty) {
+      final first = report.results.first;
+      final detail = first.reason.trim().isNotEmpty
+          ? first.reason.trim()
+          : first.statusLabel;
+      detailMessage = '无法获取更新清单：所有更新源均不可达（首个源：$detail）';
+    } else {
+      detailMessage = '无法获取更新清单：所有更新源均不可达';
+    }
+
+    return UpdateCheckOutcome(
+      status: UpdateCheckStatus.error,
+      checkedAt: _now(),
+      message: detailMessage,
+      currentVersion: localVersion,
+      probeReport: report,
+      errorCategory: UpdateErrorCategory.manifestUnreachable,
+    );
   }
 
   Future<UpdateInfo?> checkForUpdates() async {
@@ -426,7 +502,13 @@ class AutoUpdater {
         showToastOnError) {
       KazumiDialog.showToast(message: '请先在「更新设置」中配置更新源地址');
     } else if (outcome.status == UpdateCheckStatus.error && showToastOnError) {
-      KazumiDialog.showToast(message: '检查更新失败：${outcome.message}');
+      final msg = outcome.message.trim();
+      final formatted = msg.startsWith('无法获取更新清单') ||
+              msg.startsWith('更新清单') ||
+              msg.startsWith('检查更新失败')
+          ? msg
+          : '检查更新失败：$msg';
+      KazumiDialog.showToast(message: formatted);
     }
     return outcome;
   }
@@ -522,6 +604,7 @@ class AutoUpdater {
         verifiedFilePath = await task.loading<String>(
           action: () => downloadUpdateFile(
             url: updateInfo.apkDownloadUrl,
+            fallbackUrls: updateInfo.fallbackApkDownloadUrls,
             filePath: filePath,
             expectedHash: updateInfo.sha256,
             expectedFileSize: updateInfo.fileSize,
@@ -556,7 +639,8 @@ class AutoUpdater {
           error: e,
         );
 
-        if (e is UpdateIntegrityException) {
+        final errorCategory = classifyUpdateDownloadError(e);
+        if (errorCategory == UpdateErrorCategory.integrityFailed) {
           KazumiDialog.show<void>(
             builder: (context) => AlertDialog(
               title: const Text('SHA256 校验失败'),
@@ -574,15 +658,22 @@ class AutoUpdater {
           return;
         }
 
+        final dialogTitle = switch (errorCategory) {
+          UpdateErrorCategory.invalidApkUrl => '安装包地址无效',
+          UpdateErrorCategory.apkNotFound => '安装包不存在 (HTTP 404)',
+          _ => '下载失败',
+        };
         final baseMessage = getUpdateDownloadErrorMessage(e);
         final hasPartialProgress = _hasResumablePartialFile(filePath);
-        final fullMessage = hasPartialProgress
+        final fullMessage = hasPartialProgress &&
+                errorCategory != UpdateErrorCategory.apkNotFound &&
+                errorCategory != UpdateErrorCategory.invalidApkUrl
             ? '$baseMessage\n已保留已下载的进度，下次下载可自动断点续传。'
             : baseMessage;
 
         KazumiDialog.show<void>(
           builder: (context) => AlertDialog(
-            title: const Text('下载失败'),
+            title: Text(dialogTitle),
             content: Text(fullMessage),
             actions: [
               TextButton(

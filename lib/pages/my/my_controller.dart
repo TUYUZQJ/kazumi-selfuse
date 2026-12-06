@@ -152,17 +152,20 @@ abstract class _MyController with Store {
     }
   }
 
-  Future<bool> checkUpdate({String type = 'manual'}) async {
+  Future<bool> checkUpdate({
+    String type = 'manual',
+    AutoUpdater? updater,
+  }) async {
     try {
-      final autoUpdater = AutoUpdater();
+      final autoUpdater = updater ?? AutoUpdater();
 
       if (type == 'manual') {
-        await autoUpdater.manualCheckForUpdates();
+        final outcome = await autoUpdater.manualCheckForUpdates();
+        return outcome.status != UpdateCheckStatus.error;
       } else {
         await autoUpdater.autoCheckForUpdates();
+        return true;
       }
-
-      return true;
     } catch (err) {
       KazumiLogger().e('Update: check update failed', error: err);
       if (type == 'manual') {

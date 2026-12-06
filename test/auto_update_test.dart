@@ -11,7 +11,12 @@ import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:hive_ce/hive.dart';
 import 'package:kazumi/bean/dialog/update_available_dialog.dart';
+import 'package:kazumi/pages/about/about_page.dart';
+import 'package:kazumi/pages/my/my_controller.dart';
 import 'package:kazumi/pages/settings/update_settings.dart';
+import 'package:kazumi/repositories/danmaku_shield_repository.dart';
+import 'package:kazumi/repositories/download_repository.dart';
+import 'package:kazumi/repositories/history_repository.dart';
 import 'package:kazumi/services/storage/storage.dart';
 import 'package:path_provider_platform_interface/path_provider_platform_interface.dart';
 import 'package:kazumi/services/update/android_apk_installer.dart';
@@ -1833,7 +1838,7 @@ void main() {
 
         var savedUrls = <String>[
           'http://192.168.1.10:8080/update.json',
-          'http://100.64.1.10:8080/update.json',
+          'https://raw.githubusercontent.com/owner/kazumi-selfuse/main/update.json',
         ];
         final updater = AutoUpdater.forTest(
           currentVersionProvider: () => AppVersion.parse('2.4.7+20407'),
@@ -1872,6 +1877,8 @@ void main() {
         expect(find.text('检查更新'), findsOneWidget);
         expect(find.text('更新源配置'), findsOneWidget);
         expect(find.text('探测更新源'), findsOneWidget);
+        expect(find.text('自建源'), findsOneWidget);
+        expect(find.text('GitHub 源'), findsOneWidget);
 
         await tester.scrollUntilVisible(
           find.text('启动时自动检查应用更新'),
@@ -1884,6 +1891,726 @@ void main() {
         expect(GStorage.getSetting(SettingsKeys.autoUpdate), isTrue);
         expect(GStorage.getSetting(SettingsKeys.autoUpdateWifiOnly), isTrue);
         expect(tester.takeException(), isNull);
+      });
+    });
+
+    group('7. Self-Use Update Consolidation, GitHub Fallback & Error Categories',
+        () {
+      late Directory tempDir;
+
+      setUp(() async {
+        tempDir = await Directory.systemTemp.createTemp('kazumi_upd_v2_test_');
+      });
+
+      tearDown(() async {
+        if (await tempDir.exists()) {
+          await tempDir.delete(recursive: true);
+        }
+      });
+
+      test('resolveManifestUri and isGitHubUpdateSourceUrl handle GitHub repo, '
+          'raw, query strings, .GIT, proxy prefix, and self-hosted sources', () {
+        expect(
+          resolveManifestUri('https://github.com/owner/repo').toString(),
+          'https://raw.githubusercontent.com/owner/repo/main/update.json',
+        );
+        expect(
+          resolveManifestUri(
+            'https://github.com/owner/repo.GIT?tab=readme-ov-file',
+          ).toString(),
+          'https://raw.githubusercontent.com/owner/repo/main/update.json',
+        );
+        expect(
+          resolveManifestUri(
+            'https://github.com/owner/repo/blob/main/update.json?raw=true',
+          ).toString(),
+          'https://raw.githubusercontent.com/owner/repo/main/update.json',
+        );
+        expect(
+          resolveManifestUri(
+            'https://github.com/owner/repo/raw/main/update.json',
+          ).toString(),
+          'https://raw.githubusercontent.com/owner/repo/main/update.json',
+        );
+        expect(
+          resolveManifestUri(
+            'https://github.com/owner/repo/tree/main/dist?ref=1',
+          ).toString(),
+          'https://raw.githubusercontent.com/owner/repo/main/dist/update.json',
+        );
+        expect(
+          resolveManifestUri(
+            'https://gh-proxy.org/https://github.com/owner/repo/blob/main/update.json',
+          ).toString(),
+          'https://gh-proxy.org/https://raw.githubusercontent.com/owner/repo/main/update.json',
+        );
+        expect(
+          resolveManifestUri(
+            'https://github.com/owner/repo/releases/latest/download',
+          ).toString(),
+          'https://github.com/owner/repo/releases/latest/download/update.json',
+        );
+
+        expect(
+          isGitHubUpdateSourceUrl(
+            'https://raw.githubusercontent.com/owner/repo/main/update.json',
+          ),
+          isTrue,
+        );
+        expect(
+          isGitHubUpdateSourceUrl(
+            'https://gh-proxy.org/https://raw.githubusercontent.com/owner/repo/main/update.json',
+          ),
+          isTrue,
+        );
+        expect(
+          isGitHubUpdateSourceUrl('http://192.168.1.10:8899/update.json'),
+          isFalse,
+        );
+        expect(
+          isGitHubUpdateSourceUrl('http://100.64.1.10:8899'),
+          isFalse,
+        );
+      });
+
+      test('resolveApkCandidateUris derives GitHub Release +->. fallbacks for '
+          'raw, proxied raw, and %2B filenames while preserving self-hosted URL',
+          () {
+        final manifest = UpdateManifest.fromJson(
+          _buildManifestJson(
+            versionName: '2.9.5',
+            buildNumber: 20905,
+            apkUrl: 'Kazumi-2.9.5+20905-arm64.apk',
+            downloadPageUrl: './',
+          ),
+        );
+
+        // GitHub raw 清单：主地址之后自动附带 Release 改名（+ → .）直链，下载页指向 Release tag
+        final rawManifestUri = Uri.parse(
+          'https://raw.githubusercontent.com/owner/kazumi-selfuse/main/update.json',
+        );
+        final rawCandidates =
+            manifest.resolveApkCandidateUris(rawManifestUri);
+        expect(
+          rawCandidates.first.toString(),
+          'https://raw.githubusercontent.com/owner/kazumi-selfuse/main/Kazumi-2.9.5+20905-arm64.apk',
+        );
+        expect(
+          rawCandidates.map((u) => u.toString()),
+          contains(
+            'https://github.com/owner/kazumi-selfuse/releases/download/v2.9.5/Kazumi-2.9.5.20905-arm64.apk',
+          ),
+        );
+        expect(
+          manifest.resolveDownloadPageUri(rawManifestUri).toString(),
+          'https://github.com/owner/kazumi-selfuse/releases/tag/v2.9.5',
+        );
+
+        // 带代理前缀的 GitHub raw 清单：同样保留代理前缀并推导 Release 资产直链
+        final proxiedRawUri = Uri.parse(
+          'https://gh-proxy.org/https://raw.githubusercontent.com/owner/kazumi-selfuse/main/update.json',
+        );
+        final proxiedCandidates =
+            manifest.resolveApkCandidateUris(proxiedRawUri);
+        expect(
+          proxiedCandidates.map((u) => u.toString()),
+          contains(
+            'https://gh-proxy.org/https://github.com/owner/kazumi-selfuse/releases/download/v2.9.5/Kazumi-2.9.5.20905-arm64.apk',
+          ),
+        );
+
+        // URL 编码 %2B 文件名也能正常改写为 .
+        final encodedPlus = buildSanitizedPlusApkUri(
+          Uri.parse(
+            'https://github.com/owner/repo/releases/download/v2.9.5/Kazumi-2.9.5%2B20905-arm64.apk',
+          ),
+        );
+        expect(
+          encodedPlus?.toString(),
+          'https://github.com/owner/repo/releases/download/v2.9.5/Kazumi-2.9.5.20905-arm64.apk',
+        );
+
+        // 既有局域网自建源：首项保持原样，不改变下载页行为
+        final lanManifestUri = Uri.parse('http://192.168.1.10:8899/update.json');
+        final lanCandidates = manifest.resolveApkCandidateUris(lanManifestUri);
+        expect(
+          lanCandidates.first.toString(),
+          'http://192.168.1.10:8899/Kazumi-2.9.5+20905-arm64.apk',
+        );
+        expect(
+          lanCandidates[1].toString(),
+          'http://192.168.1.10:8899/Kazumi-2.9.5.20905-arm64.apk',
+        );
+        expect(
+          manifest.resolveDownloadPageUri(lanManifestUri).toString(),
+          'http://192.168.1.10:8899/',
+        );
+      });
+
+      test('AutoUpdater.checkForUpdatesDetailed populates '
+          'fallbackApkDownloadUrls for GitHub raw manifest', () async {
+        const sourceUrl =
+            'https://raw.githubusercontent.com/owner/kazumi-selfuse/main/update.json';
+        final manifest = UpdateManifest.fromJson(
+          _buildManifestJson(
+            versionName: '2.9.5',
+            buildNumber: 20905,
+            apkUrl: 'Kazumi-2.9.5+20905-arm64.apk',
+            downloadPageUrl: './',
+          ),
+        );
+
+        final updater = AutoUpdater.forTest(
+          sourceUrlsLoader: () => const <String>[sourceUrl],
+          currentVersionProvider: () => AppVersion.parse('2.9.4+20904'),
+          prober: UpdateSourceProber(
+            probeOverride: (url, {required timeout, cancelToken}) async {
+              return UpdateSourceProbeResult(
+                sourceUrl: url,
+                manifestUrl: sourceUrl,
+                status: UpdateSourceProbeStatus.reachable,
+                statusCode: 200,
+                reason: '可连接',
+                manifest: manifest,
+              );
+            },
+          ),
+        );
+
+        final outcome = await updater.checkForUpdatesDetailed();
+        expect(outcome.hasUpdate, isTrue);
+        expect(
+          outcome.updateInfo!.fallbackApkDownloadUrls,
+          contains(
+            'https://github.com/owner/kazumi-selfuse/releases/download/v2.9.5/Kazumi-2.9.5.20905-arm64.apk',
+          ),
+        );
+        expect(
+          outcome.updateInfo!.downloadPageUrl,
+          'https://github.com/owner/kazumi-selfuse/releases/tag/v2.9.5',
+        );
+      });
+
+      test('downloadUpdateFile refreshes partial bytes before trying fallback '
+          'candidate after 416->404 on primary', () async {
+        await _runWithDirectHttp(() async {
+          final payload = _generatePayloadBytes(16 * 1024);
+          final expectedHash = sha256.convert(payload).toString();
+          final recordedRequests = <(String, String?)>[];
+
+          final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+          server.listen((request) {
+            final range = request.headers.value(HttpHeaders.rangeHeader);
+            recordedRequests.add((request.uri.path, range));
+            if (request.uri.path == '/Kazumi-2.9.5+20905-arm64.apk') {
+              request.response.statusCode = range != null
+                  ? HttpStatus.requestedRangeNotSatisfiable
+                  : HttpStatus.notFound;
+            } else if (request.uri.path == '/Kazumi-2.9.5.20905-arm64.apk' &&
+                range == null) {
+              request.response
+                ..statusCode = HttpStatus.ok
+                ..headers.contentLength = payload.length
+                ..add(payload);
+            } else {
+              request.response.statusCode = HttpStatus.badRequest;
+            }
+            unawaited(request.response.close());
+          });
+
+          try {
+            final filePath = '${tempDir.path}/416-then-fallback.apk';
+            await File('$filePath.part').writeAsBytes(Uint8List(4096));
+
+            await downloadUpdateFile(
+              url:
+                  'http://127.0.0.1:${server.port}/Kazumi-2.9.5+20905-arm64.apk',
+              filePath: filePath,
+              expectedHash: expectedHash,
+              expectedFileSize: payload.length,
+              cancelToken: CancelToken(),
+            );
+
+            expect(recordedRequests, const <(String, String?)>[
+              ('/Kazumi-2.9.5+20905-arm64.apk', 'bytes=4096-'),
+              ('/Kazumi-2.9.5+20905-arm64.apk', null),
+              ('/Kazumi-2.9.5.20905-arm64.apk', null),
+            ]);
+            expect(await File(filePath).readAsBytes(), payload);
+          } finally {
+            await server.close(force: true);
+          }
+        });
+      });
+
+      test('404 error copy distinguishes LAN filename retry vs GitHub Release '
+          'fallback', () {
+        final lan404 = UpdateHttpStatusException(
+          404,
+          Uri.parse('http://192.168.1.10:8899/Kazumi-2.9.5+20905-arm64.apk'),
+          attemptedUris: <Uri>[
+            Uri.parse('http://192.168.1.10:8899/Kazumi-2.9.5+20905-arm64.apk'),
+            Uri.parse('http://192.168.1.10:8899/Kazumi-2.9.5.20905-arm64.apk'),
+          ],
+        );
+        final lanMsg = getUpdateDownloadErrorMessage(lan404);
+        expect(lanMsg, contains('兼容文件名'));
+        expect(lanMsg, isNot(contains('Release')));
+
+        final gh404 = UpdateHttpStatusException(
+          404,
+          Uri.parse(
+            'https://raw.githubusercontent.com/owner/repo/main/Kazumi-2.9.5+20905-arm64.apk',
+          ),
+          attemptedUris: <Uri>[
+            Uri.parse(
+              'https://raw.githubusercontent.com/owner/repo/main/Kazumi-2.9.5+20905-arm64.apk',
+            ),
+            Uri.parse(
+              'https://github.com/owner/repo/releases/download/v2.9.5/Kazumi-2.9.5.20905-arm64.apk',
+            ),
+          ],
+        );
+        expect(getUpdateDownloadErrorMessage(gh404), contains('Release'));
+      });
+
+      test('downloadUpdateFile retries + -> . filename on HTTP 404 (GitHub '
+          'asset naming) and succeeds with SHA256 verification', () async {
+        await _runWithDirectHttp(() async {
+          final payload = _generatePayloadBytes(32 * 1024);
+          final expectedHash = sha256.convert(payload).toString();
+          final requestedPaths = <String>[];
+
+          final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+          server.listen((request) {
+            requestedPaths.add(request.uri.path);
+            if (request.uri.path == '/Kazumi-2.9.5.20905-arm64.apk') {
+              request.response
+                ..statusCode = HttpStatus.ok
+                ..headers.contentLength = payload.length
+                ..add(payload);
+            } else {
+              request.response.statusCode = HttpStatus.notFound;
+            }
+            unawaited(request.response.close());
+          });
+
+          try {
+            final filePath = '${tempDir.path}/github-renamed.apk';
+            final savedPath = await downloadUpdateFile(
+              url:
+                  'http://127.0.0.1:${server.port}/Kazumi-2.9.5+20905-arm64.apk',
+              filePath: filePath,
+              expectedHash: expectedHash,
+              expectedFileSize: payload.length,
+              cancelToken: CancelToken(),
+            );
+
+            expect(savedPath, filePath);
+            expect(requestedPaths, const <String>[
+              '/Kazumi-2.9.5+20905-arm64.apk',
+              '/Kazumi-2.9.5.20905-arm64.apk',
+            ]);
+            expect(await File(filePath).readAsBytes(), payload);
+          } finally {
+            await server.close(force: true);
+          }
+        });
+      });
+
+      test('downloadUpdateFile hits self-hosted + filename on first request '
+          'without triggering fallback requests', () async {
+        await _runWithDirectHttp(() async {
+          final payload = _generatePayloadBytes(16 * 1024);
+          final expectedHash = sha256.convert(payload).toString();
+          final requestedPaths = <String>[];
+
+          final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+          server.listen((request) {
+            requestedPaths.add(request.uri.path);
+            if (request.uri.path == '/Kazumi-2.9.5+20905-arm64.apk') {
+              request.response
+                ..statusCode = HttpStatus.ok
+                ..headers.contentLength = payload.length
+                ..add(payload);
+            } else {
+              request.response.statusCode = HttpStatus.notFound;
+            }
+            unawaited(request.response.close());
+          });
+
+          try {
+            final filePath = '${tempDir.path}/lan-direct.apk';
+            await downloadUpdateFile(
+              url:
+                  'http://127.0.0.1:${server.port}/Kazumi-2.9.5+20905-arm64.apk',
+              fallbackUrls: <String>[
+                'http://127.0.0.1:${server.port}/releases/Kazumi-2.9.5.20905-arm64.apk',
+              ],
+              filePath: filePath,
+              expectedHash: expectedHash,
+              expectedFileSize: payload.length,
+              cancelToken: CancelToken(),
+            );
+
+            expect(requestedPaths, const <String>[
+              '/Kazumi-2.9.5+20905-arm64.apk',
+            ]);
+          } finally {
+            await server.close(force: true);
+          }
+        });
+      });
+
+      test('downloadUpdateFile falls back to fallbackUrls when primary returns '
+          '404 (raw repo manifest -> release asset)', () async {
+        await _runWithDirectHttp(() async {
+          final payload = _generatePayloadBytes(24 * 1024);
+          final expectedHash = sha256.convert(payload).toString();
+          final requestedPaths = <String>[];
+
+          final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+          server.listen((request) {
+            requestedPaths.add(request.uri.path);
+            if (request.uri.path ==
+                '/releases/download/v2.9.5/Kazumi-2.9.5.20905-arm64.apk') {
+              request.response
+                ..statusCode = HttpStatus.ok
+                ..headers.contentLength = payload.length
+                ..add(payload);
+            } else {
+              request.response.statusCode = HttpStatus.notFound;
+            }
+            unawaited(request.response.close());
+          });
+
+          try {
+            final filePath = '${tempDir.path}/raw-to-release.apk';
+            await downloadUpdateFile(
+              url:
+                  'http://127.0.0.1:${server.port}/main/Kazumi-2.9.5+20905-arm64.apk',
+              fallbackUrls: <String>[
+                'http://127.0.0.1:${server.port}/releases/download/v2.9.5/Kazumi-2.9.5.20905-arm64.apk',
+              ],
+              filePath: filePath,
+              expectedHash: expectedHash,
+              expectedFileSize: payload.length,
+              cancelToken: CancelToken(),
+            );
+
+            expect(requestedPaths, const <String>[
+              '/main/Kazumi-2.9.5+20905-arm64.apk',
+              '/releases/download/v2.9.5/Kazumi-2.9.5.20905-arm64.apk',
+            ]);
+            expect(await File(filePath).readAsBytes(), payload);
+          } finally {
+            await server.close(force: true);
+          }
+        });
+      });
+
+      test('distinguishes all four error categories cleanly without leaking '
+          'FileNotFoundException', () async {
+        await _runWithDirectHttp(() async {
+          // 1) 清单拿不到 (manifest HTTP 404)
+          final missingManifestServer =
+              await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+          missingManifestServer.listen((request) {
+            request.response.statusCode = HttpStatus.notFound;
+            unawaited(request.response.close());
+          });
+
+          // 2) 清单里 apkUrl 不对 (HTTP 200, invalid apkUrl field)
+          final badApkUrlServer =
+              await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+          badApkUrlServer.listen((request) {
+            request.response
+              ..statusCode = HttpStatus.ok
+              ..headers.contentType = ContentType.json
+              ..write(
+                jsonEncode(_buildManifestJson(apkUrl: 'file:///bad.apk')),
+              );
+            unawaited(request.response.close());
+          });
+
+          // 3) APK 404 (manifest valid, APK missing)
+          final missingApkServer =
+              await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+          missingApkServer.listen((request) {
+            request.response.statusCode = HttpStatus.notFound;
+            unawaited(request.response.close());
+          });
+
+          try {
+            // 类 1：清单拿不到
+            final updater1 = AutoUpdater.forTest(
+              sourceUrlsLoader: () => <String>[
+                'http://127.0.0.1:${missingManifestServer.port}',
+              ],
+              currentVersionProvider: () => AppVersion.parse('2.9.4+20904'),
+            );
+            final outcome1 = await updater1.checkForUpdatesDetailed();
+            expect(outcome1.status, UpdateCheckStatus.error);
+            expect(
+              outcome1.errorCategory,
+              UpdateErrorCategory.manifestUnreachable,
+            );
+            expect(outcome1.message, contains('无法获取更新清单'));
+            expect(outcome1.message, contains('HTTP 404'));
+            expect(outcome1.message, isNot(contains('FileNotFoundException')));
+
+            // 类 2：清单里 apkUrl 不对
+            final updater2 = AutoUpdater.forTest(
+              sourceUrlsLoader: () => <String>[
+                'http://127.0.0.1:${badApkUrlServer.port}',
+              ],
+              currentVersionProvider: () => AppVersion.parse('2.9.4+20904'),
+            );
+            final outcome2 = await updater2.checkForUpdatesDetailed();
+            expect(outcome2.status, UpdateCheckStatus.error);
+            expect(outcome2.errorCategory, UpdateErrorCategory.invalidApkUrl);
+            expect(outcome2.message, contains('apkUrl'));
+
+            // 下载器直接收到非法 apkUrl 时同样归入 invalidApkUrl
+            Object? invalidUrlErr;
+            try {
+              await downloadUpdateFile(
+                url: 'not-a-valid-url',
+                filePath: '${tempDir.path}/bad-url.apk',
+                expectedHash: _validSha256,
+                cancelToken: CancelToken(),
+              );
+            } catch (e) {
+              invalidUrlErr = e;
+            }
+            expect(invalidUrlErr, isA<UpdateInvalidApkUrlException>());
+            expect(
+              classifyUpdateDownloadError(invalidUrlErr!),
+              UpdateErrorCategory.invalidApkUrl,
+            );
+            expect(
+              getUpdateDownloadErrorMessage(invalidUrlErr),
+              contains('apkUrl'),
+            );
+
+            // 类 3：APK 404（不崩溃、归类准确、不暴露 FileNotFoundException）
+            Object? apk404Err;
+            try {
+              await downloadUpdateFile(
+                url:
+                    'http://127.0.0.1:${missingApkServer.port}/nonexistent.apk',
+                filePath: '${tempDir.path}/missing.apk',
+                expectedHash: _validSha256,
+                cancelToken: CancelToken(),
+              );
+            } catch (e) {
+              apk404Err = e;
+            }
+            expect(apk404Err, isA<UpdateHttpStatusException>());
+            expect((apk404Err as UpdateHttpStatusException).statusCode, 404);
+            expect(
+              classifyUpdateDownloadError(apk404Err),
+              UpdateErrorCategory.apkNotFound,
+            );
+            final apk404Msg = getUpdateDownloadErrorMessage(apk404Err);
+            expect(apk404Msg, contains('HTTP 404'));
+            expect(apk404Msg, contains('安装包不存在'));
+            expect(apk404Msg, isNot(contains('FileNotFoundException')));
+
+            // 类 4：SHA256 校验失败
+            const integrityErr = UpdateIntegrityException('expected', 'actual');
+            expect(
+              classifyUpdateDownloadError(integrityErr),
+              UpdateErrorCategory.integrityFailed,
+            );
+            expect(
+              getUpdateDownloadErrorMessage(integrityErr),
+              contains('SHA256 校验失败'),
+            );
+          } finally {
+            await missingManifestServer.close(force: true);
+            await badApkUrlServer.close(force: true);
+            await missingApkServer.close(force: true);
+          }
+        });
+      });
+
+      test('autoCheckForUpdates silently skips without network calls when '
+          'sources are empty', () async {
+        var probed = 0;
+        final updater = AutoUpdater.forTest(
+          sourceUrlsLoader: () => const <String>[],
+          autoUpdateEnabledProvider: () => true,
+          wifiOnlyEnabledProvider: () => false,
+          prober: UpdateSourceProber(
+            probeOverride: (url, {required timeout, cancelToken}) async {
+              probed++;
+              throw StateError('should not probe when unconfigured');
+            },
+          ),
+        );
+
+        await updater.autoCheckForUpdates();
+        expect(probed, 0);
+      });
+
+      test('MyController.checkUpdate hits self-hosted AutoUpdater over real '
+          'loopback HTTP and never contacts api.github.com', () async {
+        await _runWithDirectHttp(() async {
+          final contactedHosts = <String>[];
+          final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+          server.listen((request) {
+            contactedHosts.add(request.headers.host ?? '127.0.0.1');
+            request.response
+              ..statusCode = HttpStatus.ok
+              ..headers.contentType = ContentType.json
+              ..write(
+                jsonEncode(
+                  _buildManifestJson(versionName: '2.9.5', buildNumber: 20905),
+                ),
+              );
+            unawaited(request.response.close());
+          });
+
+          try {
+            final myController = MyController(
+              HistoryRepository(),
+              DownloadRepository(),
+              DanmakuShieldRepository(),
+            );
+            final updater = AutoUpdater.forTest(
+              sourceUrlsLoader: () => <String>[
+                'http://127.0.0.1:${server.port}/update.json',
+              ],
+              currentVersionProvider: () => AppVersion.parse('2.9.5+20905'),
+              httpClientFactory: (uri) {
+                expect(
+                  uri.host.toLowerCase(),
+                  isNot('api.github.com'),
+                  reason: '自建更新禁止触达上游 api.github.com',
+                );
+                return _DirectHttpOverrides().createHttpClient(null);
+              },
+            );
+
+            final manualOk = await myController.checkUpdate(
+              type: 'manual',
+              updater: updater,
+            );
+            expect(manualOk, isTrue);
+            expect(contactedHosts, isNotEmpty);
+            expect(
+              contactedHosts.any((h) => h.contains('api.github.com')),
+              isFalse,
+            );
+            expect(updater.status.status, UpdateCheckStatus.upToDate);
+
+            // 错误场景下 MyController.checkUpdate(type: 'manual') 返回 false
+            final failingUpdater = AutoUpdater.forTest(
+              sourceUrlsLoader: () =>
+                  const <String>['http://192.168.1.10:8899'],
+              prober: UpdateSourceProber(
+                probeOverride: (url, {required timeout, cancelToken}) async =>
+                    UpdateSourceProbeResult(
+                  sourceUrl: url,
+                  manifestUrl: '$url/update.json',
+                  status: UpdateSourceProbeStatus.httpError,
+                  statusCode: 404,
+                  reason: '未找到更新清单 (HTTP 404)',
+                ),
+              ),
+            );
+            final failResult = await myController.checkUpdate(
+              type: 'manual',
+              updater: failingUpdater,
+            );
+            expect(failResult, isFalse);
+
+            // 自动检查路径通过 MyController.checkUpdate(type: 'auto') 走自建 AutoUpdater
+            final autoResult = await myController.checkUpdate(
+              type: 'auto',
+              updater: AutoUpdater.forTest(
+                sourceUrlsLoader: () => const <String>[],
+                autoUpdateEnabledProvider: () => true,
+              ),
+            );
+            expect(autoResult, isTrue);
+          } finally {
+            await server.close(force: true);
+          }
+        });
+      });
+
+      testWidgets('AboutPage wired to MyController.checkUpdate only hits '
+          'self-hosted AutoUpdater, never touches api.github.com, and '
+          'navigates to 更新设置 instead of upstream releases', (tester) async {
+        final contactedHosts = <String>[];
+        var openUpdateSettingsCalled = 0;
+
+        final myController = MyController(
+          HistoryRepository(),
+          DownloadRepository(),
+          DanmakuShieldRepository(),
+        );
+        final updater = AutoUpdater.forTest(
+          sourceUrlsLoader: () => const <String>[
+            'http://192.168.1.10:8899/update.json',
+          ],
+          currentVersionProvider: () => AppVersion.parse('2.9.5+20905'),
+          prober: UpdateSourceProber(
+            probeOverride: (url, {required timeout, cancelToken}) async {
+              final host = Uri.parse(url).host.toLowerCase();
+              expect(host, isNot('api.github.com'));
+              contactedHosts.add(host);
+              return UpdateSourceProbeResult(
+                sourceUrl: url,
+                manifestUrl: url,
+                status: UpdateSourceProbeStatus.reachable,
+                statusCode: 200,
+                latency: const Duration(milliseconds: 5),
+                reason: '可连接',
+                manifest: UpdateManifest.fromJson(
+                  _buildManifestJson(versionName: '2.9.5', buildNumber: 20905),
+                ),
+              );
+            },
+          ),
+        );
+
+        bool? manualResult;
+        await tester.pumpWidget(
+          MaterialApp(
+            home: AboutPage(
+              onCheckUpdate: () async {
+                manualResult = await myController.checkUpdate(
+                  type: 'manual',
+                  updater: updater,
+                );
+                return manualResult!;
+              },
+              onOpenUpdateSettings: () {
+                openUpdateSettingsCalled++;
+              },
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        // 上游 Releases「更新日志」按钮已移除，替换为自建「更新设置」入口
+        expect(find.text('更新日志'), findsNothing);
+        expect(find.text('更新设置'), findsOneWidget);
+        expect(find.text('检查更新'), findsOneWidget);
+
+        await tester.tap(find.text('检查更新'));
+        await tester.pumpAndSettle();
+
+        expect(manualResult, isTrue);
+        expect(contactedHosts, const <String>['192.168.1.10']);
+        expect(updater.status.status, UpdateCheckStatus.upToDate);
+
+        await tester.tap(find.text('更新设置'));
+        await tester.pumpAndSettle();
+        expect(openUpdateSettingsCalled, 1);
       });
     });
   });

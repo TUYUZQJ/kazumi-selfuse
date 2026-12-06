@@ -1,8 +1,30 @@
 import 'dart:io';
 
+import 'package:flutter/foundation.dart' show listEquals;
 import 'package:kazumi/services/update/update_manifest.dart';
 import 'package:kazumi/services/update/update_source_prober.dart';
 import 'package:kazumi/utils/version.dart';
+
+/// 更新检查与下载错误分类，用于在界面上清晰区分四类核心故障。
+enum UpdateErrorCategory {
+  /// 清单拿不到（网络不可达、超时、清单 HTTP 404 等）
+  manifestUnreachable,
+
+  /// 更新清单中的 apkUrl 缺失、非法或无法解析
+  invalidApkUrl,
+
+  /// 更新清单 JSON 格式或其它字段无效
+  invalidManifest,
+
+  /// 服务器上的 APK 安装包不存在（HTTP 404）
+  apkNotFound,
+
+  /// 下载完成后的 SHA256 完整性校验失败
+  integrityFailed,
+
+  /// 其它网络或本地读写错误
+  other,
+}
 
 enum UpdateCheckStatus {
   idle,
@@ -34,6 +56,7 @@ class UpdateInfo {
     required this.manifestUrl,
     required this.apkDownloadUrl,
     required this.downloadPageUrl,
+    this.fallbackApkDownloadUrls = const <String>[],
     this.sourceLatency,
   });
 
@@ -43,6 +66,9 @@ class UpdateInfo {
   final String manifestUrl;
   final String apkDownloadUrl;
   final String downloadPageUrl;
+
+  /// 主下载地址返回 HTTP 404 时按顺序尝试的兼容候选地址（如 GitHub Release `+`→`.` 资产名）。
+  final List<String> fallbackApkDownloadUrls;
   final Duration? sourceLatency;
 
   AppVersion get remoteVersion => manifest.appVersion;
@@ -83,6 +109,7 @@ class UpdateInfo {
         other.manifestUrl == manifestUrl &&
         other.apkDownloadUrl == apkDownloadUrl &&
         other.downloadPageUrl == downloadPageUrl &&
+        listEquals(other.fallbackApkDownloadUrls, fallbackApkDownloadUrls) &&
         other.sourceLatency == sourceLatency;
   }
 
@@ -94,6 +121,7 @@ class UpdateInfo {
         manifestUrl,
         apkDownloadUrl,
         downloadPageUrl,
+        Object.hashAll(fallbackApkDownloadUrls),
         sourceLatency,
       );
 
@@ -110,6 +138,7 @@ class UpdateCheckOutcome {
     required this.currentVersion,
     this.updateInfo,
     this.probeReport,
+    this.errorCategory,
   });
 
   final UpdateCheckStatus status;
@@ -119,6 +148,9 @@ class UpdateCheckOutcome {
   final UpdateInfo? updateInfo;
   final UpdateSourceProbeReport? probeReport;
 
+  /// 检查失败时的细粒度错误分类；非失败状态为 `null`。
+  final UpdateErrorCategory? errorCategory;
+
   bool get hasUpdate =>
       status == UpdateCheckStatus.updateAvailable && updateInfo != null;
 
@@ -126,7 +158,7 @@ class UpdateCheckOutcome {
   String toString() =>
       'UpdateCheckOutcome(status: ${status.name}, message: $message, '
       'currentVersion: ${currentVersion.displayString}, '
-      'hasUpdate: $hasUpdate)';
+      'hasUpdate: $hasUpdate, errorCategory: ${errorCategory?.name})';
 }
 
 class UpdateStatusSnapshot {

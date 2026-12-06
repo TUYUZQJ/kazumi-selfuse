@@ -53,15 +53,111 @@ String? normalizeUpdateSourceUrl(String rawUrl) {
   return normalized.isEmpty ? null : normalized;
 }
 
+/// 判断更新源地址是否指向 GitHub（含直连与代理前缀封装的仓库/raw/Release 地址）。
+bool isGitHubUpdateSourceUrl(String rawUrl) {
+  final trimmed = rawUrl.trim().toLowerCase();
+  if (trimmed.isEmpty) {
+    return false;
+  }
+  final uri = Uri.tryParse(trimmed);
+  if (uri == null || !uri.hasScheme) {
+    return false;
+  }
+  final host = uri.host.toLowerCase();
+  if (host == 'github.com' ||
+      host == 'www.github.com' ||
+      host == 'raw.githubusercontent.com' ||
+      host == 'objects.githubusercontent.com' ||
+      host == 'release-assets.githubusercontent.com') {
+    return true;
+  }
+  return trimmed.contains('://github.com/') ||
+      trimmed.contains('://raw.githubusercontent.com/');
+}
+
+/// 将用户填写的 GitHub 仓库网页地址（仓库根、`blob`、`raw`、`tree`）转换为对应的 raw 清单地址。
+///
+/// 例如：
+/// - `https://github.com/owner/repo` → `https://raw.githubusercontent.com/owner/repo/main/update.json`
+/// - `https://github.com/owner/repo/blob/main/update.json?raw=true` → `https://raw.githubusercontent.com/owner/repo/main/update.json`
+/// - `https://github.com/owner/repo/raw/main/update.json` → `https://raw.githubusercontent.com/owner/repo/main/update.json`
+/// - `https://github.com/owner/repo/tree/main/dist` → `https://raw.githubusercontent.com/owner/repo/main/dist/update.json`
+///
+/// Release 下载路径（`/releases/...`）保持原样，不改写为 raw。
+Uri? _tryConvertGitHubRepoPageToRawManifestUri(String normalizedSourceUrl) {
+  final queryIndex = normalizedSourceUrl.indexOf('?');
+  final withoutQuery = queryIndex == -1
+      ? normalizedSourceUrl
+      : normalizedSourceUrl.substring(0, queryIndex);
+
+  final match = RegExp(
+    r'^(https?://[^/]+/)?https?://(?:www\.)?github\.com/([^/]+)/([^/]+)(/.*)?$',
+    caseSensitive: false,
+  ).firstMatch(withoutQuery);
+  if (match == null) {
+    return null;
+  }
+
+  final proxyPrefix = match.group(1) ?? '';
+  final owner = match.group(2) ?? '';
+  final repoRaw = match.group(3) ?? '';
+  final repo = repoRaw.toLowerCase().endsWith('.git')
+      ? repoRaw.substring(0, repoRaw.length - 4)
+      : repoRaw;
+  final tail = match.group(4) ?? '';
+  if (owner.isEmpty || repo.isEmpty) {
+    return null;
+  }
+
+  final segments = tail
+      .split('/')
+      .where((segment) => segment.isNotEmpty)
+      .toList(growable: false);
+
+  if (segments.isEmpty) {
+    return Uri.tryParse(
+      '${proxyPrefix}https://raw.githubusercontent.com/$owner/$repo/main/$defaultUpdateManifestFileName',
+    );
+  }
+
+  final head = segments.first.toLowerCase();
+  if (head == 'releases') {
+    return null;
+  }
+  if ((head == 'blob' || head == 'raw') && segments.length >= 3) {
+    final rest = segments.sublist(1).join('/');
+    final targetPath = rest.toLowerCase().endsWith('.json')
+        ? rest
+        : '$rest/$defaultUpdateManifestFileName';
+    return Uri.tryParse(
+      '${proxyPrefix}https://raw.githubusercontent.com/$owner/$repo/$targetPath',
+    );
+  }
+  if (head == 'tree' && segments.length >= 2) {
+    final rest = segments.sublist(1).join('/');
+    final targetPath = rest.toLowerCase().endsWith('.json')
+        ? rest
+        : '$rest/$defaultUpdateManifestFileName';
+    return Uri.tryParse(
+      '${proxyPrefix}https://raw.githubusercontent.com/$owner/$repo/$targetPath',
+    );
+  }
+  return null;
+}
+
 /// Resolves the concrete `update.json` manifest URI from a source URL.
 ///
 /// If [normalizedSourceUrl] already points to a `.json` path (case-insensitive),
-/// it is returned directly; otherwise `/update.json` is appended cleanly onto
-/// the base path.
+/// it is returned directly; GitHub 仓库网页地址会自动转为对应的 raw 清单地址；
+/// otherwise `/update.json` is appended cleanly onto the base path.
 Uri resolveManifestUri(String normalizedSourceUrl) {
   final normalized = normalizeUpdateSourceUrl(normalizedSourceUrl);
   if (normalized == null) {
     throw FormatException('无效的更新源地址', normalizedSourceUrl);
+  }
+  final githubRawUri = _tryConvertGitHubRepoPageToRawManifestUri(normalized);
+  if (githubRawUri != null) {
+    return githubRawUri;
   }
   final uri = Uri.parse(normalized);
   if (uri.path.toLowerCase().endsWith('.json')) {
@@ -157,6 +253,7 @@ class UpdateSourceProbeResult {
     this.statusCode,
     this.latency,
     this.manifest,
+    this.invalidField,
   });
 
   final String sourceUrl;
@@ -166,6 +263,9 @@ class UpdateSourceProbeResult {
   final int? statusCode;
   final Duration? latency;
   final UpdateManifest? manifest;
+
+  /// 当 `status == invalidManifest` 时记录出错字段名（例如 `apkUrl`）。
+  final String? invalidField;
 
   bool get isReachable =>
       status == UpdateSourceProbeStatus.reachable && manifest != null;
@@ -205,7 +305,8 @@ class UpdateSourceProbeResult {
         other.reason == reason &&
         other.statusCode == statusCode &&
         other.latency == latency &&
-        other.manifest == manifest;
+        other.manifest == manifest &&
+        other.invalidField == invalidField;
   }
 
   @override
@@ -217,6 +318,7 @@ class UpdateSourceProbeResult {
         statusCode,
         latency,
         manifest,
+        invalidField,
       );
 
   @override
@@ -507,13 +609,19 @@ class UpdateSourceProber {
       if (statusCode != HttpStatus.ok) {
         unawaited(_discardResponse(response));
         stopwatch.stop();
+        final reason = switch (statusCode) {
+          404 => '未找到更新清单 (HTTP 404)',
+          401 || 403 => '更新源拒绝访问 (HTTP $statusCode)',
+          >= 500 => '更新服务器异常 (HTTP $statusCode)',
+          _ => 'HTTP $statusCode',
+        };
         return UpdateSourceProbeResult(
           sourceUrl: normalizedSourceUrl,
           manifestUrl: manifestUrl,
           status: UpdateSourceProbeStatus.httpError,
           statusCode: statusCode,
           latency: stopwatch.elapsed,
-          reason: 'HTTP $statusCode',
+          reason: reason,
         );
       }
 
@@ -563,6 +671,7 @@ class UpdateSourceProber {
           statusCode: statusCode,
           latency: stopwatch.elapsed,
           reason: e.message,
+          invalidField: e.fieldName,
         );
       }
 

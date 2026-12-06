@@ -37,9 +37,7 @@ class ApiEndpoints {
   static const String gitcodeMirror =
       'https://raw.gitcode.com/gh_mirrors/ka/KazumiRules/raw/main/';
 
-  /// 在线升级
-  static const String latestApp =
-      'https://api.github.com/repos/Predidit/Kazumi/releases/latest';
+  // 应用更新已统一收口至自建清单 AutoUpdater（update.json），不再依赖上游 GitHub / 镜像更新接口。
 
   /// Bangumi 镜像测试后端
   static const String bangumiMirrorDomain = 'https://api.kazumi.fyi';
@@ -49,10 +47,6 @@ class ApiEndpoints {
   /// 本地编译（未注入 KAZUMI_APPID / KAZUMI_KEY）时使用，走同一套 v0 / p1 接口，
   /// 但不校验 X-Signature，避免镜像模式在自编译版本上恒返回 401、搜索恒为空。
   static const String bangumiUnsignedMirrorDomain = 'https://api.bgmapi.com';
-
-  /// Kazumi 镜像后端应用更新
-  static const String latestAppMirror =
-      '$bangumiMirrorDomain/kazumi/v1/app/latest';
 
   /// 弹弹官网
   static const String dandanIndex = 'https://www.dandanplay.com/';

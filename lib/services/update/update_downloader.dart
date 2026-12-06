@@ -6,8 +6,9 @@ import 'dart:math' as math;
 import 'package:dio/dio.dart';
 import 'package:kazumi/request/core/network_exception.dart';
 import 'package:kazumi/services/logging/logger.dart';
-import 'package:kazumi/services/update/update_download_source.dart';
 import 'package:kazumi/services/update/update_http_client.dart';
+import 'package:kazumi/services/update/update_manifest.dart';
+import 'package:kazumi/services/update/update_models.dart';
 import 'package:kazumi/utils/crypto.dart';
 import 'package:kazumi/utils/http_headers.dart';
 
@@ -20,15 +21,6 @@ final RegExp _contentRangePattern = RegExp(
   r'^bytes\s+(\d+)-(\d+)/(\d+|\*)$',
   caseSensitive: false,
 );
-
-String getUpdateDownloadUrlFromAsset(
-    Map<String, dynamic>? asset, UpdateDownloadSource source) {
-  final url = asset?[switch (source) {
-    UpdateDownloadSource.mirror => 'mirror_download_url',
-    UpdateDownloadSource.github => 'browser_download_url',
-  }];
-  return url is String ? url.trim() : '';
-}
 
 enum UpdateDownloadStage {
   downloading,
@@ -70,11 +62,29 @@ class UpdateDownloadCancelledException implements Exception {
   String toString() => message;
 }
 
+/// 清单中的 `apkUrl` 格式无效或无法作为合法 http/https 地址下载时抛出。
+class UpdateInvalidApkUrlException implements Exception {
+  const UpdateInvalidApkUrlException(this.message, [this.rawUrl]);
+
+  final String message;
+  final String? rawUrl;
+
+  @override
+  String toString() => message;
+}
+
 class UpdateHttpStatusException implements Exception {
-  const UpdateHttpStatusException(this.statusCode, this.uri);
+  const UpdateHttpStatusException(
+    this.statusCode,
+    this.uri, {
+    this.attemptedUris = const <Uri>[],
+  });
 
   final int statusCode;
   final Uri uri;
+
+  /// 下载过程中实际尝试过的候选地址列表（404 兼容回退时记录全部尝试地址）。
+  final List<Uri> attemptedUris;
 
   @override
   String toString() => 'HTTP $statusCode ($uri)';
@@ -88,6 +98,22 @@ class UpdateIntegrityException implements Exception {
 
   @override
   String toString() => '文件完整性验证失败: 期望 $expected，实际 $actual';
+}
+
+/// 将下载阶段抛出的异常映射为统一的错误分类，用于界面精确区分四类故障。
+UpdateErrorCategory classifyUpdateDownloadError(Object error) {
+  final causes = _errorChain(error).toList();
+  if (_firstOfType<UpdateIntegrityException>(causes) != null) {
+    return UpdateErrorCategory.integrityFailed;
+  }
+  if (_firstOfType<UpdateInvalidApkUrlException>(causes) != null) {
+    return UpdateErrorCategory.invalidApkUrl;
+  }
+  final httpStatus = _firstOfType<UpdateHttpStatusException>(causes);
+  if (httpStatus != null && httpStatus.statusCode == HttpStatus.notFound) {
+    return UpdateErrorCategory.apkNotFound;
+  }
+  return UpdateErrorCategory.other;
 }
 
 Iterable<Object> _errorChain(Object error) sync* {
@@ -108,6 +134,19 @@ T? _firstOfType<T extends Object>(Iterable<Object> causes) {
     if (cause is T) return cause;
   }
   return null;
+}
+
+String _formatApkNotFoundMessage(UpdateHttpStatusException error) {
+  if (error.attemptedUris.length <= 1) {
+    return '更新服务器上的安装包不存在 (HTTP 404)，请确认更新清单中的 apkUrl 与服务器上的 APK 文件名一致';
+  }
+  final triedRelease = error.attemptedUris.any(
+    (candidate) => candidate.path.toLowerCase().contains('/releases/'),
+  );
+  if (triedRelease) {
+    return '更新服务器上的安装包不存在 (HTTP 404)，已尝试兼容文件名与仓库 Release 地址仍未找到，请确认对应版本的 APK 已上传';
+  }
+  return '更新服务器上的安装包不存在 (HTTP 404)，已尝试兼容文件名仍未找到，请确认更新清单中的 apkUrl 与服务器文件一致';
 }
 
 String describeUpdateDownloadError(Object error, StackTrace stackTrace) {
@@ -136,7 +175,11 @@ String getUpdateDownloadErrorMessage(Object error) {
   }
 
   if (_firstOfType<UpdateIntegrityException>(causes) != null) {
-    return '文件 SHA256 校验失败，已自动删除损坏的安装包，请重新下载';
+    return '安装包 SHA256 校验失败，已自动删除损坏文件且不会安装，请检查更新源后重试';
+  }
+
+  if (_firstOfType<UpdateInvalidApkUrlException>(causes) != null) {
+    return '更新清单中的安装包地址 (apkUrl) 无效，请检查 update.json 配置';
   }
 
   final fileError = _firstOfType<FileSystemException>(causes);
@@ -149,13 +192,13 @@ String getUpdateDownloadErrorMessage(Object error) {
     if (windows ? code == 112 || code == 39 : code == 28) {
       return '磁盘空间不足';
     }
-    return '更新文件读写失败';
+    return '更新文件读写失败，请稍后重试';
   }
 
   final httpStatus = _firstOfType<UpdateHttpStatusException>(causes);
   if (httpStatus != null) {
     return switch (httpStatus.statusCode) {
-      404 => '更新文件不存在 (HTTP 404)',
+      404 => _formatApkNotFoundMessage(httpStatus),
       401 || 403 => '更新源拒绝访问 (HTTP ${httpStatus.statusCode})',
       >= 500 => '更新服务器异常 (HTTP ${httpStatus.statusCode})，请稍后重试',
       _ => '下载失败 (HTTP ${httpStatus.statusCode})',
@@ -248,11 +291,15 @@ Future<void> cleanupStaleUpdateFiles(
 
 /// Downloads an update package with HTTP Range resume support, real-time speed
 /// and progress reporting, cancellation, and mandatory SHA256 verification.
+///
+/// 当主下载地址返回 HTTP 404 时，会按顺序尝试 [fallbackUrls] 以及文件名 `+` → `.`
+/// 兼容地址（不影响既有自建源的首选直连路径）；下载完成后仍强制执行流式 SHA256 校验。
 Future<String> downloadUpdateFile({
   required String url,
   required String filePath,
   required String expectedHash,
   required CancelToken cancelToken,
+  Iterable<String> fallbackUrls = const <String>[],
   ProgressCallback? onReceiveProgress,
   void Function(UpdateDownloadProgress progress)? onProgress,
   int? expectedFileSize,
@@ -270,8 +317,28 @@ Future<String> downloadUpdateFile({
       !uri.hasScheme ||
       (uri.scheme != 'http' && uri.scheme != 'https') ||
       uri.host.isEmpty) {
-    throw ArgumentError('无效的更新下载地址');
+    throw UpdateInvalidApkUrlException('更新清单中的安装包地址 (apkUrl) 无效', url);
   }
+
+  final candidateUris = <Uri>[uri];
+  final seenUris = <String>{uri.toString()};
+
+  void addCandidate(Uri? candidate) {
+    if (candidate == null ||
+        !candidate.hasScheme ||
+        (candidate.scheme != 'http' && candidate.scheme != 'https') ||
+        candidate.host.isEmpty) {
+      return;
+    }
+    if (seenUris.add(candidate.toString())) {
+      candidateUris.add(candidate);
+    }
+  }
+
+  for (final rawFallback in fallbackUrls) {
+    addCandidate(Uri.tryParse(rawFallback.trim()));
+  }
+  addCandidate(buildSanitizedPlusApkUri(uri));
 
   void checkCancelled() {
     if (cancelToken.isCancelled) {
@@ -363,20 +430,48 @@ Future<String> downloadUpdateFile({
   if (skipTransfer) {
     resumed = true;
   } else {
-    final transferResult = await _downloadPartialFile(
-      uri: uri,
-      partialFile: partialFile,
-      initialExistingBytes: existingBytes,
-      expectedFileSize: expectedFileSize,
-      cancelToken: cancelToken,
-      connectTimeout: connectTimeout,
-      idleTimeout: idleTimeout,
-      httpClientFactory: httpClientFactory,
-      onReceiveProgress: onReceiveProgress,
-      emitProgress: emitProgress,
-    );
-    resumed = transferResult.resumed;
-    totalBytes = transferResult.totalBytes;
+    final attemptedUris = <Uri>[];
+    for (var i = 0; i < candidateUris.length; i++) {
+      final candidateUri = candidateUris[i];
+      attemptedUris.add(candidateUri);
+      // 每次切换候选地址前重新读取 .part 大小，避免上一候选触发 416 删除 .part 后携带过期的 Range 偏移。
+      final currentExistingBytes =
+          await partialFile.exists() ? await partialFile.length() : 0;
+      try {
+        final transferResult = await _downloadPartialFile(
+          uri: candidateUri,
+          partialFile: partialFile,
+          initialExistingBytes: currentExistingBytes,
+          expectedFileSize: expectedFileSize,
+          cancelToken: cancelToken,
+          connectTimeout: connectTimeout,
+          idleTimeout: idleTimeout,
+          httpClientFactory: httpClientFactory,
+          onReceiveProgress: onReceiveProgress,
+          emitProgress: emitProgress,
+        );
+        resumed = transferResult.resumed;
+        totalBytes = transferResult.totalBytes;
+        break;
+      } on UpdateHttpStatusException catch (e) {
+        if (e.statusCode == HttpStatus.notFound &&
+            i + 1 < candidateUris.length) {
+          KazumiLogger().w(
+            'Update: APK HTTP 404 at $candidateUri, trying fallback '
+            '${candidateUris[i + 1]}',
+          );
+          continue;
+        }
+        if (e.statusCode == HttpStatus.notFound) {
+          throw UpdateHttpStatusException(
+            HttpStatus.notFound,
+            uri,
+            attemptedUris: List<Uri>.unmodifiable(attemptedUris),
+          );
+        }
+        rethrow;
+      }
+    }
   }
 
   checkCancelled();

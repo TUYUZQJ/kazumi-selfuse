@@ -3,7 +3,12 @@ import 'dart:convert';
 import 'package:kazumi/utils/version.dart';
 
 class UpdateManifestException implements FormatException {
-  const UpdateManifestException(this.message, [this.source, this.offset]);
+  const UpdateManifestException(
+    this.message, [
+    this.source,
+    this.offset,
+    this.fieldName,
+  ]);
 
   @override
   final String message;
@@ -14,8 +19,68 @@ class UpdateManifestException implements FormatException {
   @override
   final int? offset;
 
+  /// 触发校验失败的字段名（如 `apkUrl`、`sha256`），用于区分错误类型。
+  final String? fieldName;
+
   @override
   String toString() => 'UpdateManifestException: $message';
+}
+
+/// 当 APK 下载地址文件名包含 `+`（或 `%2B`）时，构造将 `+` 替换为 `.` 的兼容地址。
+///
+/// GitHub Releases 上传资产时会自动把文件名中的 `+` 规范化为 `.`
+/// （例如 `Kazumi-2.9.5+20905-arm64.apk` → `Kazumi-2.9.5.20905-arm64.apk`）。
+Uri? buildSanitizedPlusApkUri(Uri uri) {
+  final path = uri.path;
+  if (path.isEmpty) {
+    return null;
+  }
+  final lastSlash = path.lastIndexOf('/');
+  final dir = lastSlash >= 0 ? path.substring(0, lastSlash + 1) : '';
+  final fileName = lastSlash >= 0 ? path.substring(lastSlash + 1) : path;
+  if (fileName.isEmpty) {
+    return null;
+  }
+  final sanitized = fileName.replaceAll(RegExp(r'\+|%2[Bb]'), '.');
+  if (sanitized == fileName) {
+    return null;
+  }
+  return uri.replace(path: '$dir$sanitized');
+}
+
+class _GitHubRawLocation {
+  const _GitHubRawLocation({
+    required this.proxyPrefix,
+    required this.owner,
+    required this.repo,
+  });
+
+  final String proxyPrefix;
+  final String owner;
+  final String repo;
+}
+
+/// 解析直接或经由代理前缀访问的 `raw.githubusercontent.com/<owner>/<repo>/...` 清单地址。
+_GitHubRawLocation? _parseGitHubRawLocation(Uri manifestUri) {
+  final rawText = manifestUri.toString();
+  final match = RegExp(
+    r'^(https?://[^/]+/)?(https?://raw\.githubusercontent\.com/)([^/]+)/([^/]+)/',
+    caseSensitive: false,
+  ).firstMatch(rawText);
+  if (match == null) {
+    return null;
+  }
+  final proxyPrefix = match.group(1) ?? '';
+  final owner = match.group(3) ?? '';
+  final repo = match.group(4) ?? '';
+  if (owner.isEmpty || repo.isEmpty) {
+    return null;
+  }
+  return _GitHubRawLocation(
+    proxyPrefix: proxyPrefix,
+    owner: owner,
+    repo: repo,
+  );
 }
 
 class UpdateManifest {
@@ -172,8 +237,78 @@ class UpdateManifest {
     return _resolveAgainstManifest(apkUrl, manifestUri, fieldName: 'apkUrl');
   }
 
+  /// 按优先级返回 APK 下载候选地址列表（首项始终为原始解析地址，不影响既有自建源）。
+  ///
+  /// 仅当首项返回 HTTP 404 时，下载器才会依次回退：
+  /// 1. 若清单位于 GitHub raw 仓库且 `apkUrl` 为相对路径，推导同仓库 Release 资产直链
+  ///    （同时兼容 GitHub 把 `+` 改名为 `.` 的资产命名规则）；
+  /// 2. 若主地址文件名包含 `+`，附带同目录下 `+` → `.` 改名后的兼容地址。
+  List<Uri> resolveApkCandidateUris(Uri manifestUri) {
+    final primary = resolveApkUri(manifestUri);
+    final candidates = <Uri>[primary];
+    final seen = <String>{primary.toString()};
+
+    void addCandidate(Uri? candidate) {
+      if (candidate == null || !_isValidHttpUri(candidate)) {
+        return;
+      }
+      final key = candidate.toString();
+      if (seen.add(key)) {
+        candidates.add(candidate);
+      }
+    }
+
+    final parsedApkUrl = Uri.tryParse(apkUrl);
+    final isRelativeApkUrl = parsedApkUrl != null && !parsedApkUrl.hasScheme;
+    final rawLocation = _parseGitHubRawLocation(manifestUri);
+
+    if (rawLocation != null && isRelativeApkUrl) {
+      final path = primary.path;
+      final lastSlash = path.lastIndexOf('/');
+      final fileName = lastSlash >= 0 ? path.substring(lastSlash + 1) : path;
+      if (fileName.isNotEmpty) {
+        final dotFileName = fileName.replaceAll(RegExp(r'\+|%2[Bb]'), '.');
+        final hasVPrefix =
+            versionName.startsWith('v') || versionName.startsWith('V');
+        final tagWithV = hasVPrefix ? versionName : 'v$versionName';
+        final tagWithoutV =
+            hasVPrefix ? versionName.substring(1) : versionName;
+        final releaseBase =
+            '${rawLocation.proxyPrefix}https://github.com/${rawLocation.owner}/${rawLocation.repo}/releases';
+
+        addCandidate(Uri.tryParse('$releaseBase/download/$tagWithV/$dotFileName'));
+        addCandidate(Uri.tryParse('$releaseBase/download/$tagWithV/$fileName'));
+        if (tagWithoutV.isNotEmpty && tagWithoutV != tagWithV) {
+          addCandidate(
+            Uri.tryParse('$releaseBase/download/$tagWithoutV/$dotFileName'),
+          );
+        }
+        addCandidate(Uri.tryParse('$releaseBase/latest/download/$dotFileName'));
+        addCandidate(Uri.tryParse('$releaseBase/latest/download/$fileName'));
+      }
+    }
+
+    addCandidate(buildSanitizedPlusApkUri(primary));
+    return List<Uri>.unmodifiable(candidates);
+  }
+
   Uri resolveDownloadPageUri(Uri manifestUri) {
     final rawPageUrl = downloadPageUrl;
+    final rawLocation = _parseGitHubRawLocation(manifestUri);
+    final isDefaultRelativePage = rawPageUrl == null ||
+        rawPageUrl.isEmpty ||
+        rawPageUrl == './' ||
+        rawPageUrl == '.';
+
+    if (rawLocation != null && isDefaultRelativePage) {
+      final hasVPrefix =
+          versionName.startsWith('v') || versionName.startsWith('V');
+      final tagWithV = hasVPrefix ? versionName : 'v$versionName';
+      return Uri.parse(
+        'https://github.com/${rawLocation.owner}/${rawLocation.repo}/releases/tag/$tagWithV',
+      );
+    }
+
     if (rawPageUrl != null && rawPageUrl.isNotEmpty) {
       return _resolveAgainstManifest(
         rawPageUrl,
@@ -185,6 +320,8 @@ class UpdateManifest {
       throw UpdateManifestException(
         '更新源地址无效，无法推导下载页面地址',
         manifestUri.toString(),
+        null,
+        'downloadPageUrl',
       );
     }
     final resolved = manifestUri.resolve('./');
@@ -192,6 +329,8 @@ class UpdateManifest {
       throw UpdateManifestException(
         '推导出的下载页面地址无效',
         resolved.toString(),
+        null,
+        'downloadPageUrl',
       );
     }
     return resolved;
@@ -333,17 +472,32 @@ class UpdateManifest {
   }) {
     if (raw == null) {
       if (requiredField) {
-        throw UpdateManifestException('更新清单缺少必填字段 $fieldName', raw);
+        throw UpdateManifestException(
+          '更新清单缺少必填字段 $fieldName',
+          raw,
+          null,
+          fieldName,
+        );
       }
       return null;
     }
     if (raw is! String) {
-      throw UpdateManifestException('更新清单字段 $fieldName 必须是字符串', raw);
+      throw UpdateManifestException(
+        '更新清单字段 $fieldName 必须是字符串',
+        raw,
+        null,
+        fieldName,
+      );
     }
     final trimmed = raw.trim();
     if (trimmed.isEmpty) {
       if (requiredField) {
-        throw UpdateManifestException('更新清单字段 $fieldName 不能为空', raw);
+        throw UpdateManifestException(
+          '更新清单字段 $fieldName 不能为空',
+          raw,
+          null,
+          fieldName,
+        );
       }
       return null;
     }
@@ -351,6 +505,8 @@ class UpdateManifest {
       throw UpdateManifestException(
         '更新清单字段 $fieldName 包含非法空白或特殊字符',
         raw,
+        null,
+        fieldName,
       );
     }
 
@@ -359,6 +515,8 @@ class UpdateManifest {
       throw UpdateManifestException(
         '更新清单字段 $fieldName 不是有效的链接或相对路径',
         raw,
+        null,
+        fieldName,
       );
     }
 
@@ -367,6 +525,8 @@ class UpdateManifest {
         throw UpdateManifestException(
           '更新清单字段 $fieldName 仅支持 http/https 链接或相对路径',
           raw,
+          null,
+          fieldName,
         );
       }
       return trimmed;
@@ -376,6 +536,8 @@ class UpdateManifest {
       throw UpdateManifestException(
         '更新清单字段 $fieldName 不支持省略协议的绝对地址，请提供完整 http/https 链接或相对路径',
         raw,
+        null,
+        fieldName,
       );
     }
 
@@ -383,6 +545,8 @@ class UpdateManifest {
       throw UpdateManifestException(
         '更新清单字段 $fieldName 路径不能为空',
         raw,
+        null,
+        fieldName,
       );
     }
 
@@ -399,6 +563,8 @@ class UpdateManifest {
       throw UpdateManifestException(
         '更新清单字段 $fieldName 不是有效的链接或相对路径',
         rawUrl,
+        null,
+        fieldName,
       );
     }
 
@@ -408,6 +574,8 @@ class UpdateManifest {
         throw UpdateManifestException(
           '更新清单字段 $fieldName 仅支持 http/https 链接',
           rawUrl,
+          null,
+          fieldName,
         );
       }
       resolved = parsed;
@@ -416,6 +584,8 @@ class UpdateManifest {
         throw UpdateManifestException(
           '更新源地址无效，无法解析相对路径 $fieldName',
           manifestUri.toString(),
+          null,
+          fieldName,
         );
       }
       resolved = manifestUri.resolve(rawUrl);
@@ -425,6 +595,8 @@ class UpdateManifest {
       throw UpdateManifestException(
         '解析后的 $fieldName 不是有效的 http/https 链接',
         resolved.toString(),
+        null,
+        fieldName,
       );
     }
     return resolved;

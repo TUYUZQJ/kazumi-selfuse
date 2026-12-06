@@ -128,7 +128,7 @@ class UpdateSourceUrlList extends StatelessWidget {
                     ),
                   ),
                   Text(
-                    '可填写局域网与 Tailscale 等多个地址（支持目录或 update.json 路径），优先使用靠前且可用的源',
+                    '支持局域网 / Tailscale 自建目录、update.json 或 GitHub 仓库清单地址（自动兼容 Release 资产命名），优先使用靠前且可用的源',
                     style: theme.textTheme.bodySmall?.copyWith(
                       color: colors.onSurfaceVariant,
                     ),
@@ -303,6 +303,8 @@ class _SourceUrlRow extends StatelessWidget {
         final normalizedUrl = normalizeUpdateSourceUrl(trimmedText);
         final isActive = _isActiveUrl(normalizedUrl);
         final probeResult = _probeResultFor(trimmedText, normalizedUrl);
+        final isGitHubSource =
+            normalizedUrl != null && isGitHubUpdateSourceUrl(normalizedUrl);
         final canDeleteOrClear =
             enabled && (totalCount > 1 || value.text.isNotEmpty);
 
@@ -343,6 +345,16 @@ class _SourceUrlRow extends StatelessWidget {
                           fontWeight:
                               isPrimary ? FontWeight.w600 : FontWeight.w500,
                         ),
+                        if (normalizedUrl != null)
+                          _StatusPill(
+                            label: isGitHubSource ? 'GitHub 源' : '自建源',
+                            backgroundColor: isGitHubSource
+                                ? colors.tertiaryContainer
+                                : colors.surfaceContainerHigh,
+                            foregroundColor: isGitHubSource
+                                ? colors.onTertiaryContainer
+                                : colors.onSurfaceVariant,
+                          ),
                         if (isActive)
                           _StatusPill(
                             label: '当前可用',
@@ -388,6 +400,18 @@ class _SourceUrlRow extends StatelessWidget {
                 ],
               ),
               child!,
+              if (!probing &&
+                  probeResult != null &&
+                  !probeResult.isReachable &&
+                  probeResult.reason.trim().isNotEmpty)
+                Text(
+                  probeResult.reason.trim(),
+                  maxLines: 2,
+                  overflow: TextOverflow.ellipsis,
+                  style: theme.textTheme.bodySmall?.copyWith(
+                    color: colors.error,
+                  ),
+                ),
             ],
           ),
         );
