@@ -267,13 +267,13 @@ void main() {
   });
 
   group('QR login auth module, persistence, startup check, and secret hygiene', () {
-    const fakeSessdata = 'SENSITIVE_SESSDATA_VALUE_987654321%2Cabcdef';
-    const fakeJct = 'SENSITIVE_BILI_JCT_TOKEN_112233';
+    const fakeSessdata = 'FAKE_FIXTURE_sessdata_abc123%2Cdef456';
+    const fakeJct = 'FAKE_FIXTURE_jct_112233';
     const fakeUid = '123456789';
-    const fakeCkMd5 = 'SENSITIVE_CKMD5_HASH_445566';
-    const fakeBuvid3 = 'SENSITIVE-BUVID3-DEVICE-778899infoc';
-    const fakeRefreshToken = 'SENSITIVE_REFRESH_TOKEN_AABBCCDD';
-    const fakeQrKey = 'SENSITIVE_QRCODE_KEY_XYZ123456';
+    const fakeCkMd5 = 'FAKE_FIXTURE_ckmd5_445566';
+    const fakeBuvid3 = 'FAKE-FIXTURE-buvid3-778899infoc';
+    const fakeRefreshToken = 'FAKE_FIXTURE_refresh_aabbccdd';
+    const fakeQrKey = 'FAKE_FIXTURE_qrkey_xyz123456';
 
     test('QR state machine transitions waiting -> scanned -> confirmed -> nav profile persisted', () async {
       final pollResponses = <Map<String, dynamic>>[
@@ -591,7 +591,7 @@ void main() {
       expect(redacted, isNot(contains(fakeQrKey)));
       expect(redacted, isNot(contains(fakeSessdata)));
       expect(redacted, isNot(contains(fakeJct)));
-      expect(redacted, contains('SENS%2A%2A%2A'));
+      expect(redacted, contains('FAKE%2A%2A%2A'));
 
       final rawLog =
           'Cookie: SESSDATA=$fakeSessdata; bili_jct=$fakeJct\n'
