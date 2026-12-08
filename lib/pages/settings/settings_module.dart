@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_modular/flutter_modular.dart';
 import 'package:kazumi/pages/about/about_module.dart';
+import 'package:kazumi/pages/bili/bili_settings_page.dart';
 import 'package:kazumi/pages/download/download_page_module.dart';
 import 'package:kazumi/pages/history/history_module.dart';
 import 'package:kazumi/pages/jellyfin/jellyfin_settings_page.dart';
@@ -37,6 +38,7 @@ import 'package:kazumi/pages/settings/sync/webdav_sync_page.dart';
 import 'package:kazumi/pages/settings/theme_settings_page.dart';
 import 'package:kazumi/pages/settings/update_settings.dart';
 import 'package:kazumi/request/config/api_endpoints.dart';
+import 'package:kazumi/services/bili/bili_auth.dart';
 import 'package:kazumi/services/jellyfin/jellyfin_service.dart';
 import 'package:kazumi/services/manga_server/manga_server_service.dart';
 import 'package:kazumi/services/neosekai/neosekai_service.dart';
@@ -160,6 +162,12 @@ final settingsModule = createModule(
             '/neosekai',
             child: (context, state) => NeoSekaiSettingsPage(
               service: inject<NeoSekaiService>(),
+            ),
+          )
+          ..route(
+            '/bili',
+            child: (context, state) => BiliSettingsPage(
+              authService: inject<BiliAuthService>(),
             ),
           );
       },

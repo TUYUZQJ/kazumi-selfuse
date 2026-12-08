@@ -39,7 +39,7 @@ String maskSecretValue(String raw) {
 }
 
 final RegExp _inlineTokenQueryPattern = RegExp(
-  r'((?:^|[?&])(?:token|access_token|api_key|apikey|secret|password|key)=)([^&\s]+)',
+  r'((?:^|[?&;\s])(?:token|access_token|api_key|apikey|secret|password|key|sessdata|bili_jct|dedeuserid|dedeuserid__ckmd5|buvid3|qrcode_key|refresh_token)=)([^&\s;,"\]]+)',
   caseSensitive: false,
 );
 final RegExp _inlineBearerPattern = RegExp(
@@ -48,6 +48,10 @@ final RegExp _inlineBearerPattern = RegExp(
 );
 final RegExp _inlineHeaderSecretPattern = RegExp(
   r'((?:X-Token|X-AppId|X-Signature|X-API-Key|X-Emby-Token)\s*[:=]\s*)([^\s,;"\]]+)',
+  caseSensitive: false,
+);
+final RegExp _inlineCookieHeaderPattern = RegExp(
+  r'((?:Set-Cookie|Cookie)\s*:\s*)([^\r\n]+)',
   caseSensitive: false,
 );
 
@@ -106,6 +110,10 @@ String redactSecretsInText(
       return m.group(0)!;
     }
     return '$prefix${maskSecretValue(value)}';
+  });
+  result = result.replaceAllMapped(_inlineCookieHeaderPattern, (m) {
+    final prefix = m.group(1) ?? '';
+    return '$prefix[REDACTED]';
   });
   return result;
 }

@@ -9,7 +9,8 @@
 | 功能 | 说明 |
 |---|---|
 | 本地视频播放 | 选择本地文件/目录直接播放 |
-| Jellyfin 接入 | 多地址探测、局域网优先、直连/转码、进度上报 |
+| B 站接入 | 扫码登录、WBI 签名、首页/搜索/视频详情、DASH 音视频双轨播放、评论区与直播间 |
+| Jellyfin 接入 | 多地址探测、局域网优先、直连/转码、继续观看与进度上报 |
 | 本地漫画阅读器 | 文件夹 / CBZ / ZIP，竖向滚动 / 单页 / 双页，±3 页预加载 |
 | Komga / Kavita | 自托管漫画服务器（Basic/APIKey、JWT） |
 | NeoSekai 源 | 公开 REST 内容源（漫画/小说/音声） |
@@ -42,9 +43,11 @@ flutter build apk --release --target-platform android-arm64
 ## 文档
 
 - `docs/HANDOVER.md` —— 交接与维护（**本仓库版本已移除全部凭据**）
+- `docs/BILI_INTEGRATION.md` —— B 站接入设计、安全边界与开源归属说明
 - `docs/UI_AUDIT.md` —— UI 体检报告
 - `docs/*_FIX.md`、`docs/*_SOURCE.md` —— 各功能的实现与排查记录
 
 ## 许可
 
 GPL-3.0，见 `LICENSE`。上游版权归 Predidit 及贡献者所有。
+B 站接入模块遵循 GPL-3.0，参考并保留了 `guozhigq/pilipala`（GPL-3.0）、`CKopoer/BiliSail`（GPL-3.0）、`nayuki/QR-Code-generator`（MIT）与 `SocialSisterYi/bilibili-API-collect` 的版权与许可声明（详见 `docs/BILI_INTEGRATION.md` 及应用内「关于 → 致谢 / 开源许可证」）。

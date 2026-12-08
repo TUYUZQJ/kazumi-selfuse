@@ -2,6 +2,13 @@ import 'package:flutter/material.dart';
 import 'package:flutter_modular/flutter_modular.dart';
 import 'package:kazumi/bean/widget/error_widget.dart';
 import 'package:kazumi/bean/widget/image_preview.dart';
+import 'package:kazumi/pages/bili/bili_home_page.dart';
+import 'package:kazumi/pages/bili/bili_live_page.dart';
+import 'package:kazumi/pages/bili/bili_login_page.dart';
+import 'package:kazumi/pages/bili/bili_module.dart';
+import 'package:kazumi/pages/bili/bili_player_page.dart';
+import 'package:kazumi/pages/bili/bili_search_page.dart';
+import 'package:kazumi/pages/bili/bili_video_page.dart';
 import 'package:kazumi/pages/collect/collect_module.dart';
 import 'package:kazumi/pages/collect/collect_page.dart';
 import 'package:kazumi/pages/index_page.dart';
@@ -28,9 +35,16 @@ import 'package:kazumi/pages/router.dart';
 import 'package:kazumi/pages/search/search_module.dart';
 import 'package:kazumi/pages/settings/settings_module.dart';
 import 'package:kazumi/pages/timeline/timeline_controller.dart';
-import 'package:kazumi/pages/timeline/timeline_module.dart';
 import 'package:kazumi/pages/timeline/timeline_page.dart';
 import 'package:kazumi/pages/video/video_module.dart';
+import 'package:kazumi/repositories/search_history_repository.dart';
+import 'package:kazumi/services/bili/bili_auth.dart';
+import 'package:kazumi/services/bili/bili_comment.dart';
+import 'package:kazumi/services/bili/bili_danmaku.dart';
+import 'package:kazumi/services/bili/bili_live.dart';
+import 'package:kazumi/services/bili/bili_live_danmaku.dart';
+import 'package:kazumi/services/bili/bili_search.dart';
+import 'package:kazumi/services/bili/bili_video.dart';
 import 'package:kazumi/services/jellyfin/jellyfin_playback_reporter.dart';
 import 'package:kazumi/services/jellyfin/jellyfin_service.dart';
 import 'package:kazumi/services/local/local_media_picker_service.dart';
@@ -62,10 +76,10 @@ final _imagePreviewTransition = CustomTransition(
 /// 复用的单例均来自 [tabModule] 与 [coreModule]，与各子模块路由完全一致。
 Widget _buildTabPage(BuildContext context, MenuRouteItem item) {
   switch (item.id) {
+    case 'bili':
+      return const BiliHomePage();
     case 'popular':
       return PopularPage(controller: inject<PopularController>());
-    case 'timeline':
-      return TimelinePage(controller: inject<TimelineController>());
     case 'collect':
       return CollectPage(controller: inject<CollectController>());
     case 'library':
@@ -82,7 +96,7 @@ Widget _buildTabPage(BuildContext context, MenuRouteItem item) {
     case 'my':
       return MyPage(controller: inject<MyController>());
     default:
-      return PopularPage(controller: inject<PopularController>());
+      return const BiliHomePage();
   }
 }
 
@@ -92,7 +106,6 @@ final tabModule = createModule(
     c
       // Tab state survives tab switches, but is released with the whole shell.
       ..addSingleton<PopularController>(PopularController.new)
-      ..addSingleton<TimelineController>(TimelineController.new)
       ..addSingleton<MediaLibraryTabState>(MediaLibraryTabState.new)
       ..route(
         '/',
@@ -112,8 +125,14 @@ final tabModule = createModule(
               ],
               child: (context, state) => const SizedBox.shrink(),
             )
+            ..module(biliModule)
             ..module(popularModule)
-            ..module(timelineModule)
+            ..route(
+              '/timeline',
+              guards: [(state) => '/timeline/'],
+              child: (context, state) => const SizedBox.shrink(),
+              transition: TransitionType.none,
+            )
             ..module(collectModule)
             ..module(libraryModule)
             ..module(myModule);
@@ -156,6 +175,94 @@ final indexModule = createModule(
         ),
       )
       ..module(tabModule)
+      ..route(
+        '/bili',
+        guards: [(state) => '/tab/bili/'],
+        child: (context, state) => const SizedBox.shrink(),
+        transition: TransitionType.none,
+      )
+      ..route(
+        '/bili/search',
+        child: (context, state) => BiliSearchScreen(
+          authService: inject<BiliAuthService>(),
+          searchService: inject<BiliSearchService>(),
+          historyRepository: inject<ISearchHistoryRepository>(),
+          initialQuery: state.uri.queryParameters['query'] ?? '',
+        ),
+      )
+      ..route(
+        '/bili/login',
+        child: (context, state) => BiliLoginPage(
+          authService: inject<BiliAuthService>(),
+        ),
+      )
+      ..route(
+        '/bili/video',
+        child: (context, state) {
+          final args = state.arguments;
+          final resolved = args is BiliVideoRouteArgs
+              ? args
+              : BiliVideoRouteArgs(
+                  bvid: state.uri.queryParameters['bvid'] ?? '',
+                  aid: int.tryParse(state.uri.queryParameters['aid'] ?? '') ?? 0,
+                  cid: int.tryParse(state.uri.queryParameters['cid'] ?? '') ?? 0,
+                  seasonId: int.tryParse(
+                    state.uri.queryParameters['seasonId'] ?? '',
+                  ),
+                  title: state.uri.queryParameters['title'] ?? '',
+                );
+          if (resolved.bvid.isEmpty &&
+              resolved.aid <= 0 &&
+              !resolved.isBangumiMode) {
+            return const RouteErrorPage(message: '视频参数无效，请返回后重试。');
+          }
+          return BiliVideoDetailPage(
+            args: resolved,
+            authService: inject<BiliAuthService>(),
+            videoService: inject<BiliVideoService>(),
+            commentService: inject<BiliCommentService>(),
+            danmakuService: inject<BiliDanmakuService>(),
+          );
+        },
+      )
+      ..route(
+        '/bili/player',
+        child: (context, state) {
+          final args = state.arguments;
+          if (args is! BiliPlayerRouteArgs) {
+            return const RouteErrorPage(message: '播放参数无效，请返回后重试。');
+          }
+          return BiliPlayerPage(
+            args: args,
+            authService: inject<BiliAuthService>(),
+            videoService: inject<BiliVideoService>(),
+            danmakuService: inject<BiliDanmakuService>(),
+          );
+        },
+      )
+      ..route(
+        '/bili/live',
+        child: (context, state) {
+          final args = state.arguments;
+          final resolved = args is BiliLiveRouteArgs
+              ? args
+              : BiliLiveRouteArgs(
+                  roomId:
+                      int.tryParse(state.uri.queryParameters['roomId'] ?? '') ??
+                          0,
+                  title: state.uri.queryParameters['title'] ?? '',
+                );
+          if (resolved.roomId <= 0) {
+            return const RouteErrorPage(message: '直播间参数无效，请返回后重试。');
+          }
+          return BiliLivePage(
+            args: resolved,
+            authService: inject<BiliAuthService>(),
+            liveService: inject<BiliLiveService>(),
+            danmakuService: inject<BiliLiveDanmakuService>(),
+          );
+        },
+      )
       ..route(
         '/timeline/',
         provide: (scoped) =>

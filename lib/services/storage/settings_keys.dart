@@ -18,6 +18,7 @@ enum SettingGroup {
   manga,
   mangaServer,
   neosekai,
+  bili,
   misc,
 }
 
@@ -33,12 +34,16 @@ class SettingKey<T> {
     this.defaultValue, {
     required this.group,
     this.defaultResolver,
+    this.sensitive = false,
   });
 
   final String name;
   final T defaultValue;
   final SettingGroup group;
   final T Function(SettingContext context)? defaultResolver;
+
+  /// 是否为敏感凭据项（如 Cookie / Token / 密钥），禁止写入日志或明文备份。
+  final bool sensitive;
 
   T resolveDefault(SettingContext context) {
     return defaultResolver?.call(context) ?? defaultValue;
@@ -376,7 +381,7 @@ class SettingsKeys {
   );
   static const defaultStartupPage = SettingKey<String>(
     _SettingBoxKey.defaultStartupPage,
-    '/tab/popular/',
+    '/tab/bili/',
     group: SettingGroup.interface,
   );
   static const navigationTabs = SettingKey<String>(
@@ -976,6 +981,83 @@ class SettingsKeys {
     group: SettingGroup.neosekai,
   );
 
+  /// B 站登录凭据（仅存本机，标记为敏感项，严禁纳入 SettingsKeys.all 跨设备备份与日志输出）。
+  static const biliSessdata = SettingKey<String>(
+    'biliSessdata',
+    '',
+    group: SettingGroup.bili,
+    sensitive: true,
+  );
+  static const biliJct = SettingKey<String>(
+    'biliJct',
+    '',
+    group: SettingGroup.bili,
+    sensitive: true,
+  );
+  static const biliDedeUserId = SettingKey<String>(
+    'biliDedeUserId',
+    '',
+    group: SettingGroup.bili,
+    sensitive: true,
+  );
+  static const biliDedeUserIdCkMd5 = SettingKey<String>(
+    'biliDedeUserIdCkMd5',
+    '',
+    group: SettingGroup.bili,
+    sensitive: true,
+  );
+  static const biliBuvid3 = SettingKey<String>(
+    'biliBuvid3',
+    '',
+    group: SettingGroup.bili,
+    sensitive: true,
+  );
+  static const biliRefreshToken = SettingKey<String>(
+    'biliRefreshToken',
+    '',
+    group: SettingGroup.bili,
+    sensitive: true,
+  );
+
+  /// B 站当前账号 nav 信息本机缓存（JSON 字符串，不纳入 SettingsKeys.all 跨设备备份）。
+  static const biliUserInfoCache = SettingKey<String>(
+    'biliUserInfoCache',
+    '',
+    group: SettingGroup.bili,
+  );
+
+  /// B 站偏好清晰度上限（0=自动按账号权限最高，32=480P，64=720P，80=1080P，120=4K）。
+  static const biliMaxQuality = SettingKey<int>(
+    'biliMaxQuality',
+    0,
+    group: SettingGroup.bili,
+  );
+
+  /// 播放 B 站视频时是否默认启用 B 站弹幕源。
+  static const biliUseDanmaku = SettingKey<bool>(
+    'biliUseDanmaku',
+    true,
+    group: SettingGroup.bili,
+  );
+
+  /// 是否在 B 站首页顶部分区栏显示「直播」入口。
+  static const biliShowLiveEntry = SettingKey<bool>(
+    'biliShowLiveEntry',
+    true,
+    group: SettingGroup.bili,
+  );
+
+  /// B 站全部本机敏感凭据键集合（仅存本机、禁止跨设备备份与日志输出）。
+  static const List<SettingKey<String>> biliCredentialKeys =
+      <SettingKey<String>>[
+    biliSessdata,
+    biliJct,
+    biliDedeUserId,
+    biliDedeUserIdCkMd5,
+    biliBuvid3,
+    biliRefreshToken,
+  ];
+
   static final List<SettingKey<Object?>> all = [
     hAenable,
     hardwareDecoder,
@@ -1152,6 +1234,9 @@ class SettingsKeys {
     neosekaiNovelProgressMap,
     neosekaiNovelReaderPrefs,
     neosekaiAsmrProgressMap,
+    biliMaxQuality,
+    biliUseDanmaku,
+    biliShowLiveEntry,
   ];
 
   static List<SettingKey<Object?>> byGroup(SettingGroup group) {

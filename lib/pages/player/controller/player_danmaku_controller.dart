@@ -20,7 +20,7 @@ class PlayerDanmakuController extends _PlayerDanmakuController
     with _$PlayerDanmakuController {
   PlayerDanmakuController({
     required super.isLocalPlayback,
-    required super.downloadController,
+    super.downloadController,
     super.memoryRepository,
     super.jellyfinMatcher,
     super.resolveDefaultBangumiId,
@@ -192,7 +192,7 @@ bool _defaultRememberSourceEnabled() =>
 abstract class _PlayerDanmakuController with Store {
   _PlayerDanmakuController({
     required this.isLocalPlayback,
-    required this.downloadController,
+    this.downloadController,
     IDanmakuSourceMemoryRepository? memoryRepository,
     JellyfinDanmakuMatcher? jellyfinMatcher,
     Future<int> Function(int bgmBangumiId)? resolveDefaultBangumiId,
@@ -216,7 +216,7 @@ abstract class _PlayerDanmakuController with Store {
             isRememberSourceEnabled ?? _defaultRememberSourceEnabled;
 
   final bool Function() isLocalPlayback;
-  final DownloadController downloadController;
+  final DownloadController? downloadController;
   final IDanmakuSourceMemoryRepository _memoryRepository;
   final JellyfinDanmakuMatcher _jellyfinMatcher;
   final Future<int> Function(int bgmBangumiId) _resolveDefaultBangumiId;
@@ -230,10 +230,19 @@ abstract class _PlayerDanmakuController with Store {
 
   canvas.DanmakuController? _canvasController;
 
+  bool get hasCanvasController => _canvasController != null;
+
   canvas.DanmakuController get canvasController => _canvasController!;
 
   set canvasController(canvas.DanmakuController value) {
     _canvasController = value;
+  }
+
+  /// 在弹幕画布卸载前解除绑定，避免后续倍速/设置更新触碰已 dispose 的画布控制器。
+  void detachCanvasController([canvas.DanmakuController? controller]) {
+    if (controller == null || identical(_canvasController, controller)) {
+      _canvasController = null;
+    }
   }
 
   IDanmakuSourceMemoryRepository get sourceMemory => _memoryRepository;
@@ -340,7 +349,7 @@ abstract class _PlayerDanmakuController with Store {
         'PlayerController: attempting to load cached danmaku for episode $episode');
     final nextBangumiID = bangumiID;
     try {
-      final cachedDanmakus = await downloadController.getCachedDanmakus(
+      final cachedDanmakus = await downloadController?.getCachedDanmakus(
         bangumiId,
         pluginName,
         episode,
@@ -358,11 +367,12 @@ abstract class _PlayerDanmakuController with Store {
       KazumiLogger()
           .i('PlayerController: no cached danmaku, attempting online fetch');
       final result = await _fetchDanmakuBySource(bangumiId, episode);
-      if (result.hasDanmakus && result.bangumiID > 0) {
+      final dl = downloadController;
+      if (result.hasDanmakus && result.bangumiID > 0 && dl != null) {
         KazumiLogger().i(
             'PlayerController: fetched ${result.danmakus.length} danmakus online');
         _saveDanmakuToCache(
-          downloadController,
+          dl,
           bangumiId,
           pluginName,
           episode,
@@ -661,8 +671,8 @@ abstract class _PlayerDanmakuController with Store {
   }
 
   void updateDanmakuSpeed(double playerSpeed) {
-    final baseDuration = GStorage.getSetting(SettingsKeys.danmakuDuration);
-    final followSpeed = GStorage.getSetting(SettingsKeys.danmakuFollowSpeed);
+    final baseDuration = GStorage.tryGetSetting(SettingsKeys.danmakuDuration);
+    final followSpeed = GStorage.tryGetSetting(SettingsKeys.danmakuFollowSpeed);
 
     final duration = followSpeed ? (baseDuration / playerSpeed) : baseDuration;
     _canvasController?.updateOption(

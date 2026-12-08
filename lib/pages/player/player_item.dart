@@ -190,6 +190,15 @@ class _PlayerItemState extends State<PlayerItem>
           await playerController.pause(enableSync: false);
         } catch (_) {}
       }
+      if (videoPageController.isJellyfinMode &&
+          videoPageController.activeJellyfinSession != null) {
+        videoPageController.reportJellyfinProgress(
+          position: playerController.playback.playerPosition,
+          isPaused: true,
+          isMuted: playerController.muted,
+          eventName: 'Pause',
+        );
+      }
       await suspend;
       return;
     }
@@ -649,6 +658,18 @@ class _PlayerItemState extends State<PlayerItem>
     await playerController.seekBy(
       Duration(seconds: playerController.playback.buttonSkipTime),
     );
+    if (mounted &&
+        videoPageController.isJellyfinMode &&
+        videoPageController.activeJellyfinSession != null) {
+      final pos = playerController.playback.currentPosition;
+      videoPageController.markJellyfinExplicitSeek(targetPosition: pos);
+      videoPageController.reportJellyfinProgress(
+        position: pos,
+        isPaused: !playerController.playback.playerPlaying,
+        isMuted: playerController.muted,
+        eventName: 'TimeUpdate',
+      );
+    }
   }
 
   void handleDanmaku() {
@@ -855,10 +876,13 @@ class _PlayerItemState extends State<PlayerItem>
     _progressBarDragHold = null;
     if (completed) {
       _syncAudioServiceState();
-      if (videoPageController.isJellyfinMode &&
+      if (!cancelled &&
+          videoPageController.isJellyfinMode &&
           videoPageController.activeJellyfinSession != null) {
+        final pos = playerController.playback.currentPosition;
+        videoPageController.markJellyfinExplicitSeek(targetPosition: pos);
         videoPageController.reportJellyfinProgress(
-          position: playerController.playback.playerPosition,
+          position: pos,
           isPaused: !playerController.playback.playerPlaying,
           isMuted: playerController.muted,
           eventName: 'TimeUpdate',
@@ -879,6 +903,18 @@ class _PlayerItemState extends State<PlayerItem>
     playerTimer?.cancel();
     try {
       await seekAction();
+      if (mounted &&
+          videoPageController.isJellyfinMode &&
+          videoPageController.activeJellyfinSession != null) {
+        final pos = playerController.playback.currentPosition;
+        videoPageController.markJellyfinExplicitSeek(targetPosition: pos);
+        videoPageController.reportJellyfinProgress(
+          position: pos,
+          isPaused: !playerController.playback.playerPlaying,
+          isMuted: playerController.muted,
+          eventName: 'TimeUpdate',
+        );
+      }
     } finally {
       if (mounted) {
         _restartPlayerTimer();
@@ -1456,10 +1492,12 @@ class _PlayerItemState extends State<PlayerItem>
       if (videoPageController.isJellyfinMode &&
           !videoPageController.loading &&
           videoPageController.activeJellyfinSession != null) {
+        final currentPos = playerController.playback.playerPosition;
+        videoPageController.markJellyfinPlaybackPositionObserved(currentPos);
         final isPaused = !playerController.playback.playerPlaying;
         if (_lastJellyfinPaused != null && _lastJellyfinPaused != isPaused) {
           videoPageController.reportJellyfinProgress(
-            position: playerController.playback.playerPosition,
+            position: currentPos,
             isPaused: isPaused,
             isMuted: playerController.muted,
             eventName: isPaused ? 'Pause' : 'Unpause',
@@ -1470,7 +1508,7 @@ class _PlayerItemState extends State<PlayerItem>
           _jellyfinProgressTickCount++;
           if (_jellyfinProgressTickCount % 10 == 0) {
             videoPageController.reportJellyfinProgress(
-              position: playerController.playback.playerPosition,
+              position: currentPos,
               isPaused: false,
               isMuted: playerController.muted,
               eventName: 'TimeUpdate',
@@ -1486,6 +1524,18 @@ class _PlayerItemState extends State<PlayerItem>
       if (playerController.playback.completed && !videoPageController.loading) {
         if (playerController.playback.resumedNearEnd) {
           // Replay stale near-end resumes instead of advancing to the next episode.
+          if (videoPageController.isJellyfinMode &&
+              videoPageController.activeJellyfinSession != null) {
+            videoPageController.markJellyfinExplicitSeek(
+              targetPosition: Duration.zero,
+            );
+            videoPageController.reportJellyfinProgress(
+              position: Duration.zero,
+              isPaused: false,
+              isMuted: playerController.muted,
+              eventName: 'TimeUpdate',
+            );
+          }
           unawaited(playerController.playback.restartFromBeginning());
         } else {
           if (videoPageController.isJellyfinMode &&

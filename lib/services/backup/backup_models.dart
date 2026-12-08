@@ -41,6 +41,14 @@ abstract final class BackupSchema {
     SettingsKeys.danmakuShieldSyncCorruptState.name,
     SettingsKeys.jellyfinDeviceId.name,
     SettingsKeys.shortcutDialogShown.name,
+    // B 站 Cookie / 登录令牌与账号缓存严格绑定本机，不进任何跨设备备份。
+    SettingsKeys.biliSessdata.name,
+    SettingsKeys.biliJct.name,
+    SettingsKeys.biliDedeUserId.name,
+    SettingsKeys.biliDedeUserIdCkMd5.name,
+    SettingsKeys.biliBuvid3.name,
+    SettingsKeys.biliRefreshToken.name,
+    SettingsKeys.biliUserInfoCache.name,
   });
 
   /// Single-URL setting keys that must be scrubbed of embedded `userinfo@`

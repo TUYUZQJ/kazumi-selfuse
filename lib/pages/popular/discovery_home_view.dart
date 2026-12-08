@@ -346,7 +346,7 @@ class _DiscoveryHomeViewState extends State<DiscoveryHomeView> {
                 if (onOpenTimeline != null) {
                   onOpenTimeline();
                 } else {
-                  context.navigate('/tab/timeline/');
+                  context.pushNamed('/timeline/');
                 }
               },
               highlighted: true,

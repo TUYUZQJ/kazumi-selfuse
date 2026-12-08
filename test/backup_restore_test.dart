@@ -1408,7 +1408,10 @@ void main() {
         await tester.scrollUntilVisible(
           find.text('备份与恢复'),
           200,
-          scrollable: find.byType(Scrollable).first,
+          scrollable: find.descendant(
+            of: find.byType(ListView),
+            matching: find.byType(Scrollable),
+          ),
         );
         expect(find.text('备份与恢复'), findsOneWidget);
       },

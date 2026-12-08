@@ -394,7 +394,7 @@ void main() {
         await tester.pumpWidget(
           ModularApp(
             module: module,
-            initialRoute: '/tab/popular/',
+            initialRoute: '/tab/bili/',
             child: Builder(
               builder: (context) => MaterialApp.router(
                 routerConfig: ModularApp.routerConfigOf(context),
@@ -405,7 +405,7 @@ void main() {
         await tester.pumpAndSettle();
 
         expect(find.byType(PageView), findsOneWidget);
-        expect(find.text('swipe-page:popular'), findsOneWidget);
+        expect(find.text('swipe-page:bili'), findsOneWidget);
         expect(
           tester.widget<NavigationBar>(find.byType(NavigationBar)).selectedIndex,
           0,
@@ -419,22 +419,22 @@ void main() {
         await tester.pump();
         expect(controller.page, greaterThan(0.1));
         expect(controller.page, lessThan(0.9));
-        // 继续拖过半屏后松手，切到时间表（index 1）。
+        // 继续拖过半屏后松手，切到推荐（index 1）。
         await gesture.moveBy(const Offset(-160, 0));
         await tester.pump();
         await gesture.up();
         await tester.pumpAndSettle();
 
-        expect(find.text('swipe-page:timeline'), findsOneWidget);
+        expect(find.text('swipe-page:popular'), findsOneWidget);
         expect(
           tester.widget<NavigationBar>(find.byType(NavigationBar)).selectedIndex,
           1,
         );
 
-        // 向右滑回推荐（index 0）。
+        // 向右滑回 B 站（index 0）。
         await tester.drag(find.byType(PageView), const Offset(300, 0));
         await tester.pumpAndSettle();
-        expect(find.text('swipe-page:popular'), findsOneWidget);
+        expect(find.text('swipe-page:bili'), findsOneWidget);
         expect(
           tester.widget<NavigationBar>(find.byType(NavigationBar)).selectedIndex,
           0,
@@ -458,7 +458,7 @@ void main() {
       await tester.pumpWidget(
         ModularApp(
           module: module,
-          initialRoute: '/tab/popular/',
+          initialRoute: '/tab/bili/',
           child: Builder(
             builder: (context) => MaterialApp.router(
               routerConfig: ModularApp.routerConfigOf(context),
@@ -475,7 +475,7 @@ void main() {
         tester.widget<NavigationBar>(find.byType(NavigationBar)).selectedIndex,
         0,
       );
-      expect(find.text('swipe-page:popular'), findsOneWidget);
+      expect(find.text('swipe-page:bili'), findsOneWidget);
 
       // 跳到末页（我的，index 4），向左滑 -> 保持在 index 4。
       await tester.tap(find.text('我的'));
@@ -513,7 +513,7 @@ void main() {
         await tester.pumpWidget(
           ModularApp(
             module: module,
-            initialRoute: '/tab/popular/',
+            initialRoute: '/tab/bili/',
             child: Builder(
               builder: (context) => MaterialApp.router(
                 routerConfig: ModularApp.routerConfigOf(context),
@@ -525,11 +525,11 @@ void main() {
 
         // 开关关闭 -> 使用原生 RouterOutlet，无 PageView。
         expect(find.byType(PageView), findsNothing);
-        expect(find.text('router-outlet:popular'), findsOneWidget);
+        expect(find.text('router-outlet:bili'), findsOneWidget);
 
         // 内容区左滑不应触发 Tab 切换。
         await tester.drag(
-          find.text('router-outlet:popular'),
+          find.text('router-outlet:bili'),
           const Offset(-320, 0),
         );
         await tester.pumpAndSettle();
@@ -537,7 +537,7 @@ void main() {
           tester.widget<NavigationBar>(find.byType(NavigationBar)).selectedIndex,
           0,
         );
-        expect(find.text('router-outlet:popular'), findsOneWidget);
+        expect(find.text('router-outlet:bili'), findsOneWidget);
 
         // 点击底栏仍正常切换。
         await tester.tap(find.text('追番'));
@@ -588,7 +588,7 @@ void main() {
 
         final module = _buildShellTestModule(
           tabPageBuilder: (context, item) {
-            if (item.id == 'popular') {
+            if (item.id == 'bili') {
               return _HorizontalRailTab(
                 railController: railController,
                 chipController: chipController,
@@ -601,7 +601,7 @@ void main() {
         await tester.pumpWidget(
           ModularApp(
             module: module,
-            initialRoute: '/tab/popular/',
+            initialRoute: '/tab/bili/',
             child: Builder(
               builder: (context) => MaterialApp.router(
                 routerConfig: ModularApp.routerConfigOf(context),
@@ -611,7 +611,7 @@ void main() {
         );
         await tester.pumpAndSettle();
 
-        // 在内层横向番剧推荐行上向左滑 -> 只滚动内层列表，绝不切到时间表 Tab。
+        // 在内层横向推荐行上向左滑 -> 只滚动内层列表，绝不切到推荐 Tab。
         expect(railController.offset, 0);
         await tester.drag(
           find.byKey(const ValueKey('inner-horizontal-rail')),
@@ -637,14 +637,14 @@ void main() {
           0,
         );
 
-        // 在非横滑的空白内容区向左滑 -> 正常切到相邻 Tab（时间表，index 1）。
+        // 在非横滑的空白内容区向左滑 -> 正常切到相邻 Tab（推荐，index 1）。
         await tester.drag(find.text('tab-body-area'), const Offset(-320, 0));
         await tester.pumpAndSettle();
         expect(
           tester.widget<NavigationBar>(find.byType(NavigationBar)).selectedIndex,
           1,
         );
-        expect(find.text('swipe-page:timeline'), findsOneWidget);
+        expect(find.text('swipe-page:popular'), findsOneWidget);
       },
     );
 
@@ -719,7 +719,7 @@ void main() {
         var innerIndex = 1;
         final module = _buildShellTestModule(
           tabPageBuilder: (context, item) {
-            if (item.id == 'timeline') {
+            if (item.id == 'popular') {
               return _NestedTabBarViewTab(
                 initialInnerIndex: 1,
                 onInnerIndexChanged: (idx) => innerIndex = idx,
@@ -732,7 +732,7 @@ void main() {
         await tester.pumpWidget(
           ModularApp(
             module: module,
-            initialRoute: '/tab/timeline/',
+            initialRoute: '/tab/popular/',
             child: Builder(
               builder: (context) => MaterialApp.router(
                 routerConfig: ModularApp.routerConfigOf(context),
@@ -758,17 +758,17 @@ void main() {
           1,
         );
 
-        // 已处于内层首页再向右滑 -> 平滑交接外层，切到上一个外层 Tab（推荐，index 0）。
+        // 已处于内层首页再向右滑 -> 平滑交接外层，切到上一个外层 Tab（B 站，index 0）。
         await tester.drag(find.text('inner-tab-0'), const Offset(300, 0));
         await tester.pumpAndSettle();
         expect(
           tester.widget<NavigationBar>(find.byType(NavigationBar)).selectedIndex,
           0,
         );
-        expect(find.text('swipe-page:popular'), findsOneWidget);
+        expect(find.text('swipe-page:bili'), findsOneWidget);
 
-        // 滑回时间表（index 1），切到内层末页（0 -> 1 -> 2），再向左滑交接切到追番（index 2）。
-        await tester.drag(find.text('swipe-page:popular'), const Offset(-300, 0));
+        // 滑回推荐（index 1），切到内层末页（0 -> 1 -> 2），再向左滑交接切到追番（index 2）。
+        await tester.drag(find.text('swipe-page:bili'), const Offset(-300, 0));
         await tester.pumpAndSettle();
         expect(
           tester.widget<NavigationBar>(find.byType(NavigationBar)).selectedIndex,
@@ -827,7 +827,7 @@ void main() {
         await tester.pumpWidget(
           ModularApp(
             module: module,
-            initialRoute: '/tab/popular/',
+            initialRoute: '/tab/bili/',
             child: Builder(
               builder: (context) => MaterialApp.router(
                 routerConfig: ModularApp.routerConfigOf(context),
@@ -838,29 +838,29 @@ void main() {
         await tester.pumpAndSettle();
 
         // 懒加载：仅初始化首屏 Tab，未访问的远端 Tab 不应初始化。
-        expect(initCounts['popular'], 1);
+        expect(initCounts['bili'], 1);
         expect(initCounts['my'], isNull);
-        expect(coveredState['popular'], isFalse);
+        expect(coveredState['bili'], isFalse);
 
         // 将首页竖向列表向下滚动 480px。
         await tester.drag(
-          find.byKey(const ValueKey('vertical-list-popular')),
+          find.byKey(const ValueKey('vertical-list-bili')),
           const Offset(0, -480),
         );
         await tester.pumpAndSettle();
-        final savedOffset = controllers['popular']!.offset;
+        final savedOffset = controllers['bili']!.offset;
         expect(savedOffset, greaterThan(300));
 
-        // 向左滑切到时间表 Tab，再向右滑回推荐 Tab。
+        // 向左滑切到推荐 Tab，再向右滑回 B 站 Tab。
         await tester.drag(find.byType(PageView), const Offset(-320, 0));
         await tester.pumpAndSettle();
         expect(
           tester.widget<NavigationBar>(find.byType(NavigationBar)).selectedIndex,
           1,
         );
-        // 离开后推荐页收到 RouteVisibility(isCovered: true)，时间表收到 false。
-        expect(coveredState['popular'], isTrue);
-        expect(coveredState['timeline'], isFalse);
+        // 离开后 B 站页收到 RouteVisibility(isCovered: true)，推荐页收到 false。
+        expect(coveredState['bili'], isTrue);
+        expect(coveredState['popular'], isFalse);
 
         await tester.drag(find.byType(PageView), const Offset(320, 0));
         await tester.pumpAndSettle();
@@ -869,10 +869,10 @@ void main() {
           0,
         );
         // 回来后未重新 init，且列表滚动位置完整保留。
-        expect(initCounts['popular'], 1);
-        expect(controllers['popular']!.offset, closeTo(savedOffset, 1.0));
-        expect(coveredState['popular'], isFalse);
-        expect(coveredState['timeline'], isTrue);
+        expect(initCounts['bili'], 1);
+        expect(controllers['bili']!.offset, closeTo(savedOffset, 1.0));
+        expect(coveredState['bili'], isFalse);
+        expect(coveredState['popular'], isTrue);
       },
     );
 
@@ -880,11 +880,11 @@ void main() {
       '6. unhiding/reordering tabs while on last tab keeps PageView synced without out-of-range spring-back',
       (tester) async {
         await _resetNavSettings(tester);
-        // 初始隐藏「时间表」，共 4 个标签：推荐(0)、追番(1)、媒体库(2)、我的(3)。
+        // 初始隐藏「推荐」，共 4 个标签：B 站(0)、追番(1)、媒体库(2)、我的(3)。
         await tester.runAsync(
           () => saveNavigationTabPreferences(const [
-            NavigationTabPreference(id: 'popular', visible: true),
-            NavigationTabPreference(id: 'timeline', visible: false),
+            NavigationTabPreference(id: 'bili', visible: true),
+            NavigationTabPreference(id: 'popular', visible: false),
             NavigationTabPreference(id: 'collect', visible: true),
             NavigationTabPreference(id: 'library', visible: true),
             NavigationTabPreference(id: 'my', visible: true),
@@ -948,7 +948,7 @@ void main() {
         await tester.pumpWidget(
           ModularApp(
             module: module,
-            initialRoute: '/tab/popular/',
+            initialRoute: '/tab/bili/',
             child: Builder(
               builder: (context) => MaterialApp.router(
                 routerConfig: ModularApp.routerConfigOf(context),
@@ -958,12 +958,12 @@ void main() {
         );
         await tester.pumpAndSettle();
 
-        // 胶囊模式下左滑切到时间表（index 1）。
+        // 胶囊模式下左滑切到推荐（index 1）。
         await tester.drag(find.byType(PageView), const Offset(-320, 0));
         await tester.pumpAndSettle();
-        expect(find.text('swipe-page:timeline'), findsOneWidget);
+        expect(find.text('swipe-page:popular'), findsOneWidget);
 
-        // 旋转到横屏（NavigationRail），当前页面保持在时间表（index 1）且无异常。
+        // 旋转到横屏（NavigationRail），当前页面保持在推荐（index 1）且无异常。
         tester.view.physicalSize = const Size(900, 420);
         await tester.pumpAndSettle();
         expect(find.byType(NavigationRail), findsOneWidget);
@@ -973,7 +973,7 @@ void main() {
               .selectedIndex,
           1,
         );
-        expect(find.text('swipe-page:timeline'), findsOneWidget);
+        expect(find.text('swipe-page:popular'), findsOneWidget);
         expect(tester.takeException(), isNull);
       },
     );
@@ -982,11 +982,11 @@ void main() {
       '8. inner-drag-then-pull-back in nested TabBarView and right-drag at offset 0 on reordered horizontal rail do not switch outer tab',
       (tester) async {
         await _resetNavSettings(tester);
-        // 把「推荐」排到 index 1，使它在左侧也有相邻 Tab（时间表），用于验证
+        // 「推荐」处于 index 1，左侧有相邻 Tab（B 站），用于验证
         // 横滑行在 offset == 0 时向右拖也绝不误触外层切换。
         await tester.runAsync(
           () => saveNavigationTabPreferences(const [
-            NavigationTabPreference(id: 'timeline', visible: true),
+            NavigationTabPreference(id: 'bili', visible: true),
             NavigationTabPreference(id: 'popular', visible: true),
             NavigationTabPreference(id: 'collect', visible: true),
             NavigationTabPreference(id: 'library', visible: true),
@@ -1088,13 +1088,13 @@ void main() {
         tester.view.devicePixelRatio = 1.0;
         addTearDown(tester.view.reset);
 
-        bool? popularCovered;
+        bool? biliCovered;
         final module = _buildShellTestModule(
           tabPageBuilder: (context, item) {
-            if (item.id == 'popular') {
+            if (item.id == 'bili') {
               return Builder(
                 builder: (ctx) {
-                  popularCovered = RouteVisibility.isCoveredOf(ctx);
+                  biliCovered = RouteVisibility.isCoveredOf(ctx);
                   return Center(child: Text('swipe-page:${item.id}'));
                 },
               );
@@ -1106,7 +1106,7 @@ void main() {
         await tester.pumpWidget(
           ModularApp(
             module: module,
-            initialRoute: '/tab/popular/',
+            initialRoute: '/tab/bili/',
             child: Builder(
               builder: (context) => MaterialApp.router(
                 routerConfig: ModularApp.routerConfigOf(context),
@@ -1115,10 +1115,10 @@ void main() {
           ),
         );
         await tester.pumpAndSettle();
-        expect(popularCovered, isFalse);
+        expect(biliCovered, isFalse);
 
-        // 点击相邻 Tab「时间表」启动 240ms 滑屏动画，但只推进 40ms（未过 0.5 中点）就按住内容区打断。
-        await tester.tap(find.text('时间表'));
+        // 点击相邻 Tab「推荐」启动 240ms 滑屏动画，但只推进 40ms（未过 0.5 中点）就按住内容区打断。
+        await tester.tap(find.text('推荐'));
         await tester.pump(const Duration(milliseconds: 40));
 
         final hold = await tester.startGesture(const Offset(200, 400));
@@ -1126,13 +1126,13 @@ void main() {
         await hold.up();
         await tester.pumpAndSettle();
 
-        // PageView 回弹回推荐页（index 0），底栏高亮与 RouteVisibility 必须同步回到 index 0。
+        // PageView 回弹回 B 站页（index 0），底栏高亮与 RouteVisibility 必须同步回到 index 0。
         expect(
           tester.widget<NavigationBar>(find.byType(NavigationBar)).selectedIndex,
           0,
         );
-        expect(popularCovered, isFalse);
-        expect(find.text('swipe-page:popular'), findsOneWidget);
+        expect(biliCovered, isFalse);
+        expect(find.text('swipe-page:bili'), findsOneWidget);
         expect(tester.takeException(), isNull);
       },
     );
@@ -1147,7 +1147,7 @@ void main() {
 
         final module = _buildShellTestModule(
           tabPageBuilder: (context, item) {
-            if (item.id == 'timeline') {
+            if (item.id == 'popular') {
               return _NestedTabBarViewTab(
                 initialInnerIndex: 0,
                 onInnerIndexChanged: (_) {},
@@ -1160,7 +1160,7 @@ void main() {
         await tester.pumpWidget(
           ModularApp(
             module: module,
-            initialRoute: '/tab/timeline/',
+            initialRoute: '/tab/popular/',
             child: Builder(
               builder: (context) => MaterialApp.router(
                 routerConfig: ModularApp.routerConfigOf(context),
@@ -1223,8 +1223,8 @@ void main() {
         await _resetNavSettings(tester);
         await tester.runAsync(
           () => saveNavigationTabPreferences(const [
-            NavigationTabPreference(id: 'popular', visible: true),
-            NavigationTabPreference(id: 'timeline', visible: false),
+            NavigationTabPreference(id: 'bili', visible: true),
+            NavigationTabPreference(id: 'popular', visible: false),
             NavigationTabPreference(id: 'collect', visible: true),
             NavigationTabPreference(id: 'library', visible: true),
             NavigationTabPreference(id: 'my', visible: true),

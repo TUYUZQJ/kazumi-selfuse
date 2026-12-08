@@ -100,6 +100,12 @@ const List<_SettingsGroup> _settingsGroups = [
         icon: Icons.public_rounded,
         path: '/settings/neosekai',
       ),
+      _SettingsCategory(
+        label: 'B 站',
+        description: 'B 站扫码登录、清晰度上限、弹幕与首页直播入口',
+        icon: Icons.ondemand_video_rounded,
+        path: '/settings/bili',
+      ),
     ],
   ),
   _SettingsGroup(

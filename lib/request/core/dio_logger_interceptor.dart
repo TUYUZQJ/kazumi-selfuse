@@ -12,6 +12,13 @@ class DioLoggerInterceptor extends Interceptor {
     'secret',
     'password',
     'key',
+    'sessdata',
+    'bili_jct',
+    'dedeuserid',
+    'dedeuserid__ckmd5',
+    'buvid3',
+    'qrcode_key',
+    'refresh_token',
   };
 
   /// 脱敏 URI 中的敏感查询参数（仅保留前 4 位 + `***`），避免写入日志文件。

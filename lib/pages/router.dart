@@ -47,7 +47,7 @@ class MenuRoute {
 
   String getPath(int index) {
     if (menuList.isEmpty) {
-      return '/popular';
+      return '/bili';
     }
     final safeIndex = index.clamp(0, menuList.length - 1);
     return menuList[safeIndex].path;
@@ -78,18 +78,18 @@ class MenuRoute {
 
 const MenuRoute menu = MenuRoute([
   MenuRouteItem(
+    id: 'bili',
+    path: '/bili',
+    label: 'B 站',
+    icon: Icons.live_tv_outlined,
+    selectedIcon: Icons.live_tv,
+  ),
+  MenuRouteItem(
     id: 'popular',
     path: '/popular',
     label: '推荐',
     icon: Icons.home_outlined,
     selectedIcon: Icons.home,
-  ),
-  MenuRouteItem(
-    id: 'timeline',
-    path: '/timeline',
-    label: '时间表',
-    icon: Icons.timeline_outlined,
-    selectedIcon: Icons.timeline,
   ),
   MenuRouteItem(
     id: 'collect',
@@ -114,6 +114,15 @@ const MenuRoute menu = MenuRoute([
     canHide: false,
   ),
 ]);
+
+/// 旧版 5 标签默认顺序，用于判断升级前未重排（或仅隐藏了时间表）的历史配置。
+const List<String> _legacyDefaultTabOrder = <String>[
+  'popular',
+  'timeline',
+  'collect',
+  'library',
+  'my',
+];
 
 class NavigationTabPreference {
   const NavigationTabPreference({
@@ -176,31 +185,84 @@ List<NavigationTabPreference> get defaultNavigationTabPreferences =>
         NavigationTabPreference(id: item.id, visible: true),
     ]);
 
+bool _isLegacyDefaultOrderWithoutBili(List<NavigationTabPreference> uniqueInput) {
+  final legacyIndices = <int>[];
+  for (final pref in uniqueInput) {
+    if (pref.id == 'bili') {
+      return false;
+    }
+    final legacyIdx = _legacyDefaultTabOrder.indexOf(pref.id);
+    if (legacyIdx >= 0) {
+      legacyIndices.add(legacyIdx);
+    }
+  }
+  // 至少包含 3 个旧版标签、以 'popular' 开头且相对顺序与旧版默认顺序一致（未重排）。
+  // 兼容旧版 5 标签 [popular, timeline, collect, library, my]、
+  // 早期 4 标签 [popular, timeline, collect, my] 以及无 timeline 的 [popular, collect, library, my]；
+  // 若用户曾重排过旧版顺序（例如把 library 拖到最前），则返回 false 以保护用户自定义顺序。
+  if (legacyIndices.length < minVisibleNavigationTabs ||
+      legacyIndices.first != 0) {
+    return false;
+  }
+  for (var i = 1; i < legacyIndices.length; i++) {
+    if (legacyIndices[i] <= legacyIndices[i - 1]) {
+      return false;
+    }
+  }
+  return true;
+}
+
 List<NavigationTabPreference> sanitizeNavigationTabPreferences(
   Iterable<NavigationTabPreference> input,
 ) {
   final knownById = <String, MenuRouteItem>{
     for (final item in menu.menuList) item.id: item,
   };
+  final rawSeen = <String>{};
+  final uniqueInput = <NavigationTabPreference>[];
+  for (final pref in input) {
+    if (rawSeen.add(pref.id)) {
+      uniqueInput.add(pref);
+    }
+  }
+
   final seen = <String>{};
   final result = <NavigationTabPreference>[];
 
-  for (final pref in input) {
-    final item = knownById[pref.id];
-    if (item == null || !seen.add(pref.id)) {
-      continue;
+  // 老版本未重排过顺序（如 5 标签 [popular, timeline, collect, library, my]、
+  // 早期 4 标签 [popular, timeline, collect, my] 或无 timeline 的 [popular, collect, library, my]）时，
+  // 按新版规范顺序 [bili, popular, collect, library, my] 补齐缺失标签，同时完整保留用户已有的各标签显隐选择。
+  if (_isLegacyDefaultOrderWithoutBili(uniqueInput)) {
+    final visibleById = <String, bool>{
+      for (final pref in uniqueInput) pref.id: pref.visible,
+    };
+    for (final item in menu.menuList) {
+      if (!seen.add(item.id)) continue;
+      result.add(
+        NavigationTabPreference(
+          id: item.id,
+          visible: item.canHide ? (visibleById[item.id] ?? true) : true,
+        ),
+      );
     }
-    result.add(
-      NavigationTabPreference(
-        id: item.id,
-        visible: item.canHide ? pref.visible : true,
-      ),
-    );
-  }
+  } else {
+    for (final pref in uniqueInput) {
+      final item = knownById[pref.id];
+      if (item == null || !seen.add(pref.id)) {
+        continue;
+      }
+      result.add(
+        NavigationTabPreference(
+          id: item.id,
+          visible: item.canHide ? pref.visible : true,
+        ),
+      );
+    }
 
-  for (final item in menu.menuList) {
-    if (seen.add(item.id)) {
-      result.add(NavigationTabPreference(id: item.id, visible: true));
+    for (final item in menu.menuList) {
+      if (seen.add(item.id)) {
+        result.add(NavigationTabPreference(id: item.id, visible: true));
+      }
     }
   }
 

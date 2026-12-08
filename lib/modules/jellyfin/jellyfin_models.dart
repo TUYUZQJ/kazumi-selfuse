@@ -528,11 +528,13 @@ class JellyfinMediaItem {
     this.communityRating,
     this.overview = '',
     this.primaryImageTag,
+    this.seriesPrimaryImageTag,
     this.backdropImageTag,
     this.runTimeTicks = 0,
     this.playbackPositionTicks = 0,
     this.played = false,
     this.unplayedItemCount = 0,
+    this.lastPlayedDate,
     this.originalLanguage,
     this.mediaSources = const <JellyfinMediaSource>[],
     this.mediaStreams = const <JellyfinMediaStream>[],
@@ -553,11 +555,13 @@ class JellyfinMediaItem {
   final double? communityRating;
   final String overview;
   final String? primaryImageTag;
+  final String? seriesPrimaryImageTag;
   final String? backdropImageTag;
   final int runTimeTicks;
   final int playbackPositionTicks;
   final bool played;
   final int unplayedItemCount;
+  final DateTime? lastPlayedDate;
   final String? originalLanguage;
   final List<JellyfinMediaSource> mediaSources;
   final List<JellyfinMediaStream> mediaStreams;
@@ -606,6 +610,9 @@ class JellyfinMediaItem {
       ),
       overview: _asString(json['Overview'] ?? json['overview']),
       primaryImageTag: primaryImageTag,
+      seriesPrimaryImageTag: _asNullableString(
+        json['SeriesPrimaryImageTag'] ?? json['seriesPrimaryImageTag'],
+      ),
       backdropImageTag: backdropImageTag,
       runTimeTicks: _asNonNegativeInt(
         json['RunTimeTicks'] ?? json['runTimeTicks'],
@@ -616,6 +623,11 @@ class JellyfinMediaItem {
       played: _asBool(userData?['Played'] ?? json['played']),
       unplayedItemCount: _asNonNegativeInt(
         userData?['UnplayedItemCount'] ?? json['unplayedItemCount'],
+      ),
+      lastPlayedDate: _asNullableDateTime(
+        userData?['LastPlayedDate'] ??
+            userData?['lastPlayedDate'] ??
+            json['lastPlayedDate'],
       ),
       originalLanguage: _asNullableString(
         json['OriginalLanguage'] ?? json['originalLanguage'],
@@ -633,6 +645,9 @@ class JellyfinMediaItem {
 
   bool get hasPrimaryImage =>
       primaryImageTag != null && primaryImageTag!.isNotEmpty;
+
+  bool get hasSeriesPrimaryImage =>
+      seriesPrimaryImageTag != null && seriesPrimaryImageTag!.isNotEmpty;
 
   bool get hasBackdropImage =>
       backdropImageTag != null && backdropImageTag!.isNotEmpty;
@@ -740,10 +755,16 @@ class JellyfinMediaItem {
       if (seriesId != null && seriesId!.isNotEmpty) 'seriesId': seriesId,
       if (seriesName != null && seriesName!.isNotEmpty)
         'seriesName': seriesName,
+      if (seasonName != null && seasonName!.isNotEmpty)
+        'seasonName': seasonName,
+      if (seasonNumber != null) 'seasonNumber': seasonNumber,
+      if (episodeNumber != null) 'episodeNumber': episodeNumber,
       if (productionYear != null) 'productionYear': productionYear,
       if (communityRating != null) 'communityRating': communityRating,
       if (primaryImageTag != null && primaryImageTag!.isNotEmpty)
         'primaryImageTag': primaryImageTag,
+      if (seriesPrimaryImageTag != null && seriesPrimaryImageTag!.isNotEmpty)
+        'seriesPrimaryImageTag': seriesPrimaryImageTag,
       if (backdropImageTag != null && backdropImageTag!.isNotEmpty)
         'backdropImageTag': backdropImageTag,
       if (runTimeTicks > 0) 'runTimeTicks': runTimeTicks,
@@ -751,6 +772,8 @@ class JellyfinMediaItem {
         'playbackPositionTicks': playbackPositionTicks,
       if (played) 'played': true,
       if (unplayedItemCount > 0) 'unplayedItemCount': unplayedItemCount,
+      if (lastPlayedDate != null)
+        'lastPlayedDate': lastPlayedDate!.toUtc().toIso8601String(),
       if (originalLanguage != null && originalLanguage!.isNotEmpty)
         'originalLanguage': originalLanguage,
     };
@@ -760,6 +783,8 @@ class JellyfinMediaItem {
     int? playbackPositionTicks,
     bool? played,
     int? unplayedItemCount,
+    DateTime? lastPlayedDate,
+    bool clearLastPlayedDate = false,
   }) {
     return JellyfinMediaItem(
       id: id,
@@ -775,17 +800,162 @@ class JellyfinMediaItem {
       communityRating: communityRating,
       overview: overview,
       primaryImageTag: primaryImageTag,
+      seriesPrimaryImageTag: seriesPrimaryImageTag,
       backdropImageTag: backdropImageTag,
       runTimeTicks: runTimeTicks,
       playbackPositionTicks:
           playbackPositionTicks ?? this.playbackPositionTicks,
       played: played ?? this.played,
       unplayedItemCount: unplayedItemCount ?? this.unplayedItemCount,
+      lastPlayedDate:
+          clearLastPlayedDate ? null : (lastPlayedDate ?? this.lastPlayedDate),
       originalLanguage: originalLanguage,
       mediaSources: mediaSources,
       mediaStreams: mediaStreams,
     );
   }
+}
+
+/// 为剧集详情页挑选「继续观看 / 播放」目标分集：
+/// 1. 优先跟随服务端 `/Items/Resume`（已按最近播放倒序）或 `UserData.LastPlayedDate`
+///    最新的未看完在播分集；
+/// 2. 若用户最近刚把某集完整看完（其 `lastPlayedDate` 晚于任何在播分集），则推进到其后的下一集；
+/// 3. 兜底返回第一集未看分集，全看完则返回第 1 集。
+JellyfinMediaItem? pickJellyfinSeriesTargetEpisode(
+  List<JellyfinMediaItem> episodes, {
+  List<JellyfinMediaItem> resumeItems = const <JellyfinMediaItem>[],
+}) {
+  if (episodes.isEmpty) {
+    return null;
+  }
+
+  final byId = <String, JellyfinMediaItem>{
+    for (final episode in episodes) episode.id: episode,
+  };
+
+  DateTime? pickNewerDate(DateTime? a, DateTime? b) {
+    if (a == null) return b;
+    if (b == null) return a;
+    return a.isAfter(b) ? a : b;
+  }
+
+  JellyfinMediaItem? pickNextAfterPlayed(int playedIndex) {
+    for (var i = playedIndex + 1; i < episodes.length; i++) {
+      if (!episodes[i].played) {
+        return episodes[i];
+      }
+    }
+    // 全剧已看完但用户正在从中间某集重看时，推进到下一集而非退回第 1 集或更早的旧断点。
+    if (playedIndex >= 0 && playedIndex + 1 < episodes.length) {
+      return episodes[playedIndex + 1];
+    }
+    return null;
+  }
+
+  JellyfinMediaItem? latestResumeMatch;
+  DateTime? latestResumePlayedAt;
+  for (final item in resumeItems) {
+    final matched = byId[item.id];
+    if (matched == null) continue;
+    final effectiveTicks = matched.playbackPositionTicks > 0
+        ? matched.playbackPositionTicks
+        : item.playbackPositionTicks;
+    // 重看已看完分集时 Jellyfin 会保留 played=true 同时写入 playbackPositionTicks>0，
+    // 因此只要存在非零断点就应视为在播分集；同时合并 resumeItems 中更新的断点与时间。
+    if (effectiveTicks > 0) {
+      final mergedDate = pickNewerDate(
+        matched.lastPlayedDate,
+        item.lastPlayedDate,
+      );
+      final useResumeTicks =
+          matched.playbackPositionTicks <= 0 && item.playbackPositionTicks > 0;
+      latestResumeMatch = (useResumeTicks || mergedDate != matched.lastPlayedDate)
+          ? matched.copyWith(
+              playbackPositionTicks: effectiveTicks,
+              lastPlayedDate: mergedDate,
+            )
+          : matched;
+      latestResumePlayedAt = mergedDate;
+      break;
+    }
+  }
+
+  JellyfinMediaItem? latestInProgress;
+  for (final episode in episodes) {
+    if (episode.playbackPositionTicks <= 0) {
+      continue;
+    }
+    if (latestInProgress == null) {
+      latestInProgress = episode;
+      continue;
+    }
+    final prevDate = latestInProgress.lastPlayedDate;
+    final currDate = episode.lastPlayedDate;
+    if (currDate != null && prevDate != null) {
+      if (!currDate.isBefore(prevDate)) {
+        latestInProgress = episode;
+      }
+    } else if (currDate != null && prevDate == null) {
+      latestInProgress = episode;
+    } else if (currDate == null && prevDate == null) {
+      // 无时间戳时优先靠后的在播分集，避免永远卡在最早点开的旧集数。
+      latestInProgress = episode;
+    }
+  }
+
+  JellyfinMediaItem? chosenInProgress = latestResumeMatch;
+  if (chosenInProgress == null) {
+    chosenInProgress = latestInProgress;
+  } else if (latestInProgress != null &&
+      latestInProgress.id != chosenInProgress.id &&
+      latestInProgress.lastPlayedDate != null &&
+      latestResumePlayedAt != null &&
+      latestInProgress.lastPlayedDate!.isAfter(latestResumePlayedAt)) {
+    chosenInProgress = latestInProgress;
+  }
+
+  JellyfinMediaItem? latestPlayed;
+  int latestPlayedIndex = -1;
+  for (var i = 0; i < episodes.length; i++) {
+    final episode = episodes[i];
+    if (!episode.played ||
+        episode.playbackPositionTicks > 0 ||
+        episode.lastPlayedDate == null) {
+      continue;
+    }
+    if (latestPlayed == null ||
+        !episode.lastPlayedDate!.isBefore(latestPlayed.lastPlayedDate!)) {
+      latestPlayed = episode;
+      latestPlayedIndex = i;
+    }
+  }
+
+  if (chosenInProgress != null) {
+    final chosenDate = chosenInProgress.lastPlayedDate ?? latestResumePlayedAt;
+    if (latestPlayed != null &&
+        chosenDate != null &&
+        latestPlayed.lastPlayedDate!.isAfter(chosenDate)) {
+      final nextEpisode = pickNextAfterPlayed(latestPlayedIndex);
+      if (nextEpisode != null) {
+        return nextEpisode;
+      }
+    }
+    return chosenInProgress;
+  }
+
+  if (latestPlayed != null) {
+    final nextEpisode = pickNextAfterPlayed(latestPlayedIndex);
+    if (nextEpisode != null) {
+      return nextEpisode;
+    }
+  }
+
+  for (final episode in episodes) {
+    if (!episode.played) {
+      return episode;
+    }
+  }
+  return episodes.first;
 }
 
 class JellyfinLibraryGroup {
@@ -840,12 +1010,14 @@ class JellyfinLibraryCacheSnapshot {
     required this.scope,
     required this.savedAtMs,
     required this.groups,
+    this.resumeItems = const <JellyfinMediaItem>[],
     this.selectedViewId,
     this.version = currentVersion,
   });
 
   static const int currentVersion = 1;
   static const int maxCachedItemsPerView = 40;
+  static const int maxCachedResumeItems = 20;
   static const Duration defaultMaxAge = Duration(days: 7);
 
   final int version;
@@ -853,6 +1025,7 @@ class JellyfinLibraryCacheSnapshot {
   final int savedAtMs;
   final String? selectedViewId;
   final List<JellyfinLibraryGroup> groups;
+  final List<JellyfinMediaItem> resumeItems;
 
   /// 根据候选地址与账号生成稳定作用域键（刻意不含 activeServerUrl，局域网与 Tailscale 切换时仍命中缓存）。
   static String buildScope(JellyfinConfig config) {
@@ -867,12 +1040,18 @@ class JellyfinLibraryCacheSnapshot {
     return '$username|$userId|${urls.join(',')}';
   }
 
-  String encode({int maxItemsPerView = maxCachedItemsPerView}) {
+  String encode({
+    int maxItemsPerView = maxCachedItemsPerView,
+    int maxResumeItems = maxCachedResumeItems,
+  }) {
     final effectiveSelectedViewId =
         selectedViewId != null &&
             groups.any((group) => group.view.id == selectedViewId)
         ? selectedViewId
         : null;
+    final resumeSlice = resumeItems.length > maxResumeItems
+        ? resumeItems.take(maxResumeItems)
+        : resumeItems;
     return jsonEncode(<String, dynamic>{
       'version': version,
       'scope': scope,
@@ -883,6 +1062,10 @@ class JellyfinLibraryCacheSnapshot {
         for (final group in groups)
           group.toCacheJson(maxItems: maxItemsPerView),
       ],
+      if (resumeItems.isNotEmpty)
+        'resumeItems': <Map<String, dynamic>>[
+          for (final item in resumeSlice) item.toCacheJson(),
+        ],
     });
   }
 
@@ -931,6 +1114,19 @@ class JellyfinLibraryCacheSnapshot {
       }
       if (groups.isEmpty) return null;
 
+      final resumeItems = <JellyfinMediaItem>[];
+      final rawResumeItems = map['resumeItems'];
+      if (rawResumeItems is List) {
+        for (final entry in rawResumeItems) {
+          final itemMap = _asMap(entry);
+          if (itemMap == null) continue;
+          final parsed = JellyfinMediaItem.fromJson(itemMap);
+          if (parsed.id.isNotEmpty) {
+            resumeItems.add(parsed);
+          }
+        }
+      }
+
       final rawSelectedViewId = _asNullableString(map['selectedViewId']);
       final selectedViewId =
           rawSelectedViewId != null &&
@@ -944,6 +1140,7 @@ class JellyfinLibraryCacheSnapshot {
         savedAtMs: savedAtMs,
         selectedViewId: selectedViewId,
         groups: List<JellyfinLibraryGroup>.unmodifiable(groups),
+        resumeItems: List<JellyfinMediaItem>.unmodifiable(resumeItems),
       );
     } catch (_) {
       return null;
@@ -1277,6 +1474,20 @@ String? _asNullableString(Object? value) {
   }
   if (value is num || value is bool) {
     return value.toString();
+  }
+  return null;
+}
+
+DateTime? _asNullableDateTime(Object? value) {
+  if (value is DateTime) {
+    return value.toUtc();
+  }
+  if (value is String) {
+    final trimmed = value.trim();
+    if (trimmed.isEmpty) {
+      return null;
+    }
+    return DateTime.tryParse(trimmed)?.toUtc();
   }
   return null;
 }

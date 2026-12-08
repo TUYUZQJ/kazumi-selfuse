@@ -10,6 +10,7 @@ import 'package:kazumi/bean/widget/network_failure_state.dart';
 import 'package:kazumi/bean/widget/state_presentation.dart';
 import 'package:kazumi/bean/widget/tonal_card.dart';
 import 'package:kazumi/modules/jellyfin/jellyfin_models.dart';
+import 'package:kazumi/pages/jellyfin/jellyfin_continue_watching_section.dart';
 import 'package:kazumi/pages/jellyfin/jellyfin_poster_image.dart';
 import 'package:kazumi/pages/video/video_playback_args.dart';
 import 'package:kazumi/request/core/network_error_mapper.dart';
@@ -35,6 +36,7 @@ class _JellyfinLibraryPageState extends State<JellyfinLibraryPage> {
   bool _loading = false;
   NetworkFailure? _failure;
   List<JellyfinLibraryGroup> _groups = const <JellyfinLibraryGroup>[];
+  List<JellyfinMediaItem> _resumeItems = const <JellyfinMediaItem>[];
   String? _selectedViewId;
 
   int _fetchGeneration = 0;
@@ -99,6 +101,7 @@ class _JellyfinLibraryPageState extends State<JellyfinLibraryPage> {
         _loading = false;
         _failure = null;
         _groups = const <JellyfinLibraryGroup>[];
+        _resumeItems = const <JellyfinMediaItem>[];
         _selectedViewId = null;
       });
       return;
@@ -106,6 +109,7 @@ class _JellyfinLibraryPageState extends State<JellyfinLibraryPage> {
 
     if (credentialsChanged) {
       setState(() {
+        _resumeItems = const <JellyfinMediaItem>[];
         _selectedViewId = null;
       });
       unawaited(_fetchLibraries(force: true));
@@ -132,6 +136,7 @@ class _JellyfinLibraryPageState extends State<JellyfinLibraryPage> {
         _loading = false;
         _failure = null;
         _groups = const <JellyfinLibraryGroup>[];
+        _resumeItems = const <JellyfinMediaItem>[];
         _selectedViewId = null;
       });
       return;
@@ -162,6 +167,15 @@ class _JellyfinLibraryPageState extends State<JellyfinLibraryPage> {
       final groups = await widget.jellyfinService.fetchLibraryGroups(
         probeServer: !silent || force,
       );
+      List<JellyfinMediaItem>? resumeItems;
+      try {
+        resumeItems = await widget.jellyfinService.fetchResumeItems(
+          limit: 20,
+          probeServer: false,
+        );
+      } catch (_) {
+        resumeItems = null;
+      }
       if (!mounted || generation != _fetchGeneration) return;
 
       final validSelection =
@@ -170,6 +184,9 @@ class _JellyfinLibraryPageState extends State<JellyfinLibraryPage> {
 
       setState(() {
         _groups = groups;
+        if (resumeItems != null) {
+          _resumeItems = List<JellyfinMediaItem>.unmodifiable(resumeItems);
+        }
         _failure = null;
         _loading = false;
         if (!validSelection) {
@@ -183,6 +200,7 @@ class _JellyfinLibraryPageState extends State<JellyfinLibraryPage> {
           _loading = false;
           _failure = null;
           _groups = const <JellyfinLibraryGroup>[];
+          _resumeItems = const <JellyfinMediaItem>[];
           _selectedViewId = null;
         });
         return;
@@ -222,9 +240,20 @@ class _JellyfinLibraryPageState extends State<JellyfinLibraryPage> {
         _loading = false;
         _failure = null;
         _groups = const <JellyfinLibraryGroup>[];
+        _resumeItems = const <JellyfinMediaItem>[];
         _selectedViewId = null;
       });
     }
+  }
+
+  Future<void> _openResumeItem(JellyfinMediaItem item) async {
+    await openJellyfinResumeItem(
+      context,
+      jellyfinService: widget.jellyfinService,
+      item: item,
+    );
+    if (!mounted || !widget.jellyfinService.isConfigured) return;
+    unawaited(_fetchLibraries(silent: true));
   }
 
   Future<void> _openItem(JellyfinMediaItem item) async {
@@ -454,6 +483,20 @@ class _JellyfinLibraryPageState extends State<JellyfinLibraryPage> {
                     backgroundColor: theme.scaffoldBackgroundColor,
                     dividerColor: colors.outlineVariant.withValues(alpha: 0.5),
                     child: _buildLibraryFilterBar(context, horizontalInset),
+                  ),
+                ),
+              if (_resumeItems.isNotEmpty && _selectedViewId == null)
+                SliverPadding(
+                  padding: const EdgeInsets.only(bottom: 10),
+                  sliver: SliverToBoxAdapter(
+                    child: JellyfinContinueWatchingSection(
+                      items: _resumeItems,
+                      jellyfinService: widget.jellyfinService,
+                      authHeaders: authHeaders,
+                      horizontalInset: horizontalInset,
+                      isCompact: isCompact,
+                      onTapItem: _openResumeItem,
+                    ),
                   ),
                 ),
               for (var i = 0; i < visibleGroups.length; i++) ...[

@@ -213,6 +213,15 @@ class _NetworkImgLayerState extends State<NetworkImgLayer> {
                 width: width,
                 height: height,
                 cacheWidth: _bucketedPlaceholderCacheWidth(context, width),
+                errorBuilder: (context, error, stackTrace) => Icon(
+                  type == 'avatar'
+                      ? Icons.person_outline_rounded
+                      : Icons.image_not_supported_outlined,
+                  size: (width.isFinite && height.isFinite)
+                      ? (width < height ? width : height).clamp(16.0, 36.0) * 0.5
+                      : 24,
+                  color: Theme.of(context).colorScheme.onSurfaceVariant,
+                ),
               ),
             ),
     );

@@ -183,6 +183,9 @@ abstract class _VideoPageController with Store implements Disposable {
   bool isJellyfinMode = false;
   JellyfinVideoPlaybackArgs? _jellyfinArgs;
   JellyfinPlaybackSession? _activeJellyfinSession;
+  bool _jellyfinHasObservedPlaybackPosition = false;
+  bool _jellyfinExplicitSeekOccurred = false;
+  Duration? _pendingJellyfinSeekTarget;
 
   final ValueNotifier<JellyfinTranscodeState> jellyfinTranscodeState =
       ValueNotifier<JellyfinTranscodeState>(const JellyfinTranscodeState());
@@ -321,6 +324,9 @@ abstract class _VideoPageController with Store implements Disposable {
     isOfflineMode = false;
     _jellyfinArgs = args;
     _activeJellyfinSession = null;
+    _jellyfinHasObservedPlaybackPosition = false;
+    _jellyfinExplicitSeekOccurred = false;
+    _pendingJellyfinSeekTarget = null;
     jellyfinTranscodeState.value = const JellyfinTranscodeState();
     title = args.seriesTitle;
     src = '';
@@ -593,6 +599,57 @@ abstract class _VideoPageController with Store implements Disposable {
         : _resolveOnlineEpisode(selection.episode, road: selection.road);
   }
 
+  void markJellyfinPlaybackPositionObserved(Duration position) {
+    if (!isJellyfinMode) {
+      return;
+    }
+    final pendingTarget = _pendingJellyfinSeekTarget;
+    if (pendingTarget != null) {
+      if ((position - pendingTarget).abs() <= const Duration(seconds: 2)) {
+        _pendingJellyfinSeekTarget = null;
+      }
+    }
+    if (position <= Duration.zero) {
+      return;
+    }
+    _jellyfinHasObservedPlaybackPosition = true;
+  }
+
+  void markJellyfinExplicitSeek({required Duration targetPosition}) {
+    if (!isJellyfinMode) {
+      return;
+    }
+    _jellyfinExplicitSeekOccurred = true;
+    _pendingJellyfinSeekTarget =
+        targetPosition < Duration.zero ? Duration.zero : targetPosition;
+    if (targetPosition <= Duration.zero) {
+      historyOffset = 0;
+    }
+  }
+
+  /// 计算上报 `/Sessions/Playing/Stopped` 时应使用的安全位置：
+  /// - 若刚发生显式 seek 且底层播放器位置尚未追上目标（如拖回 0:00 后立刻退出），优先使用目标位置；
+  /// - 若当前播放器位置 > 0，直接使用当前位置；
+  /// - 若用户显式 seek（包括手动拖回 0:00 / 从头重播）或本次会话已推进过进度，则如实上报 0 以覆盖旧断点；
+  /// - 仅在首播初始 seek 尚未落地就退出/切集时，回退至 [historyOffset] 避免误清服务端断点。
+  Duration resolveJellyfinStopPosition(Duration currentPosition) {
+    final pendingTarget = _pendingJellyfinSeekTarget;
+    if (pendingTarget != null &&
+        (currentPosition - pendingTarget).abs() > const Duration(seconds: 3)) {
+      return pendingTarget;
+    }
+    if (currentPosition > Duration.zero) {
+      return currentPosition;
+    }
+    if (_jellyfinExplicitSeekOccurred || _jellyfinHasObservedPlaybackPosition) {
+      return Duration.zero;
+    }
+    if (historyOffset > 0) {
+      return Duration(seconds: historyOffset);
+    }
+    return Duration.zero;
+  }
+
   void reportJellyfinProgress({
     required Duration position,
     required bool isPaused,
@@ -602,8 +659,23 @@ abstract class _VideoPageController with Store implements Disposable {
     if (!isJellyfinMode || _activeJellyfinSession == null) {
       return;
     }
+    var effectivePosition = position;
+    // 首播初始续播 seek 尚未落地前（例如预缓冲暂停态退后台或慢网起播缓冲），
+    // 禁止上报 0 进度覆盖服务端原有续播断点。
+    final beforeInitialResumeSettled = effectivePosition <= Duration.zero &&
+        !_jellyfinExplicitSeekOccurred &&
+        !_jellyfinHasObservedPlaybackPosition &&
+        historyOffset > 0;
+    if (beforeInitialResumeSettled) {
+      if (eventName == 'TimeUpdate') {
+        return;
+      }
+      effectivePosition = Duration(seconds: historyOffset);
+    } else if (effectivePosition > Duration.zero) {
+      _jellyfinHasObservedPlaybackPosition = true;
+    }
     jellyfinPlaybackReporter.reportProgress(
-      position: position,
+      position: effectivePosition,
       isPaused: isPaused,
       isMuted: isMuted,
       eventName: eventName,
@@ -615,6 +687,9 @@ abstract class _VideoPageController with Store implements Disposable {
       return;
     }
     _activeJellyfinSession = null;
+    _jellyfinHasObservedPlaybackPosition = false;
+    _jellyfinExplicitSeekOccurred = false;
+    _pendingJellyfinSeekTarget = null;
     jellyfinPlaybackReporter.stopSession(position: position);
   }
 
@@ -678,7 +753,11 @@ abstract class _VideoPageController with Store implements Disposable {
     _videoSourceService?.cancel();
 
     if (isJellyfinMode && _activeJellyfinSession != null) {
-      flushJellyfinStopped(position: playerController.playback.playerPosition);
+      flushJellyfinStopped(
+        position: resolveJellyfinStopPosition(
+          playerController.playback.playerPosition,
+        ),
+      );
     }
 
     await playerController.stop();
@@ -847,6 +926,9 @@ abstract class _VideoPageController with Store implements Disposable {
 
     final effectiveOffset = offset >= 0 ? offset : resolved.resumeOffsetSeconds;
     historyOffset = effectiveOffset;
+    _jellyfinHasObservedPlaybackPosition = false;
+    _jellyfinExplicitSeekOccurred = false;
+    _pendingJellyfinSeekTarget = null;
 
     final externalSubtitleUrls = resolved.externalSubtitles
         .map((s) => s.url)
@@ -1561,8 +1643,14 @@ abstract class _VideoPageController with Store implements Disposable {
   @override
   void dispose() {
     if (isJellyfinMode) {
+      final session = _activeJellyfinSession;
       _activeJellyfinSession = null;
-      jellyfinPlaybackReporter.clearSession();
+      _pendingJellyfinSeekTarget = null;
+      if (session != null) {
+        jellyfinPlaybackReporter.clearSession(
+          playSessionId: session.playSessionId,
+        );
+      }
     }
     jellyfinTranscodeState.dispose();
     unawaited(fullscreen.close());

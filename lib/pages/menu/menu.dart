@@ -61,8 +61,10 @@ class ScaffoldMenu extends StatefulWidget {
       } else {
         context.pushNamed(standalonePath);
       }
-    } else {
+    } else if (resolveActiveMenuRoute().containsPath(path)) {
       context.navigate(tabPath);
+    } else {
+      context.pushNamed(standalonePath);
     }
   }
 

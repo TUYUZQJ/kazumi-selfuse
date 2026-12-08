@@ -284,7 +284,7 @@ void main() {
       await tester.pumpWidget(
         MaterialApp(
           home: ScaffoldMenu(
-            location: '/tab/popular/',
+            location: '/tab/bili/',
             tabPageBuilder: (context, item) {
               buildCounts[item.id] = (buildCounts[item.id] ?? 0) + 1;
               return Builder(
@@ -299,26 +299,26 @@ void main() {
       );
       await tester.pumpAndSettle();
 
-      expect(buildCounts['popular'], 1);
-      expect(tickerStates['popular'], isTrue);
+      expect(buildCounts['bili'], 1);
+      expect(tickerStates['bili'], isTrue);
 
-      // Tap second destination (timeline)
+      // Tap second destination (popular)
       await tester.tap(find.byType(NavigationDestination).at(1));
       await tester.pumpAndSettle();
 
+      expect(buildCounts['bili'], 1);
       expect(buildCounts['popular'], 1);
-      expect(buildCounts['timeline'], 1);
-      expect(tickerStates['popular'], isFalse);
-      expect(tickerStates['timeline'], isTrue);
+      expect(tickerStates['bili'], isFalse);
+      expect(tickerStates['popular'], isTrue);
 
-      // Tap back to popular: neither tab should call tabPageBuilder again.
+      // Tap back to bili: neither tab should call tabPageBuilder again.
       await tester.tap(find.byType(NavigationDestination).at(0));
       await tester.pumpAndSettle();
 
+      expect(buildCounts['bili'], 1);
       expect(buildCounts['popular'], 1);
-      expect(buildCounts['timeline'], 1);
-      expect(tickerStates['popular'], isTrue);
-      expect(tickerStates['timeline'], isFalse);
+      expect(tickerStates['bili'], isTrue);
+      expect(tickerStates['popular'], isFalse);
     });
 
     testWidgets('opening SetDisplayMode with unset displayMode does not overwrite 120Hz default',

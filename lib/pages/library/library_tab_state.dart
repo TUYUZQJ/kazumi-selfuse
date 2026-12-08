@@ -118,6 +118,7 @@ class MediaLibraryTabState extends ChangeNotifier {
 
   MediaLibrarySegment _segment = MediaLibrarySegment.jellyfin;
   List<JellyfinLibraryGroup> _cachedGroups = const <JellyfinLibraryGroup>[];
+  List<JellyfinMediaItem> _cachedResumeItems = const <JellyfinMediaItem>[];
   String? _selectedViewId;
   bool _hydratedFromDisk = false;
   DateTime? _lastSyncedAt;
@@ -125,6 +126,7 @@ class MediaLibraryTabState extends ChangeNotifier {
 
   MediaLibrarySegment get segment => _segment;
   List<JellyfinLibraryGroup> get cachedGroups => _cachedGroups;
+  List<JellyfinMediaItem> get cachedResumeItems => _cachedResumeItems;
   String? get selectedViewId => _selectedViewId;
 
   /// 当前内存缓存是否来自冷启动磁盘快照（尚未在本会话被真实网络数据覆盖）。
@@ -165,6 +167,7 @@ class MediaLibraryTabState extends ChangeNotifier {
       return false;
     }
     _cachedGroups = snapshot.groups;
+    _cachedResumeItems = snapshot.resumeItems;
     _selectedViewId = snapshot.selectedViewId;
     _hydratedFromDisk = true;
     return true;
@@ -179,11 +182,15 @@ class MediaLibraryTabState extends ChangeNotifier {
   void updateJellyfinCache({
     required List<JellyfinLibraryGroup> groups,
     required String? selectedViewId,
+    List<JellyfinMediaItem>? resumeItems,
     JellyfinConfig? persistForConfig,
     int? progressRevision,
     DateTime? syncedAt,
   }) {
     _cachedGroups = List<JellyfinLibraryGroup>.unmodifiable(groups);
+    if (resumeItems != null) {
+      _cachedResumeItems = List<JellyfinMediaItem>.unmodifiable(resumeItems);
+    }
     _selectedViewId = selectedViewId;
     if (persistForConfig != null) {
       _hydratedFromDisk = false;
@@ -207,6 +214,7 @@ class MediaLibraryTabState extends ChangeNotifier {
             savedAtMs: _lastSyncedAt!.millisecondsSinceEpoch,
             selectedViewId: selectedViewId,
             groups: _cachedGroups,
+            resumeItems: _cachedResumeItems,
           );
           unawaited(
             GStorage.putSetting(
@@ -221,6 +229,7 @@ class MediaLibraryTabState extends ChangeNotifier {
 
   void clearJellyfinCache({bool clearPersisted = false}) {
     _cachedGroups = const <JellyfinLibraryGroup>[];
+    _cachedResumeItems = const <JellyfinMediaItem>[];
     _selectedViewId = null;
     _hydratedFromDisk = false;
     _lastSyncedAt = null;

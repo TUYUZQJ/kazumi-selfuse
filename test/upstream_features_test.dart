@@ -447,8 +447,8 @@ void main() {
         await _setFlag(tester, SettingsKeys.featureNewHome, true);
         await tester.runAsync(
           () => saveNavigationTabPreferences(const [
+            NavigationTabPreference(id: 'bili', visible: true),
             NavigationTabPreference(id: 'popular', visible: true),
-            NavigationTabPreference(id: 'timeline', visible: false),
             NavigationTabPreference(id: 'collect', visible: true),
             NavigationTabPreference(id: 'library', visible: true),
             NavigationTabPreference(id: 'my', visible: true),
@@ -465,6 +465,11 @@ void main() {
                     ScaffoldMenu(location: state.uri.path),
                 children: (sub) {
                   sub
+                    ..route(
+                      '/bili/',
+                      child: (context, state) =>
+                          const Center(child: Text('page:bili')),
+                    )
                     ..route(
                       '/popular/',
                       child: (context, state) =>
@@ -523,22 +528,22 @@ void main() {
         final initialNavBar = tester.widget<NavigationBar>(
           find.byType(NavigationBar),
         );
-        expect(initialNavBar.destinations.length, 4);
-        expect(initialNavBar.selectedIndex, 0);
+        expect(initialNavBar.destinations.length, 5);
+        expect(initialNavBar.selectedIndex, 1);
 
-        // Tap the timeline shortcut on DiscoveryHomeView while timeline tab is hidden.
+        // Tap the timeline shortcut on DiscoveryHomeView (timeline is not in bottom nav).
         await tester.tap(find.text('时间表'));
         await tester.pumpAndSettle();
         expect(tester.takeException(), isNull);
 
         // TimelinePage should open as an independent pushed route with a back button,
-        // leaving ScaffoldMenu's _selectedIndex pointing at 推荐 (0) without mutating the tab outlet.
+        // leaving ScaffoldMenu's _selectedIndex pointing at 推荐 (1) without mutating the tab outlet.
         expect(find.byType(TimelinePage), findsOneWidget);
         expect(find.byIcon(Icons.arrow_back), findsOneWidget);
         final coveredNavBar = tester.widget<NavigationBar>(
           find.byType(NavigationBar, skipOffstage: false),
         );
-        expect(coveredNavBar.selectedIndex, 0);
+        expect(coveredNavBar.selectedIndex, 1);
 
         // Pop back to DiscoveryHomeView; 推荐 tab must remain active and functional.
         await tester.tap(find.byIcon(Icons.arrow_back));
@@ -547,7 +552,7 @@ void main() {
         expect(find.byType(DiscoveryHomeView), findsOneWidget);
         expect(
           tester.widget<NavigationBar>(find.byType(NavigationBar)).selectedIndex,
-          0,
+          1,
         );
 
         // Switch away to 追番 and back to 推荐 to confirm no navigation deadlock.
@@ -556,7 +561,7 @@ void main() {
         expect(find.text('page:collect'), findsOneWidget);
         expect(
           tester.widget<NavigationBar>(find.byType(NavigationBar)).selectedIndex,
-          1,
+          2,
         );
 
         await tester.tap(find.text('推荐'));
@@ -564,7 +569,7 @@ void main() {
         expect(find.byType(DiscoveryHomeView), findsOneWidget);
         expect(
           tester.widget<NavigationBar>(find.byType(NavigationBar)).selectedIndex,
-          0,
+          1,
         );
       },
     );
@@ -729,7 +734,7 @@ void main() {
       await tester.pumpAndSettle();
       expect(find.byType(NavigationBar), findsNothing);
       expect(tester.widget<Scaffold>(find.byType(Scaffold)).extendBody, isTrue);
-      for (final label in const ['推荐', '时间表', '追番', '媒体库', '我的']) {
+      for (final label in const ['B 站', '推荐', '追番', '媒体库', '我的']) {
         expect(find.text(label), findsOneWidget);
       }
 

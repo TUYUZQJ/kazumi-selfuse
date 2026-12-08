@@ -68,6 +68,14 @@ class _FakeJellyfinService extends JellyfinService {
     probeServerCalls.add(probeServer);
     return fetchCompleterFactory(probeServer: probeServer);
   }
+
+  @override
+  Future<List<JellyfinMediaItem>> fetchResumeItems({
+    int limit = 20,
+    bool probeServer = false,
+  }) async {
+    return const <JellyfinMediaItem>[];
+  }
 }
 
 void main() {

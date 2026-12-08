@@ -245,6 +245,44 @@ void main() {
     await GStorage.putSetting(SettingsKeys.doubleTapSeekSeconds, 10);
     await GStorage.putSetting(SettingsKeys.doubleTapSeekSideZoneRatio, 0.4);
     await GStorage.putSetting(SettingsKeys.twoFingerTapScreenshot, false);
+    await GStorage.flushSettings();
+  }
+
+  /// 在真实异步区轮询等待 Hive 写盘与控件异步保存完成，彻底消除固定毫秒 sleep 导致的并发抖动。
+  ///
+  /// 注意：必须先 `pump()` 一次把 `setState(() => _saving = true)` 刷入 Widget 树，
+  /// 再判定 `predicate()`，避免读到点击前的旧帧状态而提前放行。
+  Future<void> waitUntilCondition(
+    WidgetTester tester,
+    bool Function() predicate, {
+    Duration timeout = const Duration(seconds: 5),
+    required String description,
+  }) async {
+    final stopwatch = Stopwatch()..start();
+    await tester.pump();
+    while (!predicate()) {
+      if (stopwatch.elapsed >= timeout) {
+        fail('Timed out after ${timeout.inMilliseconds}ms waiting for: $description');
+      }
+      await tester.runAsync(
+        () => Future<void>.delayed(const Duration(milliseconds: 10)),
+      );
+      await tester.pump();
+    }
+    await tester.pumpAndSettle();
+  }
+
+  Future<void> flushSettingsOnRootZone(WidgetTester tester) async {
+    var done = false;
+    final op = Zone.root
+        .run(() => GStorage.flushSettings())
+        .whenComplete(() => done = true);
+    await waitUntilCondition(
+      tester,
+      () => done,
+      description: 'GStorage.flushSettings() on Zone.root',
+    );
+    await op;
   }
 
   tearDownAll(() async {
@@ -471,15 +509,24 @@ void main() {
       expect(find.byKey(const Key('player_volume_slider')), findsOneWidget);
       expect(find.byKey(const Key('player_audio_boost_light')), findsOneWidget);
 
-      // 选择「轻度增强」并验证持久化。
+      // 选择「轻度增强」并验证持久化（等待 Hive 写盘与 _saving 态解除，避免高负载下固定 sleep 竞态）。
       await tester.runAsync(() async {
         final chip = tester.widget<ChoiceChip>(
           find.byKey(const Key('player_audio_boost_light')),
         );
+        expect(chip.onSelected, isNotNull);
         chip.onSelected!(true);
-        await Future<void>.delayed(const Duration(milliseconds: 50));
       });
-      await tester.pumpAndSettle();
+      await waitUntilCondition(
+        tester,
+        () {
+          if (resolveAudioBoostMode() != AudioBoostMode.light) return false;
+          final customFinder = find.byKey(const Key('player_audio_boost_custom'));
+          if (customFinder.evaluate().isEmpty) return false;
+          return tester.widget<ChoiceChip>(customFinder).onSelected != null;
+        },
+        description: 'audioBoostMode persisted as light and saving completed',
+      );
       expect(resolveAudioBoostMode(), AudioBoostMode.light);
 
       // 切换到「自定义增益」，出现 dB 滑块并持久化。
@@ -487,21 +534,41 @@ void main() {
         final chip = tester.widget<ChoiceChip>(
           find.byKey(const Key('player_audio_boost_custom')),
         );
+        expect(chip.onSelected, isNotNull);
         chip.onSelected!(true);
-        await Future<void>.delayed(const Duration(milliseconds: 50));
       });
-      await tester.pumpAndSettle();
+      await waitUntilCondition(
+        tester,
+        () {
+          if (resolveAudioBoostMode() != AudioBoostMode.custom) return false;
+          final sliderFinder = find.byKey(const Key('player_audio_boost_db_slider'));
+          if (sliderFinder.evaluate().isEmpty) return false;
+          return tester.widget<Slider>(sliderFinder).onChanged != null;
+        },
+        description: 'audioBoostMode persisted as custom and db slider interactive',
+      );
       expect(find.byKey(const Key('player_audio_boost_db_slider')), findsOneWidget);
 
       await tester.runAsync(() async {
         final slider = tester.widget<Slider>(
           find.byKey(const Key('player_audio_boost_db_slider')),
         );
+        expect(slider.onChanged, isNotNull);
         slider.onChanged!(9.0);
         slider.onChangeEnd!(9.0);
-        await Future<void>.delayed(const Duration(milliseconds: 50));
       });
-      await tester.pumpAndSettle();
+      await waitUntilCondition(
+        tester,
+        () {
+          if (resolveAudioBoostMode() != AudioBoostMode.custom) return false;
+          if ((resolveAudioBoostDb() - 9.0).abs() >= 0.01) return false;
+          final sliderFinder = find.byKey(const Key('player_audio_boost_db_slider'));
+          if (sliderFinder.evaluate().isEmpty) return false;
+          return tester.widget<Slider>(sliderFinder).onChanged != null;
+        },
+        description: 'audioBoostDb persisted as 9.0 and saving completed',
+      );
+      await flushSettingsOnRootZone(tester);
       expect(resolveAudioBoostMode(), AudioBoostMode.custom);
       expect(resolveAudioBoostDb(), closeTo(9.0, 0.01));
 
@@ -548,9 +615,12 @@ void main() {
       expect(doubleTapSwitch.value, isFalse);
       await tester.runAsync(() async {
         doubleTapSwitch.onChanged!(true);
-        await Future<void>.delayed(const Duration(milliseconds: 40));
       });
-      await tester.pumpAndSettle();
+      await waitUntilCondition(
+        tester,
+        () => GStorage.getSetting(SettingsKeys.doubleTapSeek) == true,
+        description: 'doubleTapSeek persisted as true',
+      );
       expect(GStorage.getSetting(SettingsKeys.doubleTapSeek), isTrue);
 
       // 滚动到范围调节区并测试边界值 2s 与 60s。
@@ -561,7 +631,7 @@ void main() {
       );
       await tester.pumpAndSettle();
 
-      Future<void> submitStepText(String text) async {
+      Future<void> submitStepText(String text, int expectedSeconds) async {
         await tester.enterText(
           find.byKey(const Key('double_tap_seek_step_input')),
           text,
@@ -571,24 +641,29 @@ void main() {
             find.byKey(const Key('double_tap_seek_step_input')),
           );
           field.onSubmitted!(text);
-          await Future<void>.delayed(const Duration(milliseconds: 40));
         });
-        await tester.pumpAndSettle();
+        await waitUntilCondition(
+          tester,
+          () =>
+              GStorage.getSetting(SettingsKeys.doubleTapSeekSeconds) ==
+              expectedSeconds,
+          description: 'doubleTapSeekSeconds persisted as $expectedSeconds',
+        );
       }
 
       // 输入边界值 2 秒。
-      await submitStepText('2');
+      await submitStepText('2', 2);
       expect(GStorage.getSetting(SettingsKeys.doubleTapSeekSeconds), 2);
       expect(find.text('双击左侧 ← 2s / 双击右侧 → 2s'), findsOneWidget);
 
       // 输入边界值 60 秒。
-      await submitStepText('60');
+      await submitStepText('60', 60);
       expect(GStorage.getSetting(SettingsKeys.doubleTapSeekSeconds), 60);
       expect(find.text('双击左侧 ← 60s / 双击右侧 → 60s'), findsOneWidget);
 
       // 非法输入（0 / 负数 / 超大值 / 空）均回退到默认 10 秒。
       for (final invalid in const ['0', '-5', '999', '']) {
-        await submitStepText(invalid);
+        await submitStepText(invalid, 10);
         expect(GStorage.getSetting(SettingsKeys.doubleTapSeekSeconds), 10);
         expect(find.text('双击左侧 ← 10s / 双击右侧 → 10s'), findsOneWidget);
       }
@@ -605,9 +680,16 @@ void main() {
         );
         ratioSlider.onChanged!(35.0);
         ratioSlider.onChangeEnd!(35.0);
-        await Future<void>.delayed(const Duration(milliseconds: 50));
       });
-      await tester.pumpAndSettle();
+      await waitUntilCondition(
+        tester,
+        () =>
+            GStorage.getSetting(SettingsKeys.doubleTapSeekSeconds) == 24 &&
+            (GStorage.getSetting(SettingsKeys.doubleTapSeekSideZoneRatio) - 0.35)
+                    .abs() <
+                0.001,
+        description: 'doubleTapSeek sliders persisted (24s, 35%)',
+      );
       expect(GStorage.getSetting(SettingsKeys.doubleTapSeekSeconds), 24);
       expect(
         GStorage.getSetting(SettingsKeys.doubleTapSeekSideZoneRatio),
@@ -638,9 +720,17 @@ void main() {
           find.byKey(const Key('double_tap_seek_reset_button')),
         );
         resetButton.onPressed!();
-        await Future<void>.delayed(const Duration(milliseconds: 60));
       });
-      await tester.pumpAndSettle();
+      await waitUntilCondition(
+        tester,
+        () =>
+            GStorage.getSetting(SettingsKeys.doubleTapSeekSeconds) == 10 &&
+            (GStorage.getSetting(SettingsKeys.doubleTapSeekSideZoneRatio) - 0.40)
+                    .abs() <
+                0.001,
+        description: 'doubleTapSeek reset to defaults (10s, 40%)',
+      );
+      await flushSettingsOnRootZone(tester);
       expect(GStorage.getSetting(SettingsKeys.doubleTapSeekSeconds), 10);
       expect(
         GStorage.getSetting(SettingsKeys.doubleTapSeekSideZoneRatio),

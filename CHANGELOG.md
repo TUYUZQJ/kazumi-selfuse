@@ -7,7 +7,16 @@ Kazumi 自用 fork 的版本记录。上游基线见 `docs/HANDOVER.md` §6.1。
 
 ## [未发布]
 
+### 新增
+- **B 站完整接入与导航重排（批次 1–4）**：
+  - **导航重排与自定义顺序保护**：默认底部导航调整为 `B 站 → 推荐 → 追番 → 媒体库 → 我的`，`时间表` 从底部导航移除但保留在「推荐」页入口与 `/timeline` 深链；老配置（无 `bili` 项且未重排）平滑迁移并将 `B 站` 补至首位、完整保留已有显隐设置；已自定义顺序/隐藏项的用户配置严格受保护不被覆盖。
+  - **B 站服务层与扫码登录（`lib/services/bili/`）**：新增 Dio/WBI 签名客户端、网页端扫码登录四态机与 `GStorage` 本机敏感凭据持久化（不进跨设备备份、不写日志）、分类搜索/推荐、视频详情与 DASH 音视频分离 `playurl`、直播流与实时弹幕（WSS + HTTP 轮询降级）、主评论游标与二级回复分页、XML 弹幕转 Kazumi `DanmakuEntry`。
+  - **B 站完整 UI（`lib/pages/bili/`）**：新增首页（推荐/热门/直播分区）、四类搜索与历史复用、离线二维码扫码登录页、视频详情页（分 P/番剧选集/懒加载相关推荐/折叠二级评论区）、DASH 双轨播放器（复用 `PlayerDanmakuController` 弹幕渲染层、备用 CDN 节点切换、权限清晰度选择器）、直播间与设置页（`设置 → B 站`）。
+  - **设置联动与弱网三态打磨**：`清晰度上限` 在 API 请求与 DASH 流选择双层严格生效（如设 720P 绝不请求 1080P）、`使用 B 站弹幕` 关闭后不拉取弹幕且不挂载弹幕渲染层、`首页显示直播入口` 实时隐藏直播分区；全部 B 站页面齐备骨架加载/空态/可重试错误态，区分网络超时与 403/风控提示，封面加载失败提供兜底占位。
+  - **开源归属（GPL-3.0 / MIT）**：协议规范、WBI 编码、DASH 线路优选与客户端交互参考 `SocialSisterYi/bilibili-API-collect`、GPL-3.0 项目 `guozhigq/pilipala`（Copyright (c) guozhigq）与 `CKopoer/BiliSail`（Copyright (c) CKopoer）；本地纯 Dart 二维码编码参考 MIT 许可项目 `nayuki/QR-Code-generator`（Copyright (c) Project Nayuki），详见 `docs/BILI_INTEGRATION.md`。
+
 ### 修复
+- **测试稳定性：`player_ui_consolidation_test.dart`** —— 将「音量增强收纳到音量控件并持久化」与手势持久化用例中的固定毫秒 `Future.delayed` 改为真实异步状态轮询与 `Zone.root` 刷盘同步，根治并发全量测试下的偶发时序失败（未跳过或放宽任何断言）。
 - **播放器：双击暂停/播放失效** —— `resolveDoubleTapAction` 在 `doubleTapSeek` 开启（触屏）时把画面**中间区域**也
   判成 seek 动作，导致「双击中间 = 播放/暂停」分支永远走不到。
   现在中间区域固定回到播放/暂停，左右侧区仍按设置快进/快退。

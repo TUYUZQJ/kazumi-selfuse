@@ -13,6 +13,7 @@ import 'package:kazumi/services/download/download_directory_service.dart';
 import 'package:hive_ce_flutter/hive_flutter.dart';
 import 'package:kazumi/services/network/metered_network_service.dart';
 import 'package:kazumi/services/network/network_connectivity_monitor.dart';
+import 'package:kazumi/services/bili/bili_licenses.dart';
 import 'package:kazumi/services/network/ech_http_licenses.dart';
 import 'package:kazumi/services/network/proxy_manager.dart';
 import 'package:kazumi/services/network/service_host_migration.dart';
@@ -85,6 +86,7 @@ void main() async {
   registerMsixPathProvider();
   AppDeepLinks().start();
   registerEchHttpLicenses();
+  registerBiliThirdPartyLicenses();
   MediaKit.ensureInitialized();
   if (Platform.isAndroid || Platform.isIOS) {
     SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge);

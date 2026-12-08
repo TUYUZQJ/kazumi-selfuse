@@ -10,28 +10,31 @@ void main() {
     test('defines the 5 default tabs in expected order with labels and paths', () {
       expect(
         menu.menuList.map((item) => item.id).toList(),
-        ['popular', 'timeline', 'collect', 'library', 'my'],
+        ['bili', 'popular', 'collect', 'library', 'my'],
       );
       expect(
         menu.menuList.map((item) => item.label).toList(),
-        ['推荐', '时间表', '追番', '媒体库', '我的'],
+        ['B 站', '推荐', '追番', '媒体库', '我的'],
       );
       expect(
         menu.menuList.map((item) => item.path).toList(),
-        ['/popular', '/timeline', '/collect', '/library', '/my'],
+        ['/bili', '/popular', '/collect', '/library', '/my'],
       );
       expect(
         menu.menuList.map((item) => item.fullPath).toList(),
         [
+          '/tab/bili/',
           '/tab/popular/',
-          '/tab/timeline/',
           '/tab/collect/',
           '/tab/library/',
           '/tab/my/',
         ],
       );
+      expect(menu.itemForId('timeline'), isNull);
+      expect(menu.containsPath('/timeline'), isFalse);
+      expect(menu.containsPath('/tab/timeline/'), isFalse);
       expect(menu.itemForId('my')?.canHide, isFalse);
-      for (final id in ['popular', 'timeline', 'collect', 'library']) {
+      for (final id in ['bili', 'popular', 'collect', 'library']) {
         expect(menu.itemForId(id)?.canHide, isTrue);
       }
       expect(isDefaultNavigationTabs(defaultNavigationTabPreferences), isTrue);
@@ -41,8 +44,8 @@ void main() {
   group('MenuRoute path and index resolution', () {
     test('resolves all default tab paths and indices', () {
       const expected = <({int index, String path, String fullPath})>[
-        (index: 0, path: '/popular', fullPath: '/tab/popular/'),
-        (index: 1, path: '/timeline', fullPath: '/tab/timeline/'),
+        (index: 0, path: '/bili', fullPath: '/tab/bili/'),
+        (index: 1, path: '/popular', fullPath: '/tab/popular/'),
         (index: 2, path: '/collect', fullPath: '/tab/collect/'),
         (index: 3, path: '/library', fullPath: '/tab/library/'),
         (index: 4, path: '/my', fullPath: '/tab/my/'),
@@ -75,9 +78,9 @@ void main() {
       }
 
       final reorderedMenu = resolveMenuRouteFromPreferences(const [
-        NavigationTabPreference(id: 'popular', visible: true),
+        NavigationTabPreference(id: 'bili', visible: true),
         NavigationTabPreference(id: 'library', visible: true),
-        NavigationTabPreference(id: 'timeline', visible: true),
+        NavigationTabPreference(id: 'popular', visible: true),
         NavigationTabPreference(id: 'collect', visible: true),
         NavigationTabPreference(id: 'my', visible: true),
       ]);
@@ -97,18 +100,18 @@ void main() {
     });
 
     test('clamps out-of-bounds indices safely without throwing RangeError', () {
-      expect(menu.pathForIndex(-1), '/popular');
-      expect(menu.getPath(-100), '/popular');
-      expect(menu.fullPathForIndex(-1), '/tab/popular/');
+      expect(menu.pathForIndex(-1), '/bili');
+      expect(menu.getPath(-100), '/bili');
+      expect(menu.fullPathForIndex(-1), '/tab/bili/');
 
       expect(menu.pathForIndex(5), '/my');
       expect(menu.getPath(999), '/my');
       expect(menu.fullPathForIndex(999), '/tab/my/');
 
       const emptyMenu = MenuRoute(<MenuRouteItem>[]);
-      expect(emptyMenu.pathForIndex(-1), '/popular');
-      expect(emptyMenu.getPath(0), '/popular');
-      expect(emptyMenu.fullPathForIndex(3), '/tab/popular/');
+      expect(emptyMenu.pathForIndex(-1), '/bili');
+      expect(emptyMenu.getPath(0), '/bili');
+      expect(emptyMenu.fullPathForIndex(3), '/tab/bili/');
     });
 
     test('returns null from exactIndexForPath and 0 from indexForPath for unknown paths', () {
@@ -156,24 +159,80 @@ void main() {
       }
     });
 
-    test('preserves valid custom order and hidden timeline tab', () {
+    test('preserves valid custom order and hidden collect tab', () {
       final raw = jsonEncode([
         {'id': 'library', 'visible': true},
+        {'id': 'bili', 'visible': true},
         {'id': 'popular', 'visible': true},
-        {'id': 'timeline', 'visible': false},
-        {'id': 'collect', 'visible': true},
+        {'id': 'collect', 'visible': false},
         {'id': 'my', 'visible': true},
       ]);
 
       final decoded = decodeNavigationTabs(raw);
       expect(decoded, const [
         NavigationTabPreference(id: 'library', visible: true),
+        NavigationTabPreference(id: 'bili', visible: true),
         NavigationTabPreference(id: 'popular', visible: true),
-        NavigationTabPreference(id: 'timeline', visible: false),
-        NavigationTabPreference(id: 'collect', visible: true),
+        NavigationTabPreference(id: 'collect', visible: false),
         NavigationTabPreference(id: 'my', visible: true),
       ]);
       expect(isDefaultNavigationTabs(decoded), isFalse);
+    });
+
+    test('migrates legacy default-order preferences with timeline smoothly to bili first', () {
+      final legacyDefault = jsonEncode([
+        {'id': 'popular', 'visible': true},
+        {'id': 'timeline', 'visible': true},
+        {'id': 'collect', 'visible': true},
+        {'id': 'library', 'visible': true},
+        {'id': 'my', 'visible': true},
+      ]);
+      expect(decodeNavigationTabs(legacyDefault), defaultNavigationTabPreferences);
+
+      final legacyTimelineHidden = jsonEncode([
+        {'id': 'popular', 'visible': true},
+        {'id': 'timeline', 'visible': false},
+        {'id': 'collect', 'visible': true},
+        {'id': 'library', 'visible': true},
+        {'id': 'my', 'visible': true},
+      ]);
+      expect(
+        decodeNavigationTabs(legacyTimelineHidden),
+        defaultNavigationTabPreferences,
+      );
+
+      // 保留用户对其他标签的隐藏设置（例如隐藏了追番）
+      final legacyWithHiddenCollect = jsonEncode([
+        {'id': 'popular', 'visible': true},
+        {'id': 'timeline', 'visible': false},
+        {'id': 'collect', 'visible': false},
+        {'id': 'library', 'visible': true},
+        {'id': 'my', 'visible': true},
+      ]);
+      expect(decodeNavigationTabs(legacyWithHiddenCollect), const [
+        NavigationTabPreference(id: 'bili', visible: true),
+        NavigationTabPreference(id: 'popular', visible: true),
+        NavigationTabPreference(id: 'collect', visible: false),
+        NavigationTabPreference(id: 'library', visible: true),
+        NavigationTabPreference(id: 'my', visible: true),
+      ]);
+    });
+
+    test('preserves legacy custom order while dropping timeline and appending bili', () {
+      final legacyCustom = jsonEncode([
+        {'id': 'library', 'visible': true},
+        {'id': 'popular', 'visible': true},
+        {'id': 'timeline', 'visible': false},
+        {'id': 'collect', 'visible': true},
+        {'id': 'my', 'visible': true},
+      ]);
+      expect(decodeNavigationTabs(legacyCustom), const [
+        NavigationTabPreference(id: 'library', visible: true),
+        NavigationTabPreference(id: 'popular', visible: true),
+        NavigationTabPreference(id: 'collect', visible: true),
+        NavigationTabPreference(id: 'my', visible: true),
+        NavigationTabPreference(id: 'bili', visible: true),
+      ]);
     });
 
     test('ignores unknown and duplicate IDs and appends missing defaults as visible', () {
@@ -191,15 +250,15 @@ void main() {
         NavigationTabPreference(id: 'library', visible: true),
         NavigationTabPreference(id: 'popular', visible: false),
         NavigationTabPreference(id: 'my', visible: true),
-        NavigationTabPreference(id: 'timeline', visible: true),
+        NavigationTabPreference(id: 'bili', visible: true),
         NavigationTabPreference(id: 'collect', visible: true),
       ]);
     });
 
     test('sanitizes hiding the non-hideable my tab back to visible', () {
       final raw = jsonEncode([
+        {'id': 'bili', 'visible': true},
         {'id': 'popular', 'visible': true},
-        {'id': 'timeline', 'visible': true},
         {'id': 'collect', 'visible': true},
         {'id': 'library', 'visible': true},
         {'id': 'my', 'visible': false},
@@ -215,7 +274,7 @@ void main() {
       final allHidden = jsonEncode([
         {'id': 'library', 'visible': false},
         {'id': 'collect', 'visible': false},
-        {'id': 'timeline', 'visible': false},
+        {'id': 'bili', 'visible': false},
         {'id': 'popular', 'visible': false},
         {'id': 'my', 'visible': false},
       ]);
@@ -228,7 +287,7 @@ void main() {
       );
       expect(
         decodedAllHidden.map((pref) => pref.id).toList(),
-        ['library', 'collect', 'timeline', 'popular', 'my'],
+        ['library', 'collect', 'bili', 'popular', 'my'],
       );
       expect(
         decodedAllHidden.firstWhere((pref) => pref.id == 'my').visible,
@@ -236,8 +295,8 @@ void main() {
       );
 
       final twoVisible = jsonEncode([
+        {'id': 'bili', 'visible': false},
         {'id': 'popular', 'visible': false},
-        {'id': 'timeline', 'visible': false},
         {'id': 'collect', 'visible': false},
         {'id': 'library', 'visible': true},
         {'id': 'my', 'visible': true},
@@ -249,7 +308,7 @@ void main() {
         minVisibleNavigationTabs,
       );
       expect(
-        decodedTwoVisible.firstWhere((pref) => pref.id == 'popular').visible,
+        decodedTwoVisible.firstWhere((pref) => pref.id == 'bili').visible,
         isTrue,
       );
       expect(
@@ -273,7 +332,7 @@ void main() {
       const custom = <NavigationTabPreference>[
         NavigationTabPreference(id: 'collect', visible: true),
         NavigationTabPreference(id: 'library', visible: true),
-        NavigationTabPreference(id: 'timeline', visible: false),
+        NavigationTabPreference(id: 'bili', visible: false),
         NavigationTabPreference(id: 'popular', visible: true),
         NavigationTabPreference(id: 'my', visible: true),
       ];
@@ -286,10 +345,10 @@ void main() {
   });
 
   group('resolveMenuRouteFromPreferences and startup route fallback', () {
-    test('omits hidden timeline tab and shifts subsequent tab indices accurately', () {
+    test('omits hidden tab and shifts subsequent tab indices accurately', () {
       const prefs = <NavigationTabPreference>[
-        NavigationTabPreference(id: 'popular', visible: true),
-        NavigationTabPreference(id: 'timeline', visible: false),
+        NavigationTabPreference(id: 'bili', visible: true),
+        NavigationTabPreference(id: 'popular', visible: false),
         NavigationTabPreference(id: 'collect', visible: true),
         NavigationTabPreference(id: 'library', visible: true),
         NavigationTabPreference(id: 'my', visible: true),
@@ -299,24 +358,25 @@ void main() {
       expect(activeMenu.menuList.length, 4);
       expect(
         activeMenu.menuList.map((item) => item.id).toList(),
-        ['popular', 'collect', 'library', 'my'],
+        ['bili', 'collect', 'library', 'my'],
       );
-      expect(activeMenu.indexForPath('/tab/popular/'), 0);
+      expect(activeMenu.indexForPath('/tab/bili/'), 0);
       expect(activeMenu.indexForPath('/tab/collect/'), 1);
       expect(activeMenu.indexForPath('/tab/library/'), 2);
       expect(activeMenu.exactIndexForPath('/tab/library/'), 2);
       expect(activeMenu.indexForPath('/library'), 2);
       expect(activeMenu.indexForPath('/tab/my/'), 3);
+      expect(activeMenu.exactIndexForPath('/tab/popular/'), isNull);
+      expect(activeMenu.indexForPath('/tab/popular/'), 0);
       expect(activeMenu.exactIndexForPath('/tab/timeline/'), isNull);
-      expect(activeMenu.indexForPath('/tab/timeline/'), 0);
       expect(activeMenu.pathForIndex(2), '/library');
       expect(activeMenu.fullPathForIndex(2), '/tab/library/');
     });
 
-    test('resolveStartupRouteForMenu falls back to first visible tab when configured tab is hidden', () {
+    test('resolveStartupRouteForMenu falls back to first visible tab when configured tab is hidden or removed', () {
       final activeMenu = resolveMenuRouteFromPreferences(const [
-        NavigationTabPreference(id: 'popular', visible: true),
-        NavigationTabPreference(id: 'timeline', visible: false),
+        NavigationTabPreference(id: 'bili', visible: true),
+        NavigationTabPreference(id: 'popular', visible: false),
         NavigationTabPreference(id: 'collect', visible: true),
         NavigationTabPreference(id: 'library', visible: true),
         NavigationTabPreference(id: 'my', visible: true),
@@ -324,7 +384,11 @@ void main() {
 
       expect(
         resolveStartupRouteForMenu('/tab/timeline/', activeMenu),
-        '/tab/popular/',
+        '/tab/bili/',
+      );
+      expect(
+        resolveStartupRouteForMenu('/tab/popular/', activeMenu),
+        '/tab/bili/',
       );
       expect(
         resolveStartupRouteForMenu('/tab/library/', activeMenu),
@@ -335,14 +399,18 @@ void main() {
         '/tab/library/',
       );
       expect(
+        resolveStartupRouteForMenu('/bili', activeMenu),
+        '/tab/bili/',
+      );
+      expect(
         resolveStartupRouteForMenu('/tab/unknown/', activeMenu),
-        '/tab/popular/',
+        '/tab/bili/',
       );
 
       final reorderedMenu = resolveMenuRouteFromPreferences(const [
         NavigationTabPreference(id: 'library', visible: true),
-        NavigationTabPreference(id: 'popular', visible: true),
-        NavigationTabPreference(id: 'timeline', visible: false),
+        NavigationTabPreference(id: 'bili', visible: true),
+        NavigationTabPreference(id: 'popular', visible: false),
         NavigationTabPreference(id: 'collect', visible: true),
         NavigationTabPreference(id: 'my', visible: true),
       ]);

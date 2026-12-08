@@ -33,8 +33,8 @@ class _InterfaceSettingsPageState extends State<InterfaceSettingsPage> {
       .clamp(0, _exitBehaviorTitles.length - 1);
 
   static const Map<String, String> defaultPageMap = {
+    '/tab/bili/': 'B 站',
     '/tab/popular/': '推荐',
-    '/tab/timeline/': '时间表',
     '/tab/collect/': '追番',
     '/tab/library/': '媒体库',
     '/tab/my/': '我的',
@@ -88,7 +88,7 @@ class _InterfaceSettingsPageState extends State<InterfaceSettingsPage> {
       description: const Text('设置应用开启时的默认页面'),
       value: defaultPage,
       options: defaultPageMap,
-      fallbackLabel: '推荐',
+      fallbackLabel: 'B 站',
       onChanged: updateDefaultPage,
     );
     final navigationTile = SettingsTile(

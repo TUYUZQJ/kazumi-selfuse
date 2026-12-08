@@ -77,6 +77,9 @@ class JellyfinService extends ChangeNotifier {
   static const String _libraryItemFields =
       'Path,ProductionYear,Overview,UserData,CommunityRating,MediaSources';
 
+  static const String _resumeItemFields =
+      'Path,ProductionYear,Overview,UserData,CommunityRating,MediaSources,PrimaryImageAspectRatio';
+
   static const String _episodeFields =
       'Path,Overview,MediaSources,MediaStreams,UserData,RunTimeTicks';
 
@@ -958,6 +961,45 @@ class JellyfinService extends ChangeNotifier {
     }, allowFailover: !probeServer);
   }
 
+  /// 拉取服务端「继续观看」列表（`GET /Users/{userId}/Items/Resume`），
+  /// 严格保持服务端按最近播放倒序返回的多剧集/电影条目顺序，不在客户端按剧集强行折叠。
+  Future<List<JellyfinMediaItem>> fetchResumeItems({
+    int limit = 20,
+    bool probeServer = false,
+  }) async {
+    if (probeServer) {
+      await probeAndSelectServer(preferCached: true, waitForAll: false);
+    }
+
+    return _withAutoReauth((config) async {
+      final baseUrl = _requireBaseUrl(config);
+      final headers = buildAuthHeaders(token: config.accessToken);
+
+      return _withDio(baseUrl, (dio) async {
+        final payload = await _requestJsonMap(
+          () => dio.get<dynamic>(
+            '/Users/${config.userId}/Items/Resume',
+            queryParameters: <String, dynamic>{
+              'Limit': limit,
+              'Recursive': true,
+              'MediaTypes': 'Video',
+              'Fields': _resumeItemFields,
+              'ImageTypeLimit': 1,
+              'EnableImageTypes': 'Primary,Backdrop,Thumb',
+              'EnableTotalRecordCount': false,
+            },
+            options: Options(headers: headers),
+          ),
+          endpoint: '/Users/{userId}/Items/Resume',
+        );
+        return _parseItemsList(
+          payload['Items'] ?? payload['items'],
+          JellyfinMediaItem.fromJson,
+        );
+      });
+    }, allowFailover: !probeServer);
+  }
+
   Future<List<JellyfinMediaItem>> fetchSeriesEpisodes(String seriesId) {
     return _withAutoReauth((config) async {
       final baseUrl = _requireBaseUrl(config);
@@ -999,17 +1041,30 @@ class JellyfinService extends ChangeNotifier {
     JellyfinConfig? config,
     String? baseUrl,
   }) {
-    if (!item.hasPrimaryImage) {
-      return null;
+    if (item.hasPrimaryImage) {
+      return buildItemPrimaryImageUrlById(
+        item.id,
+        item.primaryImageTag,
+        maxHeight: maxHeight,
+        maxWidth: maxWidth,
+        config: config,
+        baseUrl: baseUrl,
+      );
     }
-    return buildItemPrimaryImageUrlById(
-      item.id,
-      item.primaryImageTag,
-      maxHeight: maxHeight,
-      maxWidth: maxWidth,
-      config: config,
-      baseUrl: baseUrl,
-    );
+    if (item.isEpisode &&
+        item.seriesId != null &&
+        item.seriesId!.trim().isNotEmpty &&
+        item.hasSeriesPrimaryImage) {
+      return buildItemPrimaryImageUrlById(
+        item.seriesId!,
+        item.seriesPrimaryImageTag,
+        maxHeight: maxHeight,
+        maxWidth: maxWidth,
+        config: config,
+        baseUrl: baseUrl,
+      );
+    }
+    return null;
   }
 
   String? buildItemPrimaryImageUrlById(

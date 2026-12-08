@@ -39,6 +39,7 @@ class _JellyfinSeriesPageState extends State<JellyfinSeriesPage> {
   bool _loading = false;
   NetworkFailure? _failure;
   List<JellyfinMediaItem> _episodes = const <JellyfinMediaItem>[];
+  List<JellyfinMediaItem> _resumeItems = const <JellyfinMediaItem>[];
   List<_SeasonGroup> _seasonGroups = const <_SeasonGroup>[];
   int? _selectedSeasonKey;
   bool _overviewExpanded = false;
@@ -70,6 +71,7 @@ class _JellyfinSeriesPageState extends State<JellyfinSeriesPage> {
       _selectedSeasonKey = null;
       _overviewExpanded = false;
       _episodes = const <JellyfinMediaItem>[];
+      _resumeItems = const <JellyfinMediaItem>[];
       _seasonGroups = const <_SeasonGroup>[];
       unawaited(_loadEpisodes(force: true));
     }
@@ -114,13 +116,18 @@ class _JellyfinSeriesPageState extends State<JellyfinSeriesPage> {
     }
 
     try {
-      final episodes = await widget.jellyfinService.fetchSeriesEpisodes(
+      final episodesFuture = widget.jellyfinService.fetchSeriesEpisodes(
         widget.series.id,
       );
+      final resumeFuture = widget.jellyfinService
+          .fetchResumeItems(limit: 20, probeServer: false)
+          .catchError((_) => const <JellyfinMediaItem>[]);
+      final episodes = await episodesFuture;
+      final resumeItems = await resumeFuture;
       if (!mounted || generation != _fetchGeneration) return;
 
       final groups = _groupEpisodesBySeason(episodes);
-      final target = _pickTargetEpisode(episodes);
+      final target = _pickTargetEpisode(episodes, resumeItems: resumeItems);
       final currentStillExists =
           _selectedSeasonKey != null &&
           groups.any((group) => group.seasonKey == _selectedSeasonKey);
@@ -132,6 +139,7 @@ class _JellyfinSeriesPageState extends State<JellyfinSeriesPage> {
 
       setState(() {
         _episodes = episodes;
+        _resumeItems = resumeItems;
         _seasonGroups = groups;
         _selectedSeasonKey = nextSeasonKey;
         _failure = null;
@@ -201,21 +209,14 @@ class _JellyfinSeriesPageState extends State<JellyfinSeriesPage> {
     return List<_SeasonGroup>.unmodifiable(groups);
   }
 
-  JellyfinMediaItem? _pickTargetEpisode(List<JellyfinMediaItem> episodes) {
-    if (episodes.isEmpty) {
-      return null;
-    }
-    for (final episode in episodes) {
-      if (episode.playbackPositionTicks > 0 && !episode.played) {
-        return episode;
-      }
-    }
-    for (final episode in episodes) {
-      if (!episode.played) {
-        return episode;
-      }
-    }
-    return episodes.first;
+  JellyfinMediaItem? _pickTargetEpisode(
+    List<JellyfinMediaItem> episodes, {
+    List<JellyfinMediaItem>? resumeItems,
+  }) {
+    return pickJellyfinSeriesTargetEpisode(
+      episodes,
+      resumeItems: resumeItems ?? _resumeItems,
+    );
   }
 
   Future<void> _playEpisode(JellyfinMediaItem episode) async {
@@ -502,8 +503,7 @@ class _JellyfinSeriesPageState extends State<JellyfinSeriesPage> {
 
     String? ctaLabel;
     if (targetEpisode != null) {
-      final isInProgress =
-          targetEpisode.playbackPositionTicks > 0 && !targetEpisode.played;
+      final isInProgress = targetEpisode.playbackPositionTicks > 0;
       final code = targetEpisode.episodeCode;
       if (isInProgress) {
         ctaLabel = code.isNotEmpty ? '继续观看 $code' : '继续观看';
@@ -894,8 +894,7 @@ class _JellyfinSeriesPageState extends State<JellyfinSeriesPage> {
                               ],
                             ),
                           ),
-                        if (episode.playbackPositionTicks > 0 &&
-                            !episode.played)
+                        if (episode.playbackPositionTicks > 0)
                           Text(
                             '看到 ${durationToString(episode.resumePosition)}',
                             style: theme.textTheme.labelMedium?.copyWith(

@@ -1,0 +1,1488 @@
+// B 站视频播放器（支持 DASH 音视频分离播放、清晰度切换与降级提示、复用 PlayerDanmakuController 渲染弹幕）。
+//
+// DASH 音视频双轨接入与交互参考 guozhigq/pilipala（GPL-3.0）及 Kazumi 现有播放器。
+
+import 'dart:async';
+
+import 'package:canvas_danmaku/canvas_danmaku.dart' as canvas;
+import 'package:dio/dio.dart';
+import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
+import 'package:flutter_mobx/flutter_mobx.dart';
+import 'package:flutter_modular/flutter_modular.dart';
+import 'package:kazumi/bean/card/network_img_layer.dart';
+import 'package:kazumi/bean/dialog/dialog_helper.dart';
+import 'package:kazumi/modules/danmaku/danmaku_module.dart';
+import 'package:kazumi/pages/bili/bili_playback_adapter.dart';
+import 'package:kazumi/pages/bili/bili_widgets/bili_formatters.dart';
+import 'package:kazumi/pages/bili/bili_widgets/bili_quality_sheet.dart';
+import 'package:kazumi/pages/download/download_controller.dart';
+import 'package:kazumi/pages/player/controller/player_danmaku_controller.dart';
+import 'package:kazumi/services/bili/bili_auth.dart';
+import 'package:kazumi/services/bili/bili_client.dart';
+import 'package:kazumi/services/bili/bili_danmaku.dart';
+import 'package:kazumi/services/bili/bili_models.dart';
+import 'package:kazumi/services/bili/bili_video.dart';
+import 'package:kazumi/services/logging/logger.dart';
+import 'package:kazumi/services/storage/storage.dart';
+import 'package:kazumi/utils/async_serial_queue.dart';
+import 'package:kazumi/utils/constants.dart';
+
+export 'package:kazumi/pages/bili/bili_playback_adapter.dart';
+
+/// 独立 B 站播放页路由参数。
+class BiliPlayerRouteArgs {
+  const BiliPlayerRouteArgs({
+    this.bvid = '',
+    this.aid = 0,
+    required this.cid,
+    this.epId,
+    this.title = '',
+    this.cover = '',
+    this.initialPosition = Duration.zero,
+    this.initialQn,
+    this.isBangumi = false,
+  });
+
+  final String bvid;
+  final int aid;
+  final int cid;
+  final int? epId;
+  final String title;
+  final String cover;
+  final Duration initialPosition;
+  final int? initialQn;
+  final bool isBangumi;
+}
+
+/// 独立全屏播放页（通过 `/bili/player` 打开或从详情页切换全屏）。
+class BiliPlayerPage extends StatefulWidget {
+  const BiliPlayerPage({
+    super.key,
+    required this.args,
+    this.authService,
+    this.videoService,
+    this.danmakuService,
+    this.danmakuController,
+    this.backendFactory,
+    this.onOpenLogin,
+  });
+
+  final BiliPlayerRouteArgs args;
+  final BiliAuthService? authService;
+  final BiliVideoService? videoService;
+  final BiliDanmakuService? danmakuService;
+  final PlayerDanmakuController? danmakuController;
+  final BiliMediaPlayerBackend Function()? backendFactory;
+  final VoidCallback? onOpenLogin;
+
+  @override
+  State<BiliPlayerPage> createState() => _BiliPlayerPageState();
+}
+
+class _BiliPlayerPageState extends State<BiliPlayerPage> {
+  final GlobalKey<BiliPlayerViewState> _playerViewKey =
+      GlobalKey<BiliPlayerViewState>();
+  Duration _latestPosition = Duration.zero;
+  int? _latestQn;
+
+  @override
+  void initState() {
+    super.initState();
+    _latestPosition = widget.args.initialPosition;
+    _latestQn = widget.args.initialQn;
+  }
+
+  void _popWithProgress() {
+    unawaited(
+      SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge),
+    );
+    if (Navigator.of(context).canPop()) {
+      final viewState = _playerViewKey.currentState;
+      Navigator.of(context).pop(<String, dynamic>{
+        'position': viewState?.currentPosition ?? _latestPosition,
+        'qn': viewState?.currentQn ?? _latestQn,
+        'playing': viewState?.isPlaying ?? true,
+        'rate': viewState?.currentRate,
+      });
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return PopScope(
+      canPop: false,
+      onPopInvokedWithResult: (didPop, result) {
+        if (!didPop) {
+          _popWithProgress();
+        }
+      },
+      child: Scaffold(
+        backgroundColor: Colors.black,
+        body: SafeArea(
+          child: BiliPlayerView(
+            key: _playerViewKey,
+            bvid: widget.args.bvid,
+            aid: widget.args.aid,
+            cid: widget.args.cid,
+            epId: widget.args.epId,
+            isBangumi: widget.args.isBangumi,
+            title: widget.args.title,
+            cover: widget.args.cover,
+            initialPosition: widget.args.initialPosition,
+            initialQn: widget.args.initialQn,
+            isFullscreen: true,
+            authService: widget.authService,
+            videoService: widget.videoService,
+            danmakuService: widget.danmakuService,
+            danmakuController: widget.danmakuController,
+            backendFactory: widget.backendFactory,
+            onBack: _popWithProgress,
+            onToggleFullscreen: _popWithProgress,
+            onOpenLogin: widget.onOpenLogin,
+            onPositionChanged: (pos) => _latestPosition = pos,
+            onQualityChanged: (qn) => _latestQn = qn,
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+/// 可嵌入详情页顶部、也可全屏承载的 B 站视频播放器组件。
+///
+/// 弹幕渲染严格复用项目现有的 [PlayerDanmakuController] 与 `canvas_danmaku` 的 [canvas.DanmakuScreen]。
+class BiliPlayerView extends StatefulWidget {
+  const BiliPlayerView({
+    super.key,
+    this.bvid = '',
+    this.aid = 0,
+    required this.cid,
+    this.epId,
+    this.isBangumi = false,
+    this.title = '',
+    this.cover = '',
+    this.initialPosition = Duration.zero,
+    this.initialQn,
+    this.isFullscreen = false,
+    this.autoPlay = true,
+    this.useDanmakuOverride,
+    this.authService,
+    this.videoService,
+    this.danmakuService,
+    this.danmakuController,
+    this.backendFactory,
+    this.onBack,
+    this.onToggleFullscreen,
+    this.onOpenLogin,
+    this.onPositionChanged,
+    this.onQualityChanged,
+  });
+
+  final String bvid;
+  final int aid;
+  final int cid;
+  final int? epId;
+  final bool isBangumi;
+  final String title;
+  final String cover;
+  final Duration initialPosition;
+  final int? initialQn;
+  final bool isFullscreen;
+  final bool autoPlay;
+  final bool? useDanmakuOverride;
+  final BiliAuthService? authService;
+  final BiliVideoService? videoService;
+  final BiliDanmakuService? danmakuService;
+  final PlayerDanmakuController? danmakuController;
+  final BiliMediaPlayerBackend Function()? backendFactory;
+  final VoidCallback? onBack;
+  final VoidCallback? onToggleFullscreen;
+  final VoidCallback? onOpenLogin;
+  final ValueChanged<Duration>? onPositionChanged;
+  final ValueChanged<int>? onQualityChanged;
+
+  @override
+  State<BiliPlayerView> createState() => BiliPlayerViewState();
+}
+
+class BiliPlayerViewState extends State<BiliPlayerView> {
+  static const List<double> _speedPresets = <double>[
+    0.5,
+    0.75,
+    1.0,
+    1.25,
+    1.5,
+    2.0,
+  ];
+
+  late final BiliAuthService _authService;
+  late final BiliVideoService _videoService;
+  late final BiliDanmakuService _danmakuService;
+  late final PlayerDanmakuController _danmakuController;
+  late final BiliMediaPlayerBackend _backend;
+
+  bool _ownsAuthService = false;
+  final List<StreamSubscription<dynamic>> _subs =
+      <StreamSubscription<dynamic>>[];
+  StreamSubscription<void>? _biliSettingsSub;
+
+  CancelToken? _playUrlCancelToken;
+  CancelToken? _danmakuCancelToken;
+  Timer? _hideControlsTimer;
+  Timer? _failoverCooldownTimer;
+  bool _inFailoverCooldown = false;
+
+  BiliPlayUrlResult? _playUrlResult;
+  BiliResolvedPlaybackSource? _resolvedSource;
+  BiliPlaybackDiagnostic? _diagnostic;
+
+  bool _loadingStream = true;
+  bool _playing = false;
+  bool _buffering = false;
+  bool _showControls = true;
+  bool _draggingSlider = false;
+  bool _degradeBannerDismissed = false;
+  late bool _biliDanmakuEnabled;
+  double _dragSliderSeconds = 0;
+
+  Duration _position = Duration.zero;
+  Duration _duration = Duration.zero;
+  Duration _buffer = Duration.zero;
+  double _rate = 1.0;
+  int? _selectedQn;
+  int _lastEmittedDanmakuSecond = -1;
+  int _loadGeneration = 0;
+  final AsyncSerialQueue _openQueue = AsyncSerialQueue();
+  bool _openingMedia = false;
+  Duration? _pendingStartPosition;
+  int _lastHandledErrorGeneration = -1;
+  bool _lastAuthLoggedIn = false;
+  bool _lastAuthVip = false;
+  int _lastKnownMaxQualityCap = 0;
+
+  Duration get currentPosition => _pendingStartPosition ?? _position;
+  int? get currentQn => _resolvedSource?.effectiveQn ?? _selectedQn;
+  bool get isPlaying => _playing;
+  double get currentRate => _rate;
+  PlayerDanmakuController get danmakuController => _danmakuController;
+
+  static T? _tryInject<T extends Object>() {
+    try {
+      return inject<T>();
+    } catch (_) {
+      return null;
+    }
+  }
+
+  @override
+  void initState() {
+    super.initState();
+    final injectedAuth = widget.authService ?? _tryInject<BiliAuthService>();
+    if (injectedAuth != null) {
+      _authService = injectedAuth;
+    } else {
+      _authService = BiliAuthService();
+      _ownsAuthService = true;
+    }
+    _videoService = widget.videoService ??
+        _tryInject<BiliVideoService>() ??
+        BiliVideoService(_authService.client, authService: _authService);
+    _danmakuService = widget.danmakuService ??
+        _tryInject<BiliDanmakuService>() ??
+        BiliDanmakuService(_authService.client);
+    _danmakuController = widget.danmakuController ??
+        PlayerDanmakuController(
+          isLocalPlayback: () => false,
+          downloadController: _tryInject<DownloadController>(),
+        );
+    _backend = (widget.backendFactory ?? MediaKitBiliPlayerBackend.new)();
+
+    _selectedQn = widget.initialQn;
+    _position = widget.initialPosition;
+    if (widget.initialPosition > Duration.zero) {
+      _pendingStartPosition = widget.initialPosition;
+    }
+    _lastAuthLoggedIn = _authService.isLoggedIn;
+    _lastAuthVip = _authService.isVip;
+    _lastKnownMaxQualityCap =
+        GStorage.tryGetSetting<int>(SettingsKeys.biliMaxQuality);
+    _biliDanmakuEnabled = widget.useDanmakuOverride ??
+        GStorage.tryGetSetting<bool>(SettingsKeys.biliUseDanmaku);
+    if (!_biliDanmakuEnabled) {
+      _danmakuController.setDanmakuEnabled(false);
+    }
+    _authService.addListener(_onAuthChanged);
+    _biliSettingsSub = GStorage.tryWatchSettings(const [
+      SettingsKeys.biliMaxQuality,
+      SettingsKeys.biliUseDanmaku,
+    ]).listen((_) => _onBiliSettingsChanged());
+
+    _subs
+      ..add(_backend.positionStream.listen(_onPositionUpdate))
+      ..add(
+        _backend.durationStream.listen((value) {
+          if (!mounted) return;
+          setState(() => _duration = value);
+        }),
+      )
+      ..add(
+        _backend.bufferStream.listen((value) {
+          if (!mounted) return;
+          setState(() => _buffer = value);
+        }),
+      )
+      ..add(
+        _backend.playingStream.listen((value) {
+          if (!mounted) return;
+          setState(() => _playing = value);
+          if (_danmakuController.hasCanvasController) {
+            if (value) {
+              _danmakuController.canvasController.resume();
+            } else {
+              _danmakuController.canvasController.pause();
+            }
+          }
+          if (value) {
+            _scheduleAutoHideControls();
+          }
+        }),
+      )
+      ..add(
+        _backend.bufferingStream.listen((value) {
+          if (!mounted) return;
+          setState(() => _buffering = value);
+        }),
+      )
+      ..add(_backend.errorStream.listen(_onBackendError));
+
+    if (widget.cid > 0 || (widget.isBangumi && (widget.epId ?? 0) > 0)) {
+      unawaited(_loadVideoAndDanmaku(startAt: widget.initialPosition));
+    } else {
+      _loadingStream = false;
+    }
+  }
+
+  @override
+  void didUpdateWidget(covariant BiliPlayerView oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.useDanmakuOverride != widget.useDanmakuOverride) {
+      _applyBiliDanmakuSetting(
+        widget.useDanmakuOverride ??
+            GStorage.tryGetSetting<bool>(SettingsKeys.biliUseDanmaku),
+      );
+    }
+    final videoChanged = oldWidget.cid != widget.cid ||
+        oldWidget.bvid != widget.bvid ||
+        oldWidget.aid != widget.aid ||
+        oldWidget.epId != widget.epId ||
+        oldWidget.isBangumi != widget.isBangumi;
+    if (videoChanged &&
+        (widget.cid > 0 || (widget.isBangumi && (widget.epId ?? 0) > 0))) {
+      _degradeBannerDismissed = false;
+      _resolvedSource = null;
+      _playUrlResult = null;
+      _position = Duration.zero;
+      _duration = Duration.zero;
+      _pendingStartPosition = null;
+      unawaited(_loadVideoAndDanmaku(startAt: Duration.zero));
+    }
+  }
+
+  @override
+  void dispose() {
+    _loadGeneration++;
+    _hideControlsTimer?.cancel();
+    _failoverCooldownTimer?.cancel();
+    _failoverCooldownTimer = null;
+    _biliSettingsSub?.cancel();
+    _biliSettingsSub = null;
+    _authService.removeListener(_onAuthChanged);
+    _cancelInFlight();
+    for (final sub in _subs) {
+      unawaited(sub.cancel());
+    }
+    _subs.clear();
+    _danmakuController.detachCanvasController();
+    unawaited(_backend.dispose());
+    if (_ownsAuthService) {
+      _authService.dispose();
+    }
+    super.dispose();
+  }
+
+  /// 供外部容器（如切换全屏页前）主动暂停播放。
+  Future<void> pausePlayback() async {
+    await _backend.pause();
+  }
+
+  /// 从全屏页返回后同步进度、倍速、播放状态并按需切换清晰度。
+  Future<void> syncFromFullscreen({
+    Duration? position,
+    int? qn,
+    bool? playing,
+    double? rate,
+  }) async {
+    if (rate != null && (rate - _rate).abs() > 0.01) {
+      if (mounted) {
+        setState(() => _rate = rate);
+      } else {
+        _rate = rate;
+      }
+      await _backend.setRate(rate);
+      if (_biliDanmakuEnabled && _danmakuController.hasCanvasController) {
+        _danmakuController.updateDanmakuSpeed(rate);
+      }
+    }
+    if (qn != null && qn != currentQn) {
+      await _loadPlayUrl(
+        preferredQn: qn,
+        startAt: position ?? currentPosition,
+      );
+      if (playing == false) {
+        await _backend.pause();
+      }
+      return;
+    }
+    if (position != null &&
+        (position - currentPosition).abs() > const Duration(seconds: 1)) {
+      await _seekTo(position);
+    }
+    if (playing ?? true) {
+      await _backend.play();
+    }
+  }
+
+  void _onAuthChanged() {
+    if (!mounted) return;
+    final nextLoggedIn = _authService.isLoggedIn;
+    final nextVip = _authService.isVip;
+    final authUpgradedOrChanged =
+        nextLoggedIn != _lastAuthLoggedIn || nextVip != _lastAuthVip;
+    _lastAuthLoggedIn = nextLoggedIn;
+    _lastAuthVip = nextVip;
+    setState(() {});
+    if (authUpgradedOrChanged &&
+        (widget.cid > 0 || (widget.isBangumi && (widget.epId ?? 0) > 0))) {
+      _degradeBannerDismissed = false;
+      if (nextLoggedIn) {
+        _selectedQn = null;
+      }
+      unawaited(
+        _loadPlayUrl(preferredQn: _selectedQn, startAt: currentPosition),
+      );
+    }
+  }
+
+  void _onBiliSettingsChanged() {
+    if (!mounted) return;
+    if (widget.useDanmakuOverride == null) {
+      final nextDanmaku =
+          GStorage.tryGetSetting<bool>(SettingsKeys.biliUseDanmaku);
+      _applyBiliDanmakuSetting(nextDanmaku);
+    }
+    final maxQualityCap =
+        GStorage.tryGetSetting<int>(SettingsKeys.biliMaxQuality);
+    if (maxQualityCap != _lastKnownMaxQualityCap) {
+      _lastKnownMaxQualityCap = maxQualityCap;
+      final activeQn = currentQn;
+      if (maxQualityCap > 0 && activeQn != null && activeQn > maxQualityCap) {
+        _selectedQn = maxQualityCap;
+        unawaited(
+          _loadPlayUrl(preferredQn: maxQualityCap, startAt: currentPosition),
+        );
+      } else if (maxQualityCap == 0 ||
+          (activeQn != null && maxQualityCap > activeQn)) {
+        // 上限调高或恢复自动后，允许后续选集不再被钉在旧上限。
+        _selectedQn = null;
+      }
+    }
+  }
+
+  void _applyBiliDanmakuSetting(bool enabled) {
+    if (enabled == _biliDanmakuEnabled) return;
+    if (!enabled) {
+      if (_danmakuCancelToken != null && !_danmakuCancelToken!.isCancelled) {
+        _danmakuCancelToken!.cancel('danmaku_disabled');
+      }
+      _danmakuController.clearAndInvalidateScheduledDanmakus();
+      _danmakuController.detachCanvasController();
+      _danmakuController.setDanmakuEnabled(false);
+      _lastEmittedDanmakuSecond = -1;
+      if (mounted) {
+        setState(() => _biliDanmakuEnabled = false);
+      }
+    } else {
+      if (mounted) {
+        setState(() => _biliDanmakuEnabled = true);
+      }
+      if (widget.cid > 0) {
+        unawaited(_loadDanmaku());
+      }
+    }
+  }
+
+  void _cancelInFlight() {
+    if (_playUrlCancelToken != null && !_playUrlCancelToken!.isCancelled) {
+      _playUrlCancelToken!.cancel('cancelled');
+    }
+    if (_danmakuCancelToken != null && !_danmakuCancelToken!.isCancelled) {
+      _danmakuCancelToken!.cancel('cancelled');
+    }
+  }
+
+  Future<void> _loadVideoAndDanmaku({Duration startAt = Duration.zero}) async {
+    unawaited(_loadDanmaku());
+    await _loadPlayUrl(preferredQn: _selectedQn, startAt: startAt);
+  }
+
+  Future<void> _loadPlayUrl({
+    int? preferredQn,
+    Duration startAt = Duration.zero,
+  }) async {
+    final generation = ++_loadGeneration;
+    if (_playUrlCancelToken != null && !_playUrlCancelToken!.isCancelled) {
+      _playUrlCancelToken!.cancel('superseded');
+    }
+    final token = CancelToken();
+    _playUrlCancelToken = token;
+
+    final isLoggedIn = _authService.isLoggedIn;
+    final isVip = _authService.isVip;
+    final maxQualitySetting =
+        GStorage.tryGetSetting<int>(SettingsKeys.biliMaxQuality);
+    var requestedQn = preferredQn ??
+        (maxQualitySetting > 0 ? maxQualitySetting : null);
+    // 严格遵守清晰度上限：例如设置 720P(64) 时，绝不向接口请求 1080P(80)。
+    if (maxQualitySetting > 0 &&
+        requestedQn != null &&
+        requestedQn > maxQualitySetting) {
+      requestedQn = maxQualitySetting;
+    }
+
+    setState(() {
+      _loadingStream = true;
+      _diagnostic = null;
+    });
+
+    try {
+      final result = widget.isBangumi
+          ? await _videoService.fetchBangumiPlayUrl(
+              epId: widget.epId,
+              cid: widget.cid > 0 ? widget.cid : null,
+              aid: widget.aid > 0 ? widget.aid : null,
+              preferredQn: requestedQn,
+              maxQualityCap: maxQualitySetting,
+              cancelToken: token,
+            )
+          : await _videoService.fetchPlayUrl(
+              bvid: widget.bvid.isNotEmpty ? widget.bvid : null,
+              aid: widget.aid > 0 ? widget.aid : null,
+              cid: widget.cid,
+              preferredQn: requestedQn,
+              maxQualityCap: maxQualitySetting,
+              cancelToken: token,
+            );
+
+      if (!mounted || token.isCancelled || generation != _loadGeneration) {
+        return;
+      }
+
+      final resolved = BiliPlaybackResolver.resolve(
+        result,
+        isLoggedIn: isLoggedIn,
+        isVip: isVip,
+        preferredQn: requestedQn,
+        maxQualitySetting: maxQualitySetting,
+      );
+
+      setState(() {
+        _playUrlResult = result;
+        _resolvedSource = resolved;
+        _selectedQn = resolved.effectiveQn;
+        _diagnostic = null;
+      });
+      widget.onQualityChanged?.call(resolved.effectiveQn);
+
+      await _openResolvedSource(
+        resolved,
+        startAt: startAt,
+        generation: generation,
+      );
+    } catch (e) {
+      if (!mounted || token.isCancelled || generation != _loadGeneration) {
+        return;
+      }
+      _openingMedia = false;
+      final diagnostic = BiliPlaybackDiagnostic.classify(
+        e,
+        isLoggedIn: isLoggedIn,
+        isVip: isVip,
+        extraSecrets: _authService.client.currentCredentials.secretValues,
+      );
+      setState(() {
+        _loadingStream = false;
+        _diagnostic = diagnostic;
+      });
+    }
+  }
+
+  Future<void> _openResolvedSource(
+    BiliResolvedPlaybackSource source, {
+    Duration startAt = Duration.zero,
+    required int generation,
+  }) {
+    if (!mounted || generation != _loadGeneration) {
+      return Future<void>.value();
+    }
+    return _openQueue.run(() async {
+      // 原生 open 前再次校验代次，确保快速切分P/画质/CDN 时旧流直接跳过，不覆盖新流。
+      if (!mounted || generation != _loadGeneration) {
+        return;
+      }
+      _openingMedia = true;
+      _pendingStartPosition = startAt > Duration.zero ? startAt : null;
+      try {
+        await _backend.openMedia(
+          source.toOpenRequest(
+            start: startAt,
+            autoPlay: widget.autoPlay,
+          ),
+        );
+        if (!mounted || generation != _loadGeneration) {
+          _openingMedia = false;
+          // 若原生 open 耗时期间已被更新的切流请求取代，立即停掉旧流避免音频残留。
+          if (mounted) {
+            try {
+              await _backend.stop();
+            } catch (_) {}
+          }
+          return;
+        }
+        _openingMedia = false;
+        setState(() {
+          _loadingStream = false;
+          _diagnostic = null;
+        });
+        _scheduleAutoHideControls();
+      } catch (e) {
+        if (!mounted || generation != _loadGeneration) {
+          _openingMedia = false;
+          return;
+        }
+        _openingMedia = false;
+        final diagnostic = BiliPlaybackDiagnostic.classify(
+          e,
+          isLoggedIn: _authService.isLoggedIn,
+          isVip: _authService.isVip,
+          extraSecrets: _authService.client.currentCredentials.secretValues,
+        );
+        setState(() {
+          _loadingStream = false;
+          _diagnostic = diagnostic;
+        });
+      }
+    });
+  }
+
+  void _onBackendError(String rawError) {
+    if (!mounted) return;
+    // openMedia 进行中或同一次 403 故障引发的短时错误风暴只处理一次，避免瞬间打穿全部备用线路。
+    if (_openingMedia ||
+        _inFailoverCooldown ||
+        _lastHandledErrorGeneration == _loadGeneration) {
+      return;
+    }
+    final current = _resolvedSource;
+    final diagnostic = BiliPlaybackDiagnostic.classify(
+      rawError,
+      isLoggedIn: _authService.isLoggedIn,
+      isVip: _authService.isVip,
+      extraSecrets: _authService.client.currentCredentials.secretValues,
+    );
+    // 遇到 403/线路不可用且存在备用节点时，自动切一次备用 CDN 线路。
+    if (current != null &&
+        current.hasNextBackupLine &&
+        (diagnostic.kind == BiliPlaybackErrorKind.http403 ||
+            diagnostic.kind == BiliPlaybackErrorKind.streamUnavailable)) {
+      final backup = current.nextBackupLine();
+      if (backup != null) {
+        _lastHandledErrorGeneration = _loadGeneration;
+        _inFailoverCooldown = true;
+        _failoverCooldownTimer?.cancel();
+        _failoverCooldownTimer = Timer(const Duration(milliseconds: 250), () {
+          _inFailoverCooldown = false;
+        });
+        final nextGeneration = ++_loadGeneration;
+        if (_playUrlCancelToken != null && !_playUrlCancelToken!.isCancelled) {
+          _playUrlCancelToken!.cancel('failover');
+        }
+        final resumeAt = currentPosition;
+        KazumiLogger().i('BiliPlayer: switching to backup CDN stream node');
+        setState(() {
+          _resolvedSource = backup;
+          _loadingStream = true;
+          _diagnostic = null;
+        });
+        unawaited(
+          _openResolvedSource(
+            backup,
+            startAt: resumeAt,
+            generation: nextGeneration,
+          ),
+        );
+        return;
+      }
+    }
+
+    _lastHandledErrorGeneration = _loadGeneration;
+    setState(() {
+      _loadingStream = false;
+      _diagnostic = diagnostic;
+    });
+  }
+
+  Future<void> _switchBackupLine() async {
+    final resumeAt = currentPosition;
+    final current = _resolvedSource;
+    if (current == null) {
+      await _loadPlayUrl(preferredQn: _selectedQn, startAt: resumeAt);
+      return;
+    }
+    final next = current.nextBackupLine();
+    if (next == null) {
+      // 无更多备用节点时重新拉取 playurl 刷新签名链接。
+      await _loadPlayUrl(preferredQn: _selectedQn, startAt: resumeAt);
+      return;
+    }
+    final nextGeneration = ++_loadGeneration;
+    if (_playUrlCancelToken != null && !_playUrlCancelToken!.isCancelled) {
+      _playUrlCancelToken!.cancel('manual_switch_line');
+    }
+    setState(() {
+      _resolvedSource = next;
+      _loadingStream = true;
+      _diagnostic = null;
+    });
+    await _openResolvedSource(
+      next,
+      startAt: resumeAt,
+      generation: nextGeneration,
+    );
+  }
+
+  Future<void> _loadDanmaku() async {
+    if (_danmakuCancelToken != null && !_danmakuCancelToken!.isCancelled) {
+      _danmakuCancelToken!.cancel('superseded');
+    }
+    _danmakuController.clearAndInvalidateScheduledDanmakus();
+    _lastEmittedDanmakuSecond = -1;
+    if (widget.cid <= 0) return;
+
+    final bool enableDanmaku = widget.useDanmakuOverride ??
+        GStorage.tryGetSetting<bool>(SettingsKeys.biliUseDanmaku);
+
+    // 开关关闭时彻底不发起 B 站弹幕网络请求，并保持弹幕关闭。
+    if (!enableDanmaku) {
+      _danmakuController.setDanmakuEnabled(false);
+      if (_biliDanmakuEnabled && mounted) {
+        setState(() => _biliDanmakuEnabled = false);
+      }
+      return;
+    }
+
+    final token = CancelToken();
+    _danmakuCancelToken = token;
+    _danmakuController.beginDanmakuLoad();
+
+    try {
+      final entries = await _danmakuService.fetchDanmakuEntries(
+        widget.cid,
+        cancelToken: token,
+      );
+      if (!mounted || token.isCancelled || !_biliDanmakuEnabled) return;
+      _danmakuController.applyDanmakuLoad(
+        DanmakuLoadResult.success(
+          danmakus: entries,
+          bangumiID: widget.cid,
+        ),
+        enableDanmaku: true,
+      );
+    } catch (e) {
+      if (!mounted || token.isCancelled) return;
+      KazumiLogger().w(
+        'BiliPlayer: failed to load Bili XML danmaku',
+        error: redactBiliSecrets(
+          e.toString(),
+          _authService.client.currentCredentials.secretValues,
+        ),
+      );
+      _danmakuController.finishDanmakuLoad(disableDanmaku: false);
+    }
+  }
+
+  void _onPositionUpdate(Duration value) {
+    if (!mounted) return;
+    // media_kit.open() 内部 stop(open: true) 会先发射一次 Duration.zero，
+    // 在带 startAt 切换清晰度/备用线路或全屏刚打开时忽略该瞬态归零，避免覆盖真实播放进度。
+    if (value == Duration.zero &&
+        (_openingMedia || _pendingStartPosition != null)) {
+      return;
+    }
+    if (value > Duration.zero) {
+      _pendingStartPosition = null;
+    }
+    if (!_draggingSlider) {
+      setState(() => _position = value);
+    } else {
+      _position = value;
+    }
+    widget.onPositionChanged?.call(value);
+    _emitDanmakusForPosition(value);
+  }
+
+  void _emitDanmakusForPosition(Duration position) {
+    if (!_biliDanmakuEnabled ||
+        !_playing ||
+        _buffering ||
+        !_danmakuController.danmakuOn ||
+        !_danmakuController.hasCanvasController) {
+      return;
+    }
+    final resolvedSecond = _danmakuController.resolveDanmakuSecond(position);
+    if (resolvedSecond == null || resolvedSecond == _lastEmittedDanmakuSecond) {
+      return;
+    }
+    _lastEmittedDanmakuSecond = resolvedSecond;
+
+    final danmakus = _danmakuController.danmakusForPlaybackPosition(position);
+    if (danmakus.isEmpty) return;
+
+    final generation = _danmakuController.scheduledDanmakuGeneration;
+    final danmakuColor = GStorage.tryGetSetting(SettingsKeys.danmakuColor);
+    for (var i = 0; i < danmakus.length; i++) {
+      final entry = danmakus[i];
+      final delay = DanmakuTimeline.staggerDelayMilliseconds(
+        index: i,
+        total: danmakus.length,
+      );
+      final color = danmakuColor ? entry.color : Colors.white;
+      Future<void>.delayed(Duration(milliseconds: delay), () {
+        if (!mounted ||
+            !_playing ||
+            _buffering ||
+            !_danmakuController.danmakuOn ||
+            !_danmakuController.hasCanvasController ||
+            _danmakuController.scheduledDanmakuGeneration != generation) {
+          return;
+        }
+        _danmakuController.canvasController.addDanmaku(
+          canvas.DanmakuContentItem(
+            entry.message,
+            color: color,
+            type: _toCanvasDanmakuType(entry),
+          ),
+        );
+      });
+    }
+  }
+
+  canvas.DanmakuItemType _toCanvasDanmakuType(DanmakuEntry entry) {
+    if (entry.type == 4) return canvas.DanmakuItemType.bottom;
+    if (entry.type == 5) return canvas.DanmakuItemType.top;
+    return canvas.DanmakuItemType.scroll;
+  }
+
+  void _toggleDanmaku() {
+    final next = !_danmakuController.danmakuOn;
+    _danmakuController.setDanmakuEnabled(next);
+    if (!next) {
+      _danmakuController.clearAndInvalidateScheduledDanmakus();
+    } else {
+      _lastEmittedDanmakuSecond = -1;
+    }
+    setState(() {});
+  }
+
+  Future<void> _seekTo(Duration target) async {
+    final maxMs = _duration.inMilliseconds;
+    final clampedMs = maxMs > 0
+        ? target.inMilliseconds.clamp(0, maxMs)
+        : (target.inMilliseconds < 0 ? 0 : target.inMilliseconds);
+    final next = Duration(milliseconds: clampedMs);
+    _pendingStartPosition = null;
+    _danmakuController.clearAndInvalidateScheduledDanmakus();
+    _lastEmittedDanmakuSecond = -1;
+    setState(() {
+      _position = next;
+    });
+    await _backend.seek(next);
+  }
+
+  Future<void> _openQualityPicker() async {
+    final options = _playUrlResult?.qualityOptions ??
+        <BiliQualityOption>[
+          BiliQualityOption.forQn(BiliQualityOption.qn4k),
+          BiliQualityOption.forQn(BiliQualityOption.qn1080p),
+          BiliQualityOption.forQn(BiliQualityOption.qn720p),
+          BiliQualityOption.forQn(BiliQualityOption.qn480p),
+          BiliQualityOption.forQn(BiliQualityOption.qn360p),
+        ];
+    final maxQualitySetting =
+        GStorage.tryGetSetting<int>(SettingsKeys.biliMaxQuality);
+    final picked = await showBiliQualitySheet(
+      context: context,
+      options: options,
+      currentQn: currentQn ?? BiliQualityOption.qn480p,
+      isLoggedIn: _authService.isLoggedIn,
+      isVip: _authService.isVip,
+      maxQualitySetting: maxQualitySetting > 0 ? maxQualitySetting : null,
+      onOpenLogin: _openLogin,
+    );
+    if (picked == null || !mounted || picked == currentQn) return;
+    _selectedQn = picked;
+    _degradeBannerDismissed = false;
+    await _loadPlayUrl(preferredQn: picked, startAt: currentPosition);
+  }
+
+  Future<void> _cycleSpeed() async {
+    final currentIdx = _speedPresets.indexWhere((s) => (s - _rate).abs() < 0.01);
+    final nextRate = _speedPresets[(currentIdx + 1) % _speedPresets.length];
+    setState(() => _rate = nextRate);
+    await _backend.setRate(nextRate);
+    if (_biliDanmakuEnabled && _danmakuController.hasCanvasController) {
+      _danmakuController.updateDanmakuSpeed(nextRate);
+    }
+    if (mounted) {
+      KazumiDialog.showToast(
+        context: context,
+        message: '播放倍速 ${nextRate}x',
+      );
+    }
+  }
+
+  void _openLogin() {
+    if (widget.onOpenLogin != null) {
+      widget.onOpenLogin!();
+      return;
+    }
+    context.pushNamed('/bili/login');
+  }
+
+  void _toggleControls() {
+    setState(() {
+      _showControls = !_showControls;
+    });
+    if (_showControls) {
+      _scheduleAutoHideControls();
+    } else {
+      _hideControlsTimer?.cancel();
+    }
+  }
+
+  void _scheduleAutoHideControls() {
+    _hideControlsTimer?.cancel();
+    if (!_playing || _diagnostic != null) return;
+    _hideControlsTimer = Timer(const Duration(seconds: 4), () {
+      if (mounted && _playing && !_draggingSlider && _diagnostic == null) {
+        setState(() => _showControls = false);
+      }
+    });
+  }
+
+  canvas.DanmakuOption _buildDanmakuOption(BuildContext context) {
+    final compact = MediaQuery.sizeOf(context).shortestSide < 600;
+    final fontSize = GStorage.tryGetSetting(
+      SettingsKeys.danmakuFontSize,
+      context: SettingContext(compactLayout: compact),
+    );
+    final border = GStorage.tryGetSetting(SettingsKeys.danmakuBorder);
+    final borderSize = GStorage.tryGetSetting(SettingsKeys.danmakuBorderSize);
+    final useSystemFont =
+        GStorage.tryGetSetting<bool>(SettingsKeys.useSystemFont);
+
+    // 注意：SettingsKeys.danmakuTop/Scroll/Bottom 为「显示」开关，canvas_danmaku 需要「隐藏」标志，必须取反。
+    return canvas.DanmakuOption(
+      hideTop: !GStorage.tryGetSetting(SettingsKeys.danmakuTop),
+      hideScroll: !GStorage.tryGetSetting(SettingsKeys.danmakuScroll),
+      hideBottom: !GStorage.tryGetSetting(SettingsKeys.danmakuBottom),
+      area: GStorage.tryGetSetting(SettingsKeys.danmakuArea),
+      opacity: GStorage.tryGetSetting(SettingsKeys.danmakuOpacity),
+      fontSize: fontSize,
+      duration: GStorage.tryGetSetting(SettingsKeys.danmakuDuration),
+      lineHeight: GStorage.tryGetSetting(SettingsKeys.danmakuLineHeight),
+      strokeWidth: border ? borderSize : 0.0,
+      fontWeight: GStorage.tryGetSetting(SettingsKeys.danmakuFontWeight),
+      massiveMode: GStorage.tryGetSetting(SettingsKeys.danmakuMassive),
+      fontFamily: useSystemFont ? null : customAppFontFamily,
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final colors = theme.colorScheme;
+    final degradeReason = _resolvedSource?.degradeReason;
+    final showDegradeBanner = degradeReason != null &&
+        degradeReason.isNotEmpty &&
+        !_degradeBannerDismissed &&
+        _diagnostic == null;
+
+    return ColoredBox(
+      color: Colors.black,
+      child: Stack(
+        fit: StackFit.expand,
+        children: [
+          // 1. 视频画面层（加载前显示封面占位，加载完成后交由 media_kit Video 渲染）。
+          if (_resolvedSource == null && widget.cover.isNotEmpty)
+            Opacity(
+              opacity: 0.45,
+              child: LayoutBuilder(
+                builder: (context, constraints) {
+                  return NetworkImgLayer(
+                    src: widget.cover,
+                    width: constraints.maxWidth,
+                    height: constraints.maxHeight,
+                    borderRadius: BorderRadius.zero,
+                  );
+                },
+              ),
+            )
+          else
+            _backend.buildVideoSurface(context),
+
+          // 2. 弹幕渲染层：仅在「使用 B 站弹幕」开启时挂载，严格复用 PlayerDanmakuController + canvas_danmaku。
+          if (_biliDanmakuEnabled)
+            Positioned.fill(
+              child: IgnorePointer(
+                child: canvas.DanmakuScreen(
+                  key: const ValueKey<String>('bili_player_danmaku_screen'),
+                  createdController: (canvas.DanmakuController controller) {
+                    _danmakuController.canvasController = controller;
+                    WidgetsBinding.instance.addPostFrameCallback((_) {
+                      if (!mounted ||
+                          !_biliDanmakuEnabled ||
+                          !_danmakuController.hasCanvasController) {
+                        return;
+                      }
+                      _danmakuController.updateDanmakuSpeed(_rate);
+                    });
+                  },
+                  option: _buildDanmakuOption(context),
+                ),
+              ),
+            ),
+
+          // 3. 点击交互层（单击显隐控制条，双击播放/暂停）。
+          Positioned.fill(
+            child: GestureDetector(
+              behavior: HitTestBehavior.translucent,
+              onTap: _toggleControls,
+              onDoubleTap: () => unawaited(_backend.playOrPause()),
+            ),
+          ),
+
+          // 4. 加载/缓冲指示。
+          if ((_loadingStream || _buffering) && _diagnostic == null)
+            const Center(
+              child: CircularProgressIndicator(color: Colors.white),
+            ),
+
+          // 5. 清晰度降级轻提示条（未登录 480P / 非大会员降级时明确告知原因）。
+          if (showDegradeBanner)
+            Positioned(
+              left: 10,
+              right: 10,
+              top: _showControls ? 44 : 10,
+              child: Material(
+                key: const ValueKey<String>('bili_player_degrade_banner'),
+                color: Colors.black.withValues(alpha: 0.72),
+                borderRadius: BorderRadius.circular(10),
+                child: Padding(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 10,
+                    vertical: 6,
+                  ),
+                  child: Row(
+                    children: [
+                      const Icon(
+                        Icons.info_outline_rounded,
+                        size: 16,
+                        color: Colors.amberAccent,
+                      ),
+                      const SizedBox(width: 6),
+                      Expanded(
+                        child: Text(
+                          degradeReason,
+                          maxLines: 2,
+                          overflow: TextOverflow.ellipsis,
+                          style: theme.textTheme.labelSmall?.copyWith(
+                            color: Colors.white,
+                          ),
+                        ),
+                      ),
+                      if (!_authService.isLoggedIn)
+                        TextButton(
+                          onPressed: _openLogin,
+                          style: TextButton.styleFrom(
+                            foregroundColor: Colors.amberAccent,
+                            visualDensity: VisualDensity.compact,
+                            padding: const EdgeInsets.symmetric(horizontal: 6),
+                          ),
+                          child: const Text('去登录'),
+                        ),
+                      IconButton(
+                        tooltip: '关闭提示',
+                        visualDensity: VisualDensity.compact,
+                        onPressed: () =>
+                            setState(() => _degradeBannerDismissed = true),
+                        icon: const Icon(
+                          Icons.close_rounded,
+                          size: 16,
+                          color: Colors.white70,
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+            ),
+
+          // 6. 可诊断错误遮罩（403 / 404 / 需要登录 / 需要大会员 / 线路不可用）。
+          if (_diagnostic != null)
+            Positioned.fill(
+              child: _buildDiagnosticOverlay(context, _diagnostic!, colors),
+            ),
+
+          // 7. 播放器上下控制栏。
+          if (_showControls && _diagnostic == null) ...[
+            _buildTopBar(context),
+            _buildBottomBar(context),
+          ],
+        ],
+      ),
+    );
+  }
+
+  Widget _buildTopBar(BuildContext context) {
+    final source = _resolvedSource;
+    return Positioned(
+      left: 0,
+      right: 0,
+      top: 0,
+      child: DecoratedBox(
+        decoration: const BoxDecoration(
+          gradient: LinearGradient(
+            begin: Alignment.topCenter,
+            end: Alignment.bottomCenter,
+            colors: [Color(0xB3000000), Colors.transparent],
+          ),
+        ),
+        child: Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 4),
+          child: Row(
+            children: [
+              if (widget.onBack != null)
+                IconButton(
+                  tooltip: '返回',
+                  onPressed: widget.onBack,
+                  icon: const Icon(
+                    Icons.arrow_back_rounded,
+                    color: Colors.white,
+                  ),
+                ),
+              Expanded(
+                child: Text(
+                  widget.title.isNotEmpty ? widget.title : widget.bvid,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: Theme.of(context).textTheme.titleSmall?.copyWith(
+                    color: Colors.white,
+                    fontWeight: FontWeight.w600,
+                  ),
+                ),
+              ),
+              if (source != null)
+                Padding(
+                  padding: const EdgeInsets.only(right: 4),
+                  child: Container(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 6,
+                      vertical: 2,
+                    ),
+                    decoration: BoxDecoration(
+                      color: Colors.white24,
+                      borderRadius: BorderRadius.circular(6),
+                    ),
+                    child: Text(
+                      source.isDash ? 'DASH' : 'DURL',
+                      style: Theme.of(context).textTheme.labelSmall?.copyWith(
+                        color: Colors.white,
+                        fontSize: 10,
+                      ),
+                    ),
+                  ),
+                ),
+              IconButton(
+                key: const ValueKey<String>('bili_player_switch_line'),
+                tooltip: '切换线路 / 刷新流',
+                onPressed: () => unawaited(_switchBackupLine()),
+                icon: const Icon(
+                  Icons.swap_horiz_rounded,
+                  color: Colors.white,
+                  size: 20,
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _buildBottomBar(BuildContext context) {
+    final totalSeconds =
+        _duration.inSeconds > 0 ? _duration.inSeconds.toDouble() : 1.0;
+    final currentSeconds = _draggingSlider
+        ? _dragSliderSeconds.clamp(0.0, totalSeconds)
+        : _position.inSeconds.toDouble().clamp(0.0, totalSeconds);
+    final qualityLabel =
+        _resolvedSource?.effectiveQualityLabel ??
+        BiliQualityOption.forQn(currentQn ?? BiliQualityOption.qn480p)
+            .description;
+
+    return Positioned(
+      left: 0,
+      right: 0,
+      bottom: 0,
+      child: DecoratedBox(
+        decoration: const BoxDecoration(
+          gradient: LinearGradient(
+            begin: Alignment.bottomCenter,
+            end: Alignment.topCenter,
+            colors: [Color(0xCC000000), Colors.transparent],
+          ),
+        ),
+        child: Padding(
+          padding: const EdgeInsets.fromLTRB(8, 12, 8, 4),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Row(
+                children: [
+                  Text(
+                    formatBiliDuration(currentSeconds.round()),
+                    style: const TextStyle(color: Colors.white, fontSize: 11),
+                  ),
+                  Expanded(
+                    child: SliderTheme(
+                      data: SliderTheme.of(context).copyWith(
+                        trackHeight: 2.6,
+                        thumbShape: const RoundSliderThumbShape(
+                          enabledThumbRadius: 6,
+                        ),
+                        overlayShape: const RoundSliderOverlayShape(
+                          overlayRadius: 12,
+                        ),
+                      ),
+                      child: Slider(
+                        value: currentSeconds,
+                        secondaryTrackValue: _buffer.inSeconds
+                            .toDouble()
+                            .clamp(0.0, totalSeconds),
+                        min: 0,
+                        max: totalSeconds,
+                        activeColor: Theme.of(context).colorScheme.primary,
+                        inactiveColor: Colors.white30,
+                        onChangeStart: (v) {
+                          _hideControlsTimer?.cancel();
+                          setState(() {
+                            _draggingSlider = true;
+                            _dragSliderSeconds = v;
+                          });
+                        },
+                        onChanged: (v) {
+                          setState(() => _dragSliderSeconds = v);
+                        },
+                        onChangeEnd: (v) {
+                          setState(() => _draggingSlider = false);
+                          unawaited(_seekTo(Duration(seconds: v.round())));
+                          _scheduleAutoHideControls();
+                        },
+                      ),
+                    ),
+                  ),
+                  Text(
+                    formatBiliDuration(_duration.inSeconds),
+                    style: const TextStyle(color: Colors.white70, fontSize: 11),
+                  ),
+                ],
+              ),
+              Row(
+                children: [
+                  IconButton(
+                    key: const ValueKey<String>('bili_player_play_pause'),
+                    tooltip: _playing ? '暂停' : '播放',
+                    visualDensity: VisualDensity.compact,
+                    onPressed: () => unawaited(_backend.playOrPause()),
+                    icon: Icon(
+                      _playing
+                          ? Icons.pause_rounded
+                          : Icons.play_arrow_rounded,
+                      color: Colors.white,
+                    ),
+                  ),
+                  if (_biliDanmakuEnabled)
+                    Observer(
+                      builder: (_) {
+                        final enabled = _danmakuController.danmakuOn;
+                        return IconButton(
+                          key: const ValueKey<String>('bili_player_danmaku_toggle'),
+                          tooltip: enabled ? '关闭弹幕' : '开启弹幕',
+                          visualDensity: VisualDensity.compact,
+                          onPressed: _toggleDanmaku,
+                          icon: Icon(
+                            enabled
+                                ? Icons.subtitles_rounded
+                                : Icons.subtitles_off_outlined,
+                            color: enabled ? Colors.white : Colors.white54,
+                            size: 20,
+                          ),
+                        );
+                      },
+                    ),
+                  const Spacer(),
+                  TextButton(
+                    key: const ValueKey<String>('bili_player_speed_btn'),
+                    onPressed: () => unawaited(_cycleSpeed()),
+                    style: TextButton.styleFrom(
+                      foregroundColor: Colors.white,
+                      visualDensity: VisualDensity.compact,
+                      padding: const EdgeInsets.symmetric(horizontal: 8),
+                    ),
+                    child: Text('${_rate}x', style: const TextStyle(fontSize: 12)),
+                  ),
+                  TextButton(
+                    key: const ValueKey<String>('bili_player_quality_btn'),
+                    onPressed: () => unawaited(_openQualityPicker()),
+                    style: TextButton.styleFrom(
+                      foregroundColor: Colors.white,
+                      visualDensity: VisualDensity.compact,
+                      padding: const EdgeInsets.symmetric(horizontal: 8),
+                    ),
+                    child: Text(
+                      qualityLabel,
+                      style: const TextStyle(fontSize: 12),
+                    ),
+                  ),
+                  if (widget.onToggleFullscreen != null)
+                    IconButton(
+                      key: const ValueKey<String>('bili_player_fullscreen_btn'),
+                      tooltip: widget.isFullscreen ? '退出全屏' : '全屏播放',
+                      visualDensity: VisualDensity.compact,
+                      onPressed: () {
+                        if (widget.isFullscreen) {
+                          unawaited(
+                            SystemChrome.setEnabledSystemUIMode(
+                              SystemUiMode.edgeToEdge,
+                            ),
+                          );
+                        }
+                        widget.onToggleFullscreen!();
+                      },
+                      icon: Icon(
+                        widget.isFullscreen
+                            ? Icons.fullscreen_exit_rounded
+                            : Icons.fullscreen_rounded,
+                        color: Colors.white,
+                        size: 20,
+                      ),
+                    ),
+                ],
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _buildDiagnosticOverlay(
+    BuildContext context,
+    BiliPlaybackDiagnostic diagnostic,
+    ColorScheme colors,
+  ) {
+    final theme = Theme.of(context);
+    return ColoredBox(
+      color: Colors.black.withValues(alpha: 0.82),
+      child: Center(
+        child: SingleChildScrollView(
+          padding: const EdgeInsets.all(16),
+          child: Column(
+            key: const ValueKey<String>('bili_player_error_panel'),
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              const Icon(
+                Icons.error_outline_rounded,
+                color: Colors.amberAccent,
+                size: 32,
+              ),
+              const SizedBox(height: 8),
+              Text(
+                diagnostic.title,
+                textAlign: TextAlign.center,
+                style: theme.textTheme.titleSmall?.copyWith(
+                  color: Colors.white,
+                  fontWeight: FontWeight.w700,
+                ),
+              ),
+              const SizedBox(height: 6),
+              Text(
+                diagnostic.message,
+                textAlign: TextAlign.center,
+                style: theme.textTheme.bodySmall?.copyWith(
+                  color: Colors.white70,
+                ),
+              ),
+              const SizedBox(height: 12),
+              Wrap(
+                spacing: 8,
+                runSpacing: 8,
+                alignment: WrapAlignment.center,
+                children: [
+                  FilledButton.icon(
+                    key: const ValueKey<String>('bili_player_retry_btn'),
+                    onPressed: () => unawaited(
+                      _loadPlayUrl(
+                        preferredQn: _selectedQn,
+                        startAt: currentPosition,
+                      ),
+                    ),
+                    icon: const Icon(Icons.refresh_rounded, size: 16),
+                    label: const Text('重试'),
+                  ),
+                  if (diagnostic.suggestSwitchLine)
+                    OutlinedButton.icon(
+                      onPressed: () => unawaited(_switchBackupLine()),
+                      style: OutlinedButton.styleFrom(
+                        foregroundColor: Colors.white,
+                        side: const BorderSide(color: Colors.white54),
+                      ),
+                      icon: const Icon(Icons.swap_horiz_rounded, size: 16),
+                      label: const Text('切换线路'),
+                    ),
+                  if (diagnostic.suggestLogin)
+                    FilledButton.tonalIcon(
+                      onPressed: _openLogin,
+                      icon: const Icon(Icons.qr_code_scanner_rounded, size: 16),
+                      label: const Text('扫码登录'),
+                    ),
+                ],
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}

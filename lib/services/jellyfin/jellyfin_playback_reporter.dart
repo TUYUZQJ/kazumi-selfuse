@@ -125,7 +125,11 @@ class JellyfinPlaybackReporter {
     );
   }
 
-  void clearSession() {
+  void clearSession({String? playSessionId}) {
+    if (playSessionId != null &&
+        _activeSession?.playSessionId != playSessionId) {
+      return;
+    }
     _activeSession = null;
     _hasStoppedCurrentSession = false;
   }

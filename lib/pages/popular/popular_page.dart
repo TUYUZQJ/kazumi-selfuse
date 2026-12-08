@@ -329,7 +329,7 @@ class _PopularPageState extends State<PopularPage> {
           child: Align(
             alignment: Alignment.centerLeft,
             child: Padding(
-              padding: const EdgeInsets.fromLTRB(16, 4, 104, 4),
+              padding: const EdgeInsets.fromLTRB(16, 4, 152, 4),
               child: SizedBox(
                 height: 44,
                 child: buildTagMenu(
@@ -389,6 +389,11 @@ class _PopularPageState extends State<PopularPage> {
           onPressed: () => context.pushNamed('/search/'),
           icon: const Icon(Icons.search),
         ),
+      IconButton(
+        tooltip: '时间表',
+        onPressed: () => ScaffoldMenu.selectPath(context, '/timeline'),
+        icon: const Icon(Icons.calendar_month_outlined),
+      ),
       IconButton(
         tooltip: '历史记录',
         onPressed: () => context.pushNamed('/settings/history/'),

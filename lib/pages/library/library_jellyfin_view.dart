@@ -8,6 +8,7 @@ import 'package:kazumi/bean/widget/network_failure_state.dart';
 import 'package:kazumi/bean/widget/state_presentation.dart';
 import 'package:kazumi/bean/widget/tonal_card.dart';
 import 'package:kazumi/modules/jellyfin/jellyfin_models.dart';
+import 'package:kazumi/pages/jellyfin/jellyfin_continue_watching_section.dart';
 import 'package:kazumi/pages/jellyfin/jellyfin_poster_image.dart';
 import 'package:kazumi/pages/library/library_tab_state.dart';
 import 'package:kazumi/pages/video/video_playback_args.dart';
@@ -43,6 +44,7 @@ class LibraryJellyfinViewState extends State<LibraryJellyfinView> {
   bool _reconnecting = false;
   NetworkFailure? _failure;
   List<JellyfinLibraryGroup> _groups = const <JellyfinLibraryGroup>[];
+  List<JellyfinMediaItem> _resumeItems = const <JellyfinMediaItem>[];
   String? _selectedViewId;
 
   int _fetchGeneration = 0;
@@ -75,6 +77,9 @@ class LibraryJellyfinViewState extends State<LibraryJellyfinView> {
       final cachedGroups = widget.tabState.cachedGroups;
       if (cachedGroups.isNotEmpty) {
         _groups = List<JellyfinLibraryGroup>.unmodifiable(cachedGroups);
+        _resumeItems = List<JellyfinMediaItem>.unmodifiable(
+          widget.tabState.cachedResumeItems,
+        );
         final cachedViewId = widget.tabState.selectedViewId;
         _selectedViewId =
             cachedViewId != null &&
@@ -139,12 +144,16 @@ class LibraryJellyfinViewState extends State<LibraryJellyfinView> {
         if (_groups.isNotEmpty) {
           widget.tabState.updateJellyfinCache(
             groups: _groups,
+            resumeItems: _resumeItems,
             selectedViewId: _selectedViewId,
           );
         } else if (widget.tabState.cachedGroups.isNotEmpty) {
           final cached = widget.tabState.cachedGroups;
           final cachedViewId = widget.tabState.selectedViewId;
           _groups = List<JellyfinLibraryGroup>.unmodifiable(cached);
+          _resumeItems = List<JellyfinMediaItem>.unmodifiable(
+            widget.tabState.cachedResumeItems,
+          );
           _selectedViewId =
               cachedViewId != null &&
                   _groups.any((group) => group.view.id == cachedViewId)
@@ -205,9 +214,10 @@ class LibraryJellyfinViewState extends State<LibraryJellyfinView> {
       final groups = await widget.jellyfinService.fetchLibraryGroups(
         probeServer: false,
       );
+      final resumeItems = await _fetchResumeItemsBestEffort();
       if (!mounted || generation != _fetchGeneration) return;
 
-      _applyLoadedGroups(groups);
+      _applyLoadedGroups(groups, resumeItems: resumeItems);
     } catch (e) {
       if (!mounted || generation != _fetchGeneration) return;
       if (e is JellyfinException && e.kind == JellyfinErrorKind.unconfigured) {
@@ -277,20 +287,39 @@ class LibraryJellyfinViewState extends State<LibraryJellyfinView> {
       _reconnecting = false;
       _failure = null;
       _groups = const <JellyfinLibraryGroup>[];
+      _resumeItems = const <JellyfinMediaItem>[];
       _selectedViewId = null;
     });
     _notifyLoadingChanged();
   }
 
-  void _applyLoadedGroups(List<JellyfinLibraryGroup> groups) {
+  Future<List<JellyfinMediaItem>?> _fetchResumeItemsBestEffort() async {
+    try {
+      return await widget.jellyfinService.fetchResumeItems(
+        limit: 20,
+        probeServer: false,
+      );
+    } catch (_) {
+      return null;
+    }
+  }
+
+  void _applyLoadedGroups(
+    List<JellyfinLibraryGroup> groups, {
+    List<JellyfinMediaItem>? resumeItems,
+  }) {
     final validSelection =
         _selectedViewId != null &&
         groups.any((group) => group.view.id == _selectedViewId);
     final nextSelectedViewId = validSelection ? _selectedViewId : null;
     final nextGroups = List<JellyfinLibraryGroup>.unmodifiable(groups);
+    final nextResumeItems = resumeItems != null
+        ? List<JellyfinMediaItem>.unmodifiable(resumeItems)
+        : _resumeItems;
 
     setState(() {
       _groups = nextGroups;
+      _resumeItems = nextResumeItems;
       _failure = null;
       _loading = false;
       _reconnecting = false;
@@ -298,6 +327,7 @@ class LibraryJellyfinViewState extends State<LibraryJellyfinView> {
     });
     widget.tabState.updateJellyfinCache(
       groups: nextGroups,
+      resumeItems: nextResumeItems,
       selectedViewId: nextSelectedViewId,
       persistForConfig: widget.jellyfinService.loadConfig(),
       progressRevision: widget.playbackReporter.progressRevision.value,
@@ -334,6 +364,7 @@ class LibraryJellyfinViewState extends State<LibraryJellyfinView> {
       widget.tabState.clearJellyfinCache(clearPersisted: true);
       setState(() {
         _groups = const <JellyfinLibraryGroup>[];
+        _resumeItems = const <JellyfinMediaItem>[];
         _selectedViewId = null;
         _failure = null;
       });
@@ -366,6 +397,7 @@ class LibraryJellyfinViewState extends State<LibraryJellyfinView> {
         _reconnecting = false;
         _failure = null;
         _groups = const <JellyfinLibraryGroup>[];
+        _resumeItems = const <JellyfinMediaItem>[];
         _selectedViewId = null;
         widget.tabState.clearJellyfinCache(clearPersisted: true);
         return;
@@ -413,8 +445,9 @@ class LibraryJellyfinViewState extends State<LibraryJellyfinView> {
       final groups = await widget.jellyfinService.fetchLibraryGroups(
         probeServer: probeServerOverride ?? (!silent || force),
       );
+      final resumeItems = await _fetchResumeItemsBestEffort();
       if (!mounted || generation != _fetchGeneration) return;
-      _applyLoadedGroups(groups);
+      _applyLoadedGroups(groups, resumeItems: resumeItems);
     } catch (e) {
       if (!mounted || generation != _fetchGeneration) return;
       if (e is JellyfinException && e.kind == JellyfinErrorKind.unconfigured) {
@@ -446,6 +479,16 @@ class LibraryJellyfinViewState extends State<LibraryJellyfinView> {
         }
       }
     }
+  }
+
+  Future<void> _openResumeItem(JellyfinMediaItem item) async {
+    await openJellyfinResumeItem(
+      context,
+      jellyfinService: widget.jellyfinService,
+      item: item,
+    );
+    if (!mounted || !widget.jellyfinService.isConfigured) return;
+    unawaited(_fetchLibraries(silent: true));
   }
 
   Future<void> _openItem(JellyfinMediaItem item) async {
@@ -897,6 +940,22 @@ class LibraryJellyfinViewState extends State<LibraryJellyfinView> {
                     child: _buildLibraryFilterBar(
                       context,
                       metrics.horizontalInset,
+                    ),
+                  ),
+                ),
+              if (_resumeItems.isNotEmpty && _selectedViewId == null)
+                SliverPadding(
+                  padding: const EdgeInsets.only(bottom: 10),
+                  sliver: SliverToBoxAdapter(
+                    child: JellyfinContinueWatchingSection(
+                      items: _resumeItems,
+                      jellyfinService: widget.jellyfinService,
+                      authHeaders: authHeaders,
+                      horizontalInset: metrics.horizontalInset,
+                      isCompact: constraints.maxWidth < 600,
+                      config: config,
+                      baseUrl: normalizedBaseUrl,
+                      onTapItem: _openResumeItem,
                     ),
                   ),
                 ),

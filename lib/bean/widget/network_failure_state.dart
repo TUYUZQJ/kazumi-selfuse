@@ -8,7 +8,7 @@ import 'package:kazumi/services/jellyfin/jellyfin_exception.dart';
 import 'package:kazumi/services/neosekai/neosekai_exception.dart';
 
 /// Which product surface reports a failure. Only the hint copy changes.
-enum NetworkFailureScope { jellyfin, neosekai, generic }
+enum NetworkFailureScope { jellyfin, neosekai, bili, generic }
 
 /// The four user-facing failure states plus a fallback bucket.
 ///
@@ -126,6 +126,7 @@ NetworkFailureCopy networkFailureCopy(
 }) {
   final kind = failure.kind;
   final isJellyfin = scope == NetworkFailureScope.jellyfin;
+  final isBili = scope == NetworkFailureScope.bili;
 
   switch (kind) {
     case NetworkFailureKind.offline:
@@ -151,10 +152,12 @@ NetworkFailureCopy networkFailureCopy(
     case NetworkFailureKind.connectTimeout:
       return NetworkFailureCopy(
         state: NetworkFailureState.offline,
-        title: '连接超时',
-        hint: isJellyfin
-            ? '检查手机网络；服务器没有响应时确认地址与端口。$_lanHint'
-            : '检查手机网络，确认服务地址可以访问后重试。',
+        title: isBili ? '网络连接超时' : '连接超时',
+        hint: isBili
+            ? '连接 B 站超时，请检查当前网络或代理设置后重试。'
+            : (isJellyfin
+                ? '检查手机网络；服务器没有响应时确认地址与端口。$_lanHint'
+                : '检查手机网络，确认服务地址可以访问后重试。'),
         icon: Icons.timer_off_outlined,
         retryLabel: '重新检测',
         detail: failure.message,
@@ -184,10 +187,12 @@ NetworkFailureCopy networkFailureCopy(
     case NetworkFailureKind.sendTimeout:
       return NetworkFailureCopy(
         state: NetworkFailureState.serverUnreachable,
-        title: '服务器响应超时',
-        hint: isJellyfin
-            ? '服务器连上了但没有按时响应：检查服务器负载与地址是否正确。$_lanHint'
-            : '服务器连上了但没有按时响应：检查服务器是否正在运行。',
+        title: isBili ? '请求响应超时' : '服务器响应超时',
+        hint: isBili
+            ? 'B 站服务器响应超时，请稍后重试或检查网络代理。'
+            : (isJellyfin
+                ? '服务器连上了但没有按时响应：检查服务器负载与地址是否正确。$_lanHint'
+                : '服务器连上了但没有按时响应：检查服务器是否正在运行。'),
         icon: Icons.timer_off_outlined,
         detail: failure.message,
       );
@@ -202,17 +207,21 @@ NetworkFailureCopy networkFailureCopy(
     case NetworkFailureKind.unauthorized:
       return NetworkFailureCopy(
         state: NetworkFailureState.unauthorized,
-        title: '未授权（401）',
-        hint: '账号或密码/API Key 失效，去设置里更新后重试。',
+        title: isBili ? '需要登录 B 站账号' : '未授权（401）',
+        hint: isBili
+            ? '当前内容需要登录 B 站账号或登录已过期，请扫码登录后重试。'
+            : '账号或密码/API Key 失效，去设置里更新后重试。',
         icon: Icons.lock_outline_rounded,
         detail: failure.message,
       );
     case NetworkFailureKind.forbidden:
       return NetworkFailureCopy(
         state: NetworkFailureState.unauthorized,
-        title: '无访问权限（403）',
-        hint: '账号或密码/API Key 失效，去设置里更新；若被风控拦截可切换网络后重试。',
-        icon: Icons.lock_outline_rounded,
+        title: isBili ? '访问受限或触发风控（403）' : '无访问权限（403）',
+        hint: isBili
+            ? '请求被 B 站拒绝（403），可能是风控拦截或权限不足，请稍后重试、切换网络或扫码登录。'
+            : '账号或密码/API Key 失效，去设置里更新；若被风控拦截可切换网络后重试。',
+        icon: isBili ? Icons.gpp_maybe_outlined : Icons.lock_outline_rounded,
         detail: failure.message,
       );
     case NetworkFailureKind.notFound:
@@ -226,9 +235,11 @@ NetworkFailureCopy networkFailureCopy(
     case NetworkFailureKind.rateLimited:
       return NetworkFailureCopy(
         state: NetworkFailureState.serverUnreachable,
-        title: '请求过于频繁',
-        hint: '稍后重试；频繁出现时检查服务器是否被限流。',
-        icon: Icons.hourglass_disabled_rounded,
+        title: isBili ? '触发 B 站风控限制' : '请求过于频繁',
+        hint: isBili
+            ? '请求过于频繁或触发 B 站风控校验，请稍后重试、切换网络或扫码登录。'
+            : '稍后重试；频繁出现时检查服务器是否被限流。',
+        icon: isBili ? Icons.shield_outlined : Icons.hourglass_disabled_rounded,
         detail: failure.message,
       );
     case NetworkFailureKind.parseError:

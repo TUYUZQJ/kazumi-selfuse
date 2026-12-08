@@ -353,11 +353,9 @@ class _VideoPageState extends State<VideoPage>
       return;
     }
     _didFlushJellyfinStopped = true;
-    final position = playerController.playback.playerPosition;
-    final effectivePosition =
-        position <= Duration.zero && videoPageController.historyOffset > 0
-            ? Duration(seconds: videoPageController.historyOffset)
-            : position;
+    final effectivePosition = videoPageController.resolveJellyfinStopPosition(
+      playerController.playback.playerPosition,
+    );
     videoPageController.flushJellyfinStopped(position: effectivePosition);
   }
 
