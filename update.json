@@ -1,12 +1,12 @@
 {
     "schemaVersion": 1,
-    "versionName": "2.9.11",
-    "buildNumber": 21011,
+    "versionName": "2.9.12",
+    "buildNumber": 21012,
     "minSupportedVersion": "2.4.0+20400",
-    "apkUrl": "https://github.com/TUYUZQJ/kazumi-selfuse/releases/download/v2.9.11/Kazumi-2.9.11.21011-arm64.apk",
-    "fileSize": 34526539,
-    "sha256": "aefe236be489dfb0a47fd26e0e08e881fc60f2f7ba60b83d5ee1273e20a719c2",
-    "publishedAt": "2026-12-09",
-    "changelog": "1. 新增 B 站接入：首页（推荐/热门/直播）、搜索（视频/番剧/用户/直播）、视频详情、DASH 播放（音视频双轨）、直播间 + 直播弹幕、评论区（游标分页 + 二级回复折叠）\n2. B 站扫码登录：四态状态机、Cookie 只存本机（不进跨设备备份、不写日志）、清晰度按账号权限（游客/登录/大会员）在请求层限制\n3. 弹幕：B 站弹幕 XML 直接复用现有弹幕渲染层，无需弹弹play 凭据\n4. 导航重排：底部为 B站 / 推荐 / 追番 / 媒体库 / 我的；时间表移出底栏（入口保留在推荐页与 /timeline 深链）\n5. Jellyfin 续播修复：「继续播放」跟随最新观看分集，媒体库新增「继续观看」横栏，0 点重播可覆盖旧断点\n6. 双审修复 3 项阻断 + 6 项中风险（备份泄露 Cookie、起播零位覆盖断点、DASH 音轨兜底、直播重连、评论重复页、重看分集选集）\n7. GPL 合规：复用 pilipala / BiliSail（GPL-3.0）与 Nayuki QR（MIT）已在源码头、docs、CHANGELOG 注明",
+    "apkUrl": "https://github.com/TUYUZQJ/kazumi-selfuse/releases/download/v2.9.12/Kazumi-2.9.12.21012-arm64.apk",
+    "fileSize": 32104975,
+    "sha256": "049d25338e4dcb9bfaf8275c42c9187ea55130a32b6a5f7e2beec8bab350e16f",
+    "publishedAt": "2026-12-10",
+    "changelog": "1. 包名改为 com.predidit.kazumi.selfuse，应用名「Kazumi 自用版」，可与官方版共存（本版为新应用，旧版数据需在旧版导出备份后于新版恢复）\n2. 新增 B 站观看历史：今天/昨天/更早分组、显示进度、点进去从上次位置续播、单条删除、转稍后再看\n3. 新增 B 站稍后再看：列表/加入/移除/清空，详情页与播放器与历史页三处状态共享\n4. 新增 B 站动态：时间线、九宫格配图、视频卡片、转发、上滑加载更多、未登录引导\n5. 体积优化：32.93MB → 30.62MB（去掉多余 ABI、移除平台专用 logo/图标、字体无损优化，29571 个码位全部保留）\n6. 修复：仅 BVID 的条目加入稍后再看后移除按钮失效；动态九宫格宽屏排成 4 列\n7. 包含 2.9.11 的 B 站完整接入（首页/搜索/详情/DASH播放/直播/评论/扫码登录）、导航重排、Jellyfin 续播修复、播放页设置收纳、120Hz 高刷",
     "downloadPageUrl": "./"
 }
