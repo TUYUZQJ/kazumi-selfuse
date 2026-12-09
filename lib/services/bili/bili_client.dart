@@ -75,7 +75,7 @@ String maskBiliSecret(String raw) {
 }
 
 final RegExp _biliSensitivePairPattern = RegExp(
-  r'((?:SESSDATA|bili_jct|DedeUserID|DedeUserID__ckMd5|buvid3|refresh_token|qrcode_key)"?\s*(?:=|:)\s*"?)([^&\s;,"\]]+)',
+  r'((?:SESSDATA|bili_jct|DedeUserID|DedeUserID__ckMd5|buvid3|refresh_token|qrcode_key|csrf)"?\s*(?:=|:)\s*"?)([^&\s;,"\]]+)',
   caseSensitive: false,
 );
 
@@ -648,6 +648,42 @@ class BiliClient {
       return envelope['result'];
     }
     return envelope;
+  }
+
+  /// 提交当前登录账号的表单，CSRF 只放在请求体中。
+  Future<void> postAccountForm(String path, Map<String, Object> fields) async {
+    final credentials = currentCredentials;
+    if (!credentials.isLoggedIn || credentials.biliJct.trim().isEmpty) {
+      throw const BiliException(
+        kind: BiliErrorKind.unauthorized,
+        message: '登录凭据不完整，请重新扫码登录',
+      );
+    }
+    final url = Uri.parse(apiBaseUrl).replace(path: path).toString();
+    try {
+      final response = await _dio.post<dynamic>(
+        url,
+        data: {...fields, 'csrf': credentials.biliJct.trim()},
+        options: Options(
+          headers: buildRequestHeaders(),
+          contentType: Headers.formUrlEncodedContentType,
+          followRedirects: false,
+        ),
+      );
+      final envelope = _decodeJsonMap(response.data);
+      final code = _readIntCode(envelope['code']);
+      if (code != 0) {
+        throw mapBusinessError(
+          code: code,
+          rawMessage: redactBiliSecrets(
+            (envelope['message'] ?? envelope['msg'] ?? '').toString(),
+            credentials.secretValues,
+          ),
+        );
+      }
+    } on DioException catch (error) {
+      throw await _mapDioException(error);
+    }
   }
 
   /// 发起底层 GET 请求并返回原始 Dio [Response]（支持自定义响应类型如字节流、读取 Set-Cookie）。

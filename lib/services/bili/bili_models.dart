@@ -554,6 +554,104 @@ class BiliVideoSummary {
   }
 }
 
+typedef BiliHistoryCursor = ({int max, int viewAt, String business});
+
+class BiliHistoryEntry {
+  BiliHistoryEntry.fromJson(Map<String, dynamic> json) {
+    final history = _asMap(json['history']);
+    business = _asString(history['business']);
+    final oid = _asInt(history['oid']);
+    final kid = _asInt(json['kid'], oid);
+    deletionKey = '${business}_$kid';
+    episodeId = _asInt(history['epid']);
+    viewedAt = DateTime.fromMillisecondsSinceEpoch(_asInt(json['view_at']) * 1000);
+    progress = _asInt(json['progress']);
+    video = BiliVideoSummary.fromRcmdJson({
+      'aid': oid,
+      'bvid': history['bvid'],
+      'cid': history['cid'],
+      'title': json['title'],
+      'pic': json['cover'],
+      'duration': json['duration'],
+      'owner': {'name': json['author_name']},
+    });
+  }
+
+  late final String business;
+  late final String deletionKey;
+  late final int episodeId;
+  late final DateTime viewedAt;
+  late final int progress;
+  late final BiliVideoSummary video;
+
+  bool get isVideo => business == 'archive' || business == 'pgc';
+}
+
+class BiliDynamicEntry {
+  BiliDynamicEntry.fromJson(Map<String, dynamic> json, {bool includeOriginal = true}) {
+    final modules = _asMap(json['modules']);
+    final author = _asMap(modules['module_author']);
+    final content = _asMap(modules['module_dynamic']);
+    final major = _asMap(content['major']);
+    final opus = _asMap(major['opus']);
+    final archive = _asMap(major['archive']);
+    final ugcSeason = _asMap(major['ugc_season']);
+    final attachedVideo = _asMap(_asMap(content['additional'])['ugc']);
+    final videoCard = archive.isNotEmpty
+        ? archive
+        : ugcSeason.isNotEmpty
+            ? ugcSeason
+            : attachedVideo;
+
+    id = _asString(json['id_str'], _asString(json['id']));
+    name = _asString(author['name']);
+    avatar = normalizeBiliImageUrl(_asString(author['face']));
+    publishedAt = _asInt(author['pub_ts']);
+    publishedLabel = _asString(author['pub_time']);
+    title = _asString(opus['title']);
+    final description = _asString(_asMap(content['desc'])['text']);
+    body = description.isNotEmpty
+        ? description
+        : _asString(_asMap(opus['summary'])['text'], _asString(videoCard['desc']));
+
+    // 图片动态同时兼容旧版 draw 和新版 opus。
+    final pictures = opus.isEmpty
+        ? _asList(_asMap(major['draw'])['items'])
+        : _asList(opus['pics']);
+    images = List.unmodifiable(pictures.map((raw) {
+      final image = _asMap(raw);
+      return normalizeBiliImageUrl(_asString(image['url'], _asString(image['src'])));
+    }).where((url) => url.isNotEmpty));
+
+    video = videoCard.isEmpty
+        ? null
+        : BiliVideoSummary.fromRcmdJson({
+          'aid': videoCard['aid'] ?? videoCard['id_str'],
+        'bvid': videoCard['bvid'],
+        'title': videoCard['title'],
+        'pic': videoCard['cover'],
+          'duration': videoCard['duration_text'] ?? videoCard['duration'],
+      });
+    isForward = json['type'] == 'DYNAMIC_TYPE_FORWARD' || json['orig'] is Map;
+    final orig = _asMap(json['orig']);
+    original = includeOriginal && orig.isNotEmpty && orig['type'] != 'DYNAMIC_TYPE_NONE'
+        ? BiliDynamicEntry.fromJson(orig, includeOriginal: false)
+        : null;
+  }
+
+  late final String id;
+  late final String name;
+  late final String avatar;
+  late final int publishedAt;
+  late final String publishedLabel;
+  late final String title;
+  late final String body;
+  late final List<String> images;
+  late final bool isForward;
+  late final BiliVideoSummary? video;
+  late final BiliDynamicEntry? original;
+}
+
 /// 视频详情（来自 `/x/web-interface/view`）。
 class BiliVideoDetail {
   const BiliVideoDetail({

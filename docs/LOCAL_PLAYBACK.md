@@ -362,17 +362,17 @@ rm -f \
 
 1. **Hive 本地历史文件**：
    - 文件位置：`<ApplicationSupportDirectory>/hive/localHistory.hive` 与 `localHistory.lock`
-   - Android（Debug 包，包名 `com.predidit.kazumi`）：
+   - Android（Debug 包，包名 `com.predidit.kazumi.selfuse`）：
      ```bash
-     adb shell "run-as com.predidit.kazumi rm -f files/hive/localHistory.hive files/hive/localHistory.lock"
+     adb shell "run-as com.predidit.kazumi.selfuse rm -f files/hive/localHistory.hive files/hive/localHistory.lock"
      ```
    - Windows（默认支持目录，通常在 `%APPDATA%\com.example\kazumi\hive\` 或 MSIX `LocalCache` 下的 `hive\`）：仅删除 `localHistory.hive` 与 `localHistory.lock`。
    - 说明：`setting.hive` 中新增的 6 个 `subtitle*` 键在回滚后会被旧版无害忽略，**无需删除 `setting.hive`**。
 2. **Android 外挂字幕缓存目录**：
-   - 目录位置：`<cacheDir>/local_subtitles/`（对应 `/data/data/com.predidit.kazumi/cache/local_subtitles`）
+   - 目录位置：`<cacheDir>/local_subtitles/`（对应 `/data/data/com.predidit.kazumi.selfuse/cache/local_subtitles`）
    - 清理命令（Debug 包）或通过系统设置「清除缓存」：
      ```bash
-     adb shell "run-as com.predidit.kazumi rm -rf cache/local_subtitles"
+     adb shell "run-as com.predidit.kazumi.selfuse rm -rf cache/local_subtitles"
      ```
 
 ---

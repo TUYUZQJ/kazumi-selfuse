@@ -48,7 +48,7 @@ class _TestPathProvider extends PathProviderPlatform {
 }
 
 class _InMemoryStore implements BiliCredentialStore {
-  _InMemoryStore({BiliCredentials? credentials, this.cachedUser})
+  _InMemoryStore({BiliCredentials? credentials})
     : credentials = credentials ?? BiliCredentials.empty;
 
   BiliCredentials credentials;

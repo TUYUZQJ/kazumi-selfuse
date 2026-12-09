@@ -14,12 +14,14 @@ import 'package:kazumi/bean/widget/state_presentation.dart';
 import 'package:kazumi/pages/bili/bili_player_page.dart';
 import 'package:kazumi/pages/bili/bili_widgets/bili_comment_list.dart';
 import 'package:kazumi/pages/bili/bili_widgets/bili_formatters.dart';
+import 'package:kazumi/pages/bili/bili_widgets/bili_toview_button.dart';
 import 'package:kazumi/pages/player/controller/player_danmaku_controller.dart';
 import 'package:kazumi/request/core/network_error_mapper.dart';
 import 'package:kazumi/services/bili/bili_auth.dart';
 import 'package:kazumi/services/bili/bili_comment.dart';
 import 'package:kazumi/services/bili/bili_danmaku.dart';
 import 'package:kazumi/services/bili/bili_models.dart';
+import 'package:kazumi/services/bili/bili_toview_store.dart';
 import 'package:kazumi/services/bili/bili_video.dart';
 import 'package:skeletonizer/skeletonizer.dart';
 
@@ -33,15 +35,20 @@ class BiliVideoRouteArgs {
     this.epId,
     this.title = '',
     this.cover = '',
+    this.initialPosition = Duration.zero,
   });
 
-  factory BiliVideoRouteArgs.fromSummary(BiliVideoSummary summary) {
+  factory BiliVideoRouteArgs.fromSummary(
+    BiliVideoSummary summary, {
+    Duration initialPosition = Duration.zero,
+  }) {
     return BiliVideoRouteArgs(
       bvid: summary.bvid,
       aid: summary.aid,
       cid: summary.cid,
       title: summary.title,
       cover: summary.cover,
+      initialPosition: initialPosition,
     );
   }
 
@@ -60,6 +67,7 @@ class BiliVideoRouteArgs {
   final int? epId;
   final String title;
   final String cover;
+  final Duration initialPosition;
 
   bool get isBangumiMode => (seasonId ?? 0) > 0;
 }
@@ -70,6 +78,7 @@ class BiliVideoDetailPage extends StatefulWidget {
     super.key,
     required this.args,
     this.authService,
+    this.toview,
     this.videoService,
     this.commentService,
     this.danmakuService,
@@ -83,6 +92,7 @@ class BiliVideoDetailPage extends StatefulWidget {
 
   final BiliVideoRouteArgs args;
   final BiliAuthService? authService;
+  final BiliToviewStore? toview;
   final BiliVideoService? videoService;
   final BiliCommentService? commentService;
   final BiliDanmakuService? danmakuService;
@@ -117,6 +127,7 @@ class _BiliVideoDetailPageState extends State<BiliVideoDetailPage>
   List<BiliVideoSummary> _related = <BiliVideoSummary>[];
 
   int _selectedPartIndex = 0;
+  bool _resumeInitialPart = true;
   bool _loadingDetail = true;
   bool _loadingRelated = false;
   bool _descExpanded = false;
@@ -353,6 +364,7 @@ class _BiliVideoDetailPageState extends State<BiliVideoDetailPage>
           builder: (_) => BiliPlayerPage(
             args: routeArgs,
             authService: _authService,
+            toview: widget.toview,
             videoService: _videoService,
             danmakuService: _danmakuService,
             backendFactory: widget.backendFactory,
@@ -421,6 +433,10 @@ class _BiliVideoDetailPageState extends State<BiliVideoDetailPage>
                 isBangumi: widget.args.isBangumiMode,
                 title: _displayTitle,
                 cover: _displayCover,
+                initialPosition: _resumeInitialPart &&
+                        (widget.args.cid <= 0 || widget.args.cid == _activeCid)
+                    ? widget.args.initialPosition
+                    : Duration.zero,
                 autoPlay: widget.autoPlay,
                 authService: _authService,
                 videoService: _videoService,
@@ -815,6 +831,22 @@ class _BiliVideoDetailPageState extends State<BiliVideoDetailPage>
                 ],
               ),
             ),
+            if (widget.toview != null && (detail.aid > 0 || detail.bvid.isNotEmpty))
+              BiliToviewButton(
+                store: widget.toview!,
+                onLogin: _openLogin,
+                video: BiliVideoSummary(
+                  aid: detail.aid,
+                  bvid: detail.bvid,
+                  cid: detail.cid,
+                  title: detail.title,
+                  cover: detail.cover,
+                  duration: detail.duration,
+                  pubdate: detail.pubdate,
+                  owner: detail.owner,
+                  stat: detail.stat,
+                ),
+              ),
             if (detail.bvid.isNotEmpty)
               Container(
                 padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
@@ -959,7 +991,10 @@ class _BiliVideoDetailPageState extends State<BiliVideoDetailPage>
                 selectedColor: colors.secondaryContainer,
                 onSelected: (_) {
                   if (selected) return;
-                  setState(() => _selectedPartIndex = index);
+                  setState(() {
+                    _selectedPartIndex = index;
+                    _resumeInitialPart = false;
+                  });
                 },
               );
             },

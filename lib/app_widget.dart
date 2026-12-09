@@ -315,12 +315,11 @@ class _AppWidgetState extends State<AppWidget>
   }
 }
 
-/// 选择 Android 启动与前台恢复时的目标刷新率模式。
+/// 选择 Android 启动、前台恢复和设置页使用的目标刷新率模式。
 ///
 /// - 用户在「屏幕帧率设置」中显式选过模式（含手动选回「自动」）时，严格按用户配置生效；
 /// - 未手动配置（`storedMode == null`）时，优先匹配当前物理分辨率下最高刷新率（如 120Hz），
 ///   避免部分 Android 高刷机型（如 HyperOS/MIUI）在 `preferredDisplayModeId == 0` 时被系统锁在 60Hz。
-@visibleForTesting
 DisplayMode selectPreferredDisplayMode(
   List<DisplayMode> modes, {
   String? storedMode,

@@ -2,12 +2,15 @@ import 'package:flutter/material.dart';
 import 'package:flutter_modular/flutter_modular.dart';
 import 'package:kazumi/bean/widget/error_widget.dart';
 import 'package:kazumi/bean/widget/image_preview.dart';
+import 'package:kazumi/pages/bili/bili_dynamic_page.dart';
+import 'package:kazumi/pages/bili/bili_history_page.dart';
 import 'package:kazumi/pages/bili/bili_home_page.dart';
 import 'package:kazumi/pages/bili/bili_live_page.dart';
 import 'package:kazumi/pages/bili/bili_login_page.dart';
 import 'package:kazumi/pages/bili/bili_module.dart';
 import 'package:kazumi/pages/bili/bili_player_page.dart';
 import 'package:kazumi/pages/bili/bili_search_page.dart';
+import 'package:kazumi/pages/bili/bili_toview_page.dart';
 import 'package:kazumi/pages/bili/bili_video_page.dart';
 import 'package:kazumi/pages/collect/collect_module.dart';
 import 'package:kazumi/pages/collect/collect_page.dart';
@@ -44,6 +47,7 @@ import 'package:kazumi/services/bili/bili_danmaku.dart';
 import 'package:kazumi/services/bili/bili_live.dart';
 import 'package:kazumi/services/bili/bili_live_danmaku.dart';
 import 'package:kazumi/services/bili/bili_search.dart';
+import 'package:kazumi/services/bili/bili_toview_store.dart';
 import 'package:kazumi/services/bili/bili_video.dart';
 import 'package:kazumi/services/jellyfin/jellyfin_playback_reporter.dart';
 import 'package:kazumi/services/jellyfin/jellyfin_service.dart';
@@ -197,6 +201,21 @@ final indexModule = createModule(
         ),
       )
       ..route(
+        '/bili/history',
+        child: (context, state) =>
+            BiliHistoryPage(toview: inject<BiliToviewStore>()),
+      )
+      ..route(
+        '/bili/toview',
+        child: (context, state) =>
+            BiliToviewPage(store: inject<BiliToviewStore>()),
+      )
+      ..route(
+        '/bili/dynamic',
+        child: (context, state) =>
+            BiliDynamicPage(auth: inject<BiliAuthService>()),
+      )
+      ..route(
         '/bili/video',
         child: (context, state) {
           final args = state.arguments;
@@ -218,6 +237,7 @@ final indexModule = createModule(
           }
           return BiliVideoDetailPage(
             args: resolved,
+            toview: inject<BiliToviewStore>(),
             authService: inject<BiliAuthService>(),
             videoService: inject<BiliVideoService>(),
             commentService: inject<BiliCommentService>(),
@@ -234,6 +254,7 @@ final indexModule = createModule(
           }
           return BiliPlayerPage(
             args: args,
+            toview: inject<BiliToviewStore>(),
             authService: inject<BiliAuthService>(),
             videoService: inject<BiliVideoService>(),
             danmakuService: inject<BiliDanmakuService>(),

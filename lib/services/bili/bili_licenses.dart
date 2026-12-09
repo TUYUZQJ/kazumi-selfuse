@@ -36,7 +36,7 @@ Licensed under the GNU General Public License v3.0 (GPL-3.0).
 https://github.com/guozhigq/pilipala
 
 Referenced for Dart WBI parameter encoding, DASH stream/CDN prioritization,
-QR login cookie parsing, and Bilibili playback/comment interaction patterns.''',
+QR login cookie parsing, video playback/comments, history and dynamics.''',
     );
     yield const LicenseEntryWithLineBreaks(
       <String>['BiliSail (reference)'],
@@ -45,7 +45,7 @@ Licensed under the GNU General Public License v3.0 (GPL-3.0).
 https://github.com/CKopoer/BiliSail
 
 Referenced for layered Bilibili service architecture, DASH dual-track playback
-adaptation, and QR login authentication flow.''',
+adaptation, QR login, watch history and watch-later behavior.''',
     );
     yield const LicenseEntryWithLineBreaks(
       <String>['bilibili-API-collect (documentation reference)'],
@@ -54,7 +54,8 @@ https://github.com/SocialSisterYi/bilibili-API-collect
 
 Community documentation referenced for WBI signing, QR login, playurl DASH,
 live streaming & message stream binary protocol, comments cursor pagination,
-and XML danmaku endpoints.''',
+XML danmaku endpoints, watch history, watch later and dynamics.
+https://github.com/bilibili-plugins/bilibili-api-collect''',
     );
   });
 }

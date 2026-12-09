@@ -294,15 +294,15 @@ Copy-Item $apk "<release-dir>\$name" -Force
 
 App 会自动探测多个更新源（设置里可配，默认 `http://192.168.1.10:8899/` 与 `http://100.x.x.x:8899/`）。
 
-### 8.4 ⚠️ 已知坑：ABI 没过滤
+### 8.4 Android ABI 打包配置
 
-最近一次 `--target-platform android-arm64` 构建的 APK **内部仍含 3 个 ABI**（arm64-v8a / armeabi-v7a / x86_64），说明该参数没生效或另有构建覆盖。想真正瘦身要在 `android/app/build.gradle` 加：
+旧版使用 `--target-platform android-arm64` 时，APK 仍带有依赖提供的 armeabi-v7a / x86_64 原生库。Flutter 的参数选择 Dart AOT 和引擎目标架构，Gradle 的 ABI 过滤控制 APK 实际打包的原生库。自用版现在由 `android/app/build.gradle` 限制为 arm64：
 
 ```gradle
 defaultConfig { ndk { abiFilters 'arm64-v8a' } }
 ```
 
-或改用 `--split-per-abi`（会产出多个 APK，需改 `update.json` 指向 arm64 那个）。
+`android/gradle.properties` 里的 `disable-abi-filtering=true` 阻止 Flutter Gradle 插件重置自定义过滤规则。可用 `tool/check_android_apk.py` 检查 profile APK 中的实际架构。
 
 ---
 
@@ -425,7 +425,6 @@ defaultConfig { ndk { abiFilters 'arm64-v8a' } }
 ### 11.3 架构债
 
 - [ ] 工作区 187 个文件未提交（**最高优先**，见 §14）
-- [ ] ABI 未过滤，APK 含 3 个架构（见 §8.4）
 - [ ] H1 的两套本地文件界面需要合并
 - [ ] `upstream_features_test.dart` 卡死
 

@@ -39,10 +39,8 @@ class _TestPathProvider extends PathProviderPlatform {
 // ============================================================================
 
 class _InMemoryStore implements BiliCredentialStore {
-  _InMemoryStore({
-    BiliCredentials? credentials,
-    this.cachedUser,
-  }) : credentials = credentials ?? BiliCredentials.empty;
+  _InMemoryStore({BiliCredentials? credentials})
+    : credentials = credentials ?? BiliCredentials.empty;
 
   BiliCredentials credentials;
   BiliUserInfo? cachedUser;
@@ -420,9 +418,6 @@ class _FakeLiveDanmakuService extends BiliLiveDanmakuService {
 }
 
 class _FakeLiveSocket implements BiliLiveSocketConnection {
-  _FakeLiveSocket({this.autoReplyAuthOk = true});
-
-  final bool autoReplyAuthOk;
   final StreamController<Uint8List> _incoming =
       StreamController<Uint8List>.broadcast();
   final List<Uint8List> sentPackets = <Uint8List>[];
@@ -438,7 +433,7 @@ class _FakeLiveSocket implements BiliLiveSocketConnection {
   @override
   void add(Uint8List bytes) {
     sentPackets.add(bytes);
-    if (autoReplyAuthOk && bytes.length >= BiliLiveDanmakuPacketCodec.headerLength) {
+    if (bytes.length >= BiliLiveDanmakuPacketCodec.headerLength) {
       final op = ByteData.sublistView(bytes).getUint32(8, Endian.big);
       if (op == BiliLiveDanmakuPacketCodec.opAuth) {
         scheduleMicrotask(() {

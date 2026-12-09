@@ -1,6 +1,8 @@
 # Kazumi 自建更新源自动更新文档（Auto Update）
 
-> 适用对象：Kazumi 自建分支（包名 `com.predidit.kazumi`，Flutter `3.50.1`，基线版本 `2.4.7+20407`）。  
+> 适用对象：Kazumi 自建分支（当前包名 `com.predidit.kazumi.selfuse`，Flutter `3.50.1`）。
+
+从 Android 2.9.11（旧包名 `com.predidit.kazumi`）迁移时，系统会将新包作为独立应用安装。先在旧版进入「设置 → 其他 → 备份与恢复 → 导出配置备份」，将 JSON 保存到两版均可访问的位置。安装并打开「Kazumi 自用版」，在同一设置入口选择「从备份文件恢复」。如导出时勾选了敏感凭据，恢复时需要原备份密码。离线下载、私有缓存和系统存储授权需单独处理。确认恢复完成后，再决定是否卸载旧版。
 > 核心原则：**零 GitHub Releases 依赖**、**零新增 `pubspec.yaml` 依赖**、**零 Hive `TypeAdapter` 变更**、**禁止静默安装**。更新清单 `update.json` 与 APK 均存放于自建目录 `<release-dir>\`，通过 HTTP 在局域网（LAN）与 Tailscale 私有网络提供服务。
 
 ---
@@ -270,7 +272,7 @@ Write-Host "  SHA-256 : $sha256"
 
 本更新系统有意**不引入**额外的清单非对称签名（如 Ed25519 / RSA 公钥验签）第三方加密依赖，基于以下安全模型与工程权衡：
 
-1. **Android 系统级 APK 证书强制校验**：在覆盖升级已安装的 `com.predidit.kazumi` 时，Android PackageInstaller 会强制校验新 APK 的 v2/v3 APK Signature 与当前已安装应用完全一致。即便攻击者篡改了 `update.json` 与对应 `sha256`，只要没有持有与原 APK 相同的私钥，系统安装器也会直接拒绝覆盖安装。
+1. **Android 系统级 APK 证书强制校验**：同一包名覆盖升级时，Android PackageInstaller 会校验新 APK 与已安装应用的签名兼容性。首次迁移到新包名属于新安装，系统不会用旧应用的签名验证新应用。
 2. **强制流式 SHA-256 校验**：确保下载包未被传输截断、断点续传拼接错位或中间缓存污染。
 3. **私有网络与加密隧道边界**：自建更新源面向个人局域网或 Tailscale（底层由 WireGuard 提供端到端加密与节点身份认证），而非开放公网匿名镜像。
 4. **人工确认 + 零依赖开销**：严禁静默安装，结合上述多层校验已形成完整的完整性与防篡改闭环，同时保持 `pubspec.yaml` **零新增第三方依赖**与 **0 字节包体积增长**。
@@ -285,7 +287,7 @@ Write-Host "  SHA-256 : $sha256"
 
 - **类实现**：`android/app/src/main/kotlin/com/example/kazumi/UpdateFileProvider.kt`（继承 `androidx.core.content.FileProvider`）。
 - **Manifest 声明**（`android/app/src/main/AndroidManifest.xml`）：
-  - `android:authorities="${applicationId}.update.fileprovider"`（实际解析为 `com.predidit.kazumi.update.fileprovider`）
+  - `android:authorities="${applicationId}.update.fileprovider"`（实际解析为 `com.predidit.kazumi.selfuse.update.fileprovider`）
   - `android:exported="false"`、`android:grantUriPermissions="true"`
 - **最小权限路径白名单**（`android/app/src/main/res/xml/update_file_paths.xml`）：仅暴露应用私有缓存目录（`cache-path` 下的 `updates/` 与 `.`），不暴露外部存储或应用数据目录。
 
@@ -302,7 +304,7 @@ Flutter 侧通过 `AndroidApkInstaller`（`lib/services/update/android_apk_insta
 - `AndroidManifest.xml` 已声明 `<uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />`。
 - 当用户点击「立即安装」时：
   1. 先调用 `PackageManager.canRequestPackageInstalls()` 检测当前授权状态（Android 7.1 及以下默认返回 `true`）。
-  2. 若尚未授权，App 弹窗向用户说明需要「允许安装未知应用」权限，确认后跳转至本应用专属的 `Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES`（URI：`package:com.predidit.kazumi`；若个别定制 ROM 缺少该 Activity，则自动回退至 `Settings.ACTION_SECURITY_SETTINGS`）。
+  2. 若尚未授权，App 弹窗向用户说明需要「允许安装未知应用」权限，确认后跳转至本应用专属的 `Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES`（URI 为 `package:com.predidit.kazumi.selfuse`，由运行时包名生成。若定制 ROM 缺少该 Activity，则回退至 `Settings.ACTION_SECURITY_SETTINGS`）。
   3. 用户授权并返回 Kazumi 后，`MainActivity.onActivityResult`（requestCode `53030`）重新查询 `canRequestPackageInstalls()`（兼容系统设置页即便授权成功也常返回 `RESULT_CANCELED` 的特性），若已通过授权则**自动续接调起系统安装器**，无需用户再次点击。
 
 ---

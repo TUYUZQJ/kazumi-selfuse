@@ -442,6 +442,29 @@ class _BiliHomePageState extends State<BiliHomePage> {
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
           _buildSessionHeader(context),
+          Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 8),
+            child: Wrap(
+              alignment: WrapAlignment.spaceEvenly,
+              children: [
+                TextButton.icon(
+                  onPressed: () => context.pushNamed('/bili/history'),
+                  icon: const Icon(Icons.history_rounded),
+                  label: const Text('历史'),
+                ),
+                TextButton.icon(
+                  onPressed: () => context.pushNamed('/bili/toview'),
+                  icon: const Icon(Icons.watch_later_outlined),
+                  label: const Text('稍后再看'),
+                ),
+                TextButton.icon(
+                  onPressed: () => context.pushNamed('/bili/dynamic'),
+                  icon: const Icon(Icons.dynamic_feed_outlined),
+                  label: const Text('动态'),
+                ),
+              ],
+            ),
+          ),
           _buildSectionBar(context, sections, effectiveSection),
           Expanded(
             child: LayoutBuilder(

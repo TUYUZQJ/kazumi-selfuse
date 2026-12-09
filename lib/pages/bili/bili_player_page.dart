@@ -16,12 +16,14 @@ import 'package:kazumi/modules/danmaku/danmaku_module.dart';
 import 'package:kazumi/pages/bili/bili_playback_adapter.dart';
 import 'package:kazumi/pages/bili/bili_widgets/bili_formatters.dart';
 import 'package:kazumi/pages/bili/bili_widgets/bili_quality_sheet.dart';
+import 'package:kazumi/pages/bili/bili_widgets/bili_toview_button.dart';
 import 'package:kazumi/pages/download/download_controller.dart';
 import 'package:kazumi/pages/player/controller/player_danmaku_controller.dart';
 import 'package:kazumi/services/bili/bili_auth.dart';
 import 'package:kazumi/services/bili/bili_client.dart';
 import 'package:kazumi/services/bili/bili_danmaku.dart';
 import 'package:kazumi/services/bili/bili_models.dart';
+import 'package:kazumi/services/bili/bili_toview_store.dart';
 import 'package:kazumi/services/bili/bili_video.dart';
 import 'package:kazumi/services/logging/logger.dart';
 import 'package:kazumi/services/storage/storage.dart';
@@ -61,6 +63,7 @@ class BiliPlayerPage extends StatefulWidget {
     super.key,
     required this.args,
     this.authService,
+    this.toview,
     this.videoService,
     this.danmakuService,
     this.danmakuController,
@@ -70,6 +73,7 @@ class BiliPlayerPage extends StatefulWidget {
 
   final BiliPlayerRouteArgs args;
   final BiliAuthService? authService;
+  final BiliToviewStore? toview;
   final BiliVideoService? videoService;
   final BiliDanmakuService? danmakuService;
   final PlayerDanmakuController? danmakuController;
@@ -133,6 +137,7 @@ class _BiliPlayerPageState extends State<BiliPlayerPage> {
             initialQn: widget.args.initialQn,
             isFullscreen: true,
             authService: widget.authService,
+            toview: widget.toview,
             videoService: widget.videoService,
             danmakuService: widget.danmakuService,
             danmakuController: widget.danmakuController,
@@ -168,6 +173,7 @@ class BiliPlayerView extends StatefulWidget {
     this.autoPlay = true,
     this.useDanmakuOverride,
     this.authService,
+    this.toview,
     this.videoService,
     this.danmakuService,
     this.danmakuController,
@@ -192,6 +198,7 @@ class BiliPlayerView extends StatefulWidget {
   final bool autoPlay;
   final bool? useDanmakuOverride;
   final BiliAuthService? authService;
+  final BiliToviewStore? toview;
   final BiliVideoService? videoService;
   final BiliDanmakuService? danmakuService;
   final PlayerDanmakuController? danmakuController;
@@ -382,10 +389,10 @@ class BiliPlayerViewState extends State<BiliPlayerView> {
       _degradeBannerDismissed = false;
       _resolvedSource = null;
       _playUrlResult = null;
-      _position = Duration.zero;
+      _position = widget.initialPosition;
       _duration = Duration.zero;
-      _pendingStartPosition = null;
-      unawaited(_loadVideoAndDanmaku(startAt: Duration.zero));
+      _pendingStartPosition = _position > Duration.zero ? _position : null;
+      unawaited(_loadVideoAndDanmaku(startAt: widget.initialPosition));
     }
   }
 
@@ -1202,6 +1209,24 @@ class BiliPlayerViewState extends State<BiliPlayerView> {
                   ),
                 ),
               ),
+              if (widget.toview != null && !widget.isBangumi &&
+                  (widget.aid > 0 || widget.bvid.isNotEmpty))
+                BiliToviewButton(
+                  store: widget.toview!,
+                  onLogin: _openLogin,
+                  color: Colors.white,
+                  video: BiliVideoSummary(
+                    aid: widget.aid,
+                    bvid: widget.bvid,
+                    cid: widget.cid,
+                    title: widget.title,
+                    cover: widget.cover,
+                    duration: _duration.inSeconds,
+                    pubdate: 0,
+                    owner: const BiliOwner(mid: 0, name: ''),
+                    stat: const BiliVideoStat(),
+                  ),
+                ),
               if (source != null)
                 Padding(
                   padding: const EdgeInsets.only(right: 4),

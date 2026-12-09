@@ -1,7 +1,7 @@
 name: kazumi
 description: "A new Flutter project."
 publish_to: "none"
-version: 2.9.11+21011
+version: 2.9.12+21012
 environment:
   sdk: ">=3.10.0 <4.0.0"
   flutter: ">=3.50.1"
@@ -131,10 +131,10 @@ flutter_launcher_icons:
   adaptive_icon_monochrome: assets/images/logo/logo_android.png
   macos:
     generate: true
-    image_path: assets/images/logo/logo_rounded.png
+    image_path: assets/branding/logo_rounded.png
   windows:
     generate: true
-    image_path: assets/images/logo/logo_rounded.png
+    image_path: assets/branding/logo_rounded.png
     icon_size: 256
 
 flutter_native_splash:
@@ -148,8 +148,9 @@ flutter_native_splash:
 
 msix_config:
   display_name: Kazumi
+  identity_name: com.predidit.kazumi.selfuse
   publisher: CN=SignPath Foundation, O=SignPath Foundation, L=Lewes, S=Delaware, C=US
-  logo_path: assets/images/logo/logo_rounded.png
+  logo_path: assets/branding/logo_rounded.png
   sign_msix: false
   install_certificate: false
   build_windows: false
@@ -160,7 +161,16 @@ flutter:
   assets:
     - assets/images/
     - assets/shaders/
-    - assets/images/logo/
+    - path: assets/images/logo/logo_ios.png
+      platforms: [ios]
+    - path: assets/images/logo/logo_lanczos.ico
+      platforms: [windows]
+    - path: assets/images/logo/logo_linux.png
+      platforms: [linux]
+    - path: assets/images/logo/logo_rounded.png
+      platforms: [linux, macos]
+    - path: assets/images/logo/logo_windows.ico
+      platforms: [windows]
     - assets/statements/
     - licenses/ech_http/
   fonts:

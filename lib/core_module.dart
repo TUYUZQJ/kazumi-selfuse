@@ -25,6 +25,7 @@ import 'package:kazumi/services/bili/bili_danmaku.dart';
 import 'package:kazumi/services/bili/bili_live.dart';
 import 'package:kazumi/services/bili/bili_live_danmaku.dart';
 import 'package:kazumi/services/bili/bili_search.dart';
+import 'package:kazumi/services/bili/bili_toview_store.dart';
 import 'package:kazumi/services/bili/bili_video.dart';
 import 'package:kazumi/services/download/download_manager.dart';
 import 'package:kazumi/services/jellyfin/jellyfin_playback_reporter.dart';
@@ -85,6 +86,7 @@ final coreModule = createModule(
       ..addSingleton<NeoSekaiService>(NeoSekaiService.new)
       ..addSingleton<BiliAuthService>(BiliAuthService.new)
       ..addSingleton<BiliClient>((BiliAuthService auth) => auth.client)
+      ..addSingleton<BiliToviewStore>(BiliToviewStore.new)
       ..addSingleton<BiliSearchService>(
         (BiliClient client) => BiliSearchService(client),
       )

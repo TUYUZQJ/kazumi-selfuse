@@ -133,25 +133,15 @@ class _PanelHarness extends StatefulWidget {
   const _PanelHarness({
     required this.playerController,
     required this.videoPageController,
-    this.fillsWindow = true,
     this.onTrackSubtitleSheetOpened,
-    this.onDanmakuSwitchOpened,
     this.onVideoInfoOpened,
-    this.onSyncPlayOpened,
-    this.onExternalSubtitlePicked,
-    this.onSpeedSelected,
     this.onDecodeModeSelected,
   });
 
   final PlayerController playerController;
   final VideoPageController videoPageController;
-  final bool fillsWindow;
   final VoidCallback? onTrackSubtitleSheetOpened;
-  final VoidCallback? onDanmakuSwitchOpened;
   final VoidCallback? onVideoInfoOpened;
-  final VoidCallback? onSyncPlayOpened;
-  final VoidCallback? onExternalSubtitlePicked;
-  final ValueChanged<double>? onSpeedSelected;
   final VoidCallback? onDecodeModeSelected;
 
   @override
@@ -181,13 +171,12 @@ class _PanelHarnessState extends State<_PanelHarness>
       body: PlayerItemPanel(
         playerController: widget.playerController,
         videoPageController: widget.videoPageController,
-        fillsWindow: widget.fillsWindow,
+        fillsWindow: true,
         onBackPressed: () {},
         setPlaybackSpeed: (speed) async {
           widget.playerController.playback.playerSpeed = speed;
-          widget.onSpeedSelected?.call(speed);
         },
-        showDanmakuSwitch: () => widget.onDanmakuSwitchOpened?.call(),
+        showDanmakuSwitch: () {},
         handleFullscreen: () {},
         enterAndroidPictureInPicture: () async {},
         handleScreenShot: () {},
@@ -209,14 +198,12 @@ class _PanelHarnessState extends State<_PanelHarness>
         handleDanmaku: () {},
         skipOP: () {},
         showVideoInfo: () => widget.onVideoInfoOpened?.call(),
-        showSyncPlayPanel: () => widget.onSyncPlayOpened?.call(),
+        showSyncPlayPanel: () {},
         pauseForTimedShutdown: () {},
         showTrackSubtitleSheet: ({int initialTabIndex = 0}) {
           widget.onTrackSubtitleSheetOpened?.call();
         },
-        pickExternalSubtitle: () async {
-          widget.onExternalSubtitlePicked?.call();
-        },
+        pickExternalSubtitle: () async {},
         disableAnimations: true,
       ),
     );

@@ -60,9 +60,9 @@ class MainActivity: AudioServiceActivity() {
     private var originalWindowBackground: Drawable? = null
     private var windowBackgroundOverridden = false
 
-    private val actionPipPlayPause = "com.predidit.kazumi.pip.PLAY_PAUSE"
-    private val actionPipForward = "com.predidit.kazumi.pip.FORWARD"
-    private val actionPipToggleDanmaku = "com.predidit.kazumi.pip.TOGGLE_DANMAKU"
+    private val actionPipPlayPause get() = "$packageName.pip.PLAY_PAUSE"
+    private val actionPipForward get() = "$packageName.pip.FORWARD"
+    private val actionPipToggleDanmaku get() = "$packageName.pip.TOGGLE_DANMAKU"
 
     // Ratios outside [1:2.39, 2.39:1] make enterPictureInPictureMode throw.
     private val maxPipAspectRatio = 2.39f
