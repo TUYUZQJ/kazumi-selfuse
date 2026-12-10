@@ -1,5 +1,8 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:flutter_modular/flutter_modular.dart';
+import 'package:kazumi/pages/bili/bili_playback_adapter.dart';
 import 'package:kazumi/pages/bili/bili_player_page.dart';
 import 'package:kazumi/pages/bili/bili_video_page.dart';
 import 'package:kazumi/pages/bili/bili_widgets/bili_activity_list.dart';
@@ -8,6 +11,7 @@ import 'package:kazumi/pages/bili/bili_widgets/bili_toview_button.dart';
 import 'package:kazumi/services/bili/bili_activity.dart';
 import 'package:kazumi/services/bili/bili_models.dart';
 import 'package:kazumi/services/bili/bili_toview_store.dart';
+import 'package:kazumi/services/bili/bili_video.dart';
 
 String biliHistoryDay(DateTime viewedAt, DateTime now) {
   final date = DateUtils.dateOnly(viewedAt.toLocal());
@@ -76,11 +80,32 @@ class _HistoryTile extends StatefulWidget {
 class _HistoryTileState extends State<_HistoryTile> {
   bool _deleting = false;
 
+  static BiliVideoService? _tryInjectVideoService() {
+    try {
+      return inject<BiliVideoService>();
+    } catch (_) {
+      return null;
+    }
+  }
+
   void _open() {
     final entry = widget.entry;
     final video = entry.video;
     final start = Duration(seconds: entry.progress < 0 ? 0 : entry.progress);
+    final videoService = _tryInjectVideoService();
     if (entry.business == 'pgc') {
+      final trace = BiliPlaybackStartupTrace(
+        videoKey: 'ep:${entry.episodeId}:cid:${video.cid}',
+      );
+      if (videoService != null && (entry.episodeId > 0 || video.cid > 0)) {
+        unawaited(
+          videoService.prefetchBangumiPlayUrl(
+            epId: entry.episodeId > 0 ? entry.episodeId : null,
+            cid: video.cid > 0 ? video.cid : null,
+            aid: video.aid > 0 ? video.aid : null,
+          ),
+        );
+      }
       context.pushNamed(
         '/bili/player',
         arguments: BiliPlayerRouteArgs(
@@ -91,14 +116,23 @@ class _HistoryTileState extends State<_HistoryTile> {
           title: video.title,
           cover: video.cover,
           initialPosition: start,
+          startupTrace: trace,
         ),
       );
     } else {
+      final trace = BiliPlaybackStartupTrace(
+        videoKey:
+            '${video.bvid.isNotEmpty ? video.bvid : 'av${video.aid}'}:${video.cid}',
+      );
+      if (videoService != null) {
+        unawaited(videoService.prefetchVideoSummary(video));
+      }
       context.pushNamed(
         '/bili/video',
         arguments: BiliVideoRouteArgs.fromSummary(
           video,
           initialPosition: start,
+          startupTrace: trace,
         ),
       );
     }

@@ -2,17 +2,28 @@
 //
 // 接口与 fnval=4048 参数规范参考 SocialSisterYi/bilibili-API-collect 及 PiliPala / BiliSail（GPL-3.0）。
 
+import 'dart:async';
+
 import 'package:dio/dio.dart';
 import 'package:kazumi/services/bili/bili_auth.dart';
 import 'package:kazumi/services/bili/bili_client.dart';
 import 'package:kazumi/services/bili/bili_models.dart';
+import 'package:kazumi/services/bili/bili_playurl_cache.dart';
 import 'package:kazumi/services/storage/storage.dart';
+
+export 'package:kazumi/services/bili/bili_playurl_cache.dart';
 
 class BiliVideoService {
   BiliVideoService(
     this._client, {
     BiliAuthService? authService,
-  }) : _authService = authService;
+    BiliPlayUrlCache? playUrlCache,
+    this.prefetchTimeout = defaultPrefetchTimeout,
+  })  : _authService = authService,
+        _playUrlCache = playUrlCache ?? BiliPlayUrlCache();
+
+  /// 弱网下后台预取的默认超时上限（避免卡片预取长期占死在途去重槽位）。
+  static const Duration defaultPrefetchTimeout = Duration(seconds: 6);
 
   static const String viewEndpoint =
       '${BiliClient.apiBaseUrl}/x/web-interface/view';
@@ -39,6 +50,19 @@ class BiliVideoService {
 
   final BiliClient _client;
   final BiliAuthService? _authService;
+  final BiliPlayUrlCache _playUrlCache;
+  final Duration prefetchTimeout;
+  final Map<BiliPlayUrlCacheKey, Future<BiliPlayUrlResult>> _inFlightPlayUrl =
+      <BiliPlayUrlCacheKey, Future<BiliPlayUrlResult>>{};
+  final Map<BiliPlayUrlCacheKey, CancelToken> _inFlightCancelTokens =
+      <BiliPlayUrlCacheKey, CancelToken>{};
+  int _cacheEpoch = 0;
+
+  /// 短期 playurl 预取缓存（供播放页命中与测试校验）。
+  BiliPlayUrlCache get playUrlCache => _playUrlCache;
+
+  /// 当前在途去重的 playurl 预取请求数（供诊断与测试校验）。
+  int get inFlightPlayUrlCount => _inFlightPlayUrl.length;
 
   bool get _isLoggedIn =>
       _authService?.isLoggedIn ?? _client.currentCredentials.isLoggedIn;
@@ -353,6 +377,448 @@ class BiliVideoService {
       );
     }
     return parsed;
+  }
+
+  /// 计算某次 playurl 请求对应的短期缓存键（统一按账号权限层级与有效 qn 归并）。
+  BiliPlayUrlCacheKey resolvePlayUrlCacheKey({
+    required bool isBangumi,
+    String? bvid,
+    int? aid,
+    int? epId,
+    int cid = 0,
+    int? preferredQn,
+    int? maxQualityCap,
+    bool dash = true,
+    bool? isLoggedInOverride,
+    bool? isVipOverride,
+  }) {
+    final loggedIn = isLoggedInOverride ?? _isLoggedIn;
+    final vip = loggedIn && (isVipOverride ?? _isVip);
+    final reqParams = resolvePlayUrlRequestParams(
+      preferredQn: preferredQn,
+      isLoggedIn: loggedIn,
+      isVip: vip,
+      maxQualityCap: maxQualityCap,
+      dash: dash,
+    );
+    return BiliPlayUrlCacheKey.resolve(
+      isBangumi: isBangumi,
+      bvid: bvid,
+      aid: aid,
+      epId: epId,
+      cid: cid,
+      qn: reqParams.qn,
+      isLoggedIn: loggedIn,
+      isVip: vip,
+      userScope: _client.currentCredentials.dedeUserId,
+      fnval: reqParams.fnval,
+      dash: dash,
+    );
+  }
+
+  /// 按视频摘要触发默认清晰度预取（仅在摘要已带有效 `cid` 时生效，卡片点击入口统一复用）。
+  Future<BiliPlayUrlResult?> prefetchVideoSummary(BiliVideoSummary video) {
+    if (video.cid <= 0) {
+      return Future<BiliPlayUrlResult?>.value(null);
+    }
+    return prefetchPlayUrl(
+      bvid: video.bvid.isNotEmpty ? video.bvid : null,
+      aid: video.aid > 0 ? video.aid : null,
+      cid: video.cid,
+    );
+  }
+
+  /// 预取普通稿件默认清晰度 playurl（视频卡片点击时 / 详情页 onLoad 时调用）。
+  ///
+  /// - 命中有效缓存时直接返回，不重复发起网络请求；
+  /// - 同键已有在途预取请求时自动合并去重（避免快速连点打出多条请求）；
+  /// - 预取失败静默返回 null 且不污染缓存，由播放页后续按正常错误流处理。
+  Future<BiliPlayUrlResult?> prefetchPlayUrl({
+    String? bvid,
+    int? aid,
+    required int cid,
+    int? preferredQn,
+    int? maxQualityCap,
+    bool dash = true,
+    bool? isLoggedInOverride,
+    bool? isVipOverride,
+  }) async {
+    final hasId = (bvid ?? '').trim().isNotEmpty || (aid ?? 0) > 0;
+    if (!hasId || cid <= 0) {
+      return null;
+    }
+    final key = resolvePlayUrlCacheKey(
+      isBangumi: false,
+      bvid: bvid,
+      aid: aid,
+      cid: cid,
+      preferredQn: preferredQn,
+      maxQualityCap: maxQualityCap,
+      dash: dash,
+      isLoggedInOverride: isLoggedInOverride,
+      isVipOverride: isVipOverride,
+    );
+    final cached = _playUrlCache.get(key);
+    if (cached != null) {
+      return cached;
+    }
+    final existing = _inFlightPlayUrl[key];
+    if (existing != null) {
+      try {
+        return await existing;
+      } catch (_) {
+        return null;
+      }
+    }
+    final pending = _startAndCacheInFlight(
+      key,
+      (prefetchToken) => fetchPlayUrl(
+        bvid: bvid,
+        aid: aid,
+        cid: cid,
+        preferredQn: preferredQn,
+        maxQualityCap: maxQualityCap,
+        dash: dash,
+        isLoggedInOverride: isLoggedInOverride,
+        isVipOverride: isVipOverride,
+        cancelToken: prefetchToken,
+      ),
+    );
+    try {
+      return await pending;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  /// 预取番剧（PGC）默认清晰度 playurl。
+  Future<BiliPlayUrlResult?> prefetchBangumiPlayUrl({
+    int? epId,
+    int? cid,
+    int? aid,
+    int? preferredQn,
+    int? maxQualityCap,
+    bool dash = true,
+    bool? isLoggedInOverride,
+    bool? isVipOverride,
+  }) async {
+    if ((epId ?? 0) <= 0 && (cid ?? 0) <= 0) {
+      return null;
+    }
+    final key = resolvePlayUrlCacheKey(
+      isBangumi: true,
+      epId: epId,
+      cid: cid ?? 0,
+      aid: aid,
+      preferredQn: preferredQn,
+      maxQualityCap: maxQualityCap,
+      dash: dash,
+      isLoggedInOverride: isLoggedInOverride,
+      isVipOverride: isVipOverride,
+    );
+    final cached = _playUrlCache.get(key);
+    if (cached != null) {
+      return cached;
+    }
+    final existing = _inFlightPlayUrl[key];
+    if (existing != null) {
+      try {
+        return await existing;
+      } catch (_) {
+        return null;
+      }
+    }
+    final pending = _startAndCacheInFlight(
+      key,
+      (prefetchToken) => fetchBangumiPlayUrl(
+        epId: epId,
+        cid: cid,
+        aid: aid,
+        preferredQn: preferredQn,
+        maxQualityCap: maxQualityCap,
+        dash: dash,
+        isLoggedInOverride: isLoggedInOverride,
+        isVipOverride: isVipOverride,
+        cancelToken: prefetchToken,
+      ),
+    );
+    try {
+      return await pending;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  /// 播放页优先读取短期缓存 / 在途预取的普通稿件 playurl；未命中或强制刷新时走网络并回填缓存。
+  Future<BiliPlayUrlFetchResult> fetchPlayUrlCached({
+    String? bvid,
+    int? aid,
+    required int cid,
+    int? preferredQn,
+    int? maxQualityCap,
+    bool dash = true,
+    bool? isLoggedInOverride,
+    bool? isVipOverride,
+    bool forceRefresh = false,
+    CancelToken? cancelToken,
+  }) async {
+    final key = resolvePlayUrlCacheKey(
+      isBangumi: false,
+      bvid: bvid,
+      aid: aid,
+      cid: cid,
+      preferredQn: preferredQn,
+      maxQualityCap: maxQualityCap,
+      dash: dash,
+      isLoggedInOverride: isLoggedInOverride,
+      isVipOverride: isVipOverride,
+    );
+    if (forceRefresh) {
+      _cacheEpoch++;
+      _playUrlCache.invalidate(key);
+      _cancelAndRemoveInFlight(key, 'force_refresh');
+    } else {
+      final cached = _playUrlCache.get(key);
+      if (cached != null) {
+        return BiliPlayUrlFetchResult(
+          result: cached,
+          source: BiliPlayUrlCacheSource.memoryCache,
+        );
+      }
+      final inFlight = _inFlightPlayUrl[key];
+      if (inFlight != null) {
+        final result = await _awaitWithCancelToken(inFlight, cancelToken);
+        return BiliPlayUrlFetchResult(
+          result: result,
+          source: BiliPlayUrlCacheSource.inFlightPrefetch,
+        );
+      }
+    }
+
+    final startEpoch = _cacheEpoch;
+    final result = await fetchPlayUrl(
+      bvid: bvid,
+      aid: aid,
+      cid: cid,
+      preferredQn: preferredQn,
+      maxQualityCap: maxQualityCap,
+      dash: dash,
+      isLoggedInOverride: isLoggedInOverride,
+      isVipOverride: isVipOverride,
+      cancelToken: cancelToken,
+    );
+    if (_cacheEpoch == startEpoch) {
+      _playUrlCache.put(key, result);
+    }
+    return BiliPlayUrlFetchResult(
+      result: result,
+      source: BiliPlayUrlCacheSource.network,
+    );
+  }
+
+  /// 播放页优先读取短期缓存 / 在途预取的番剧（PGC）playurl；未命中或强制刷新时走网络并回填缓存。
+  Future<BiliPlayUrlFetchResult> fetchBangumiPlayUrlCached({
+    int? epId,
+    int? cid,
+    int? aid,
+    int? preferredQn,
+    int? maxQualityCap,
+    bool dash = true,
+    bool? isLoggedInOverride,
+    bool? isVipOverride,
+    bool forceRefresh = false,
+    CancelToken? cancelToken,
+  }) async {
+    final key = resolvePlayUrlCacheKey(
+      isBangumi: true,
+      epId: epId,
+      cid: cid ?? 0,
+      aid: aid,
+      preferredQn: preferredQn,
+      maxQualityCap: maxQualityCap,
+      dash: dash,
+      isLoggedInOverride: isLoggedInOverride,
+      isVipOverride: isVipOverride,
+    );
+    if (forceRefresh) {
+      _cacheEpoch++;
+      _playUrlCache.invalidate(key);
+      _cancelAndRemoveInFlight(key, 'force_refresh');
+    } else {
+      final cached = _playUrlCache.get(key);
+      if (cached != null) {
+        return BiliPlayUrlFetchResult(
+          result: cached,
+          source: BiliPlayUrlCacheSource.memoryCache,
+        );
+      }
+      final inFlight = _inFlightPlayUrl[key];
+      if (inFlight != null) {
+        final result = await _awaitWithCancelToken(inFlight, cancelToken);
+        return BiliPlayUrlFetchResult(
+          result: result,
+          source: BiliPlayUrlCacheSource.inFlightPrefetch,
+        );
+      }
+    }
+
+    final startEpoch = _cacheEpoch;
+    final result = await fetchBangumiPlayUrl(
+      epId: epId,
+      cid: cid,
+      aid: aid,
+      preferredQn: preferredQn,
+      maxQualityCap: maxQualityCap,
+      dash: dash,
+      isLoggedInOverride: isLoggedInOverride,
+      isVipOverride: isVipOverride,
+      cancelToken: cancelToken,
+    );
+    if (_cacheEpoch == startEpoch) {
+      _playUrlCache.put(key, result);
+    }
+    return BiliPlayUrlFetchResult(
+      result: result,
+      source: BiliPlayUrlCacheSource.network,
+    );
+  }
+
+  /// 失效指定稿件或番剧的 playurl 缓存（遭遇 403/链接失效时调用）。
+  void invalidatePlayUrlCache({
+    required bool isBangumi,
+    String? bvid,
+    int? aid,
+    int? epId,
+    int cid = 0,
+    int? qn,
+  }) {
+    final trimmedBvid = (bvid ?? '').trim();
+    final String contentId;
+    if (isBangumi) {
+      contentId = (epId != null && epId > 0) ? 'ep:$epId' : 'cid:$cid';
+    } else if (trimmedBvid.isNotEmpty) {
+      contentId = 'bv:$trimmedBvid';
+    } else {
+      contentId = 'av:${aid ?? 0}';
+    }
+    bool matches(BiliPlayUrlCacheKey key) {
+      if (key.isBangumi != isBangumi || key.contentId != contentId) {
+        return false;
+      }
+      if (!isBangumi && cid > 0 && key.cid != cid) {
+        return false;
+      }
+      if (qn != null && qn > 0 && key.qn != qn) {
+        return false;
+      }
+      return true;
+    }
+
+    _cacheEpoch++;
+    _playUrlCache.invalidateWhere(matches);
+    final keysToCancel = _inFlightPlayUrl.keys.where(matches).toList();
+    for (final key in keysToCancel) {
+      _cancelAndRemoveInFlight(key, 'invalidated');
+    }
+  }
+
+  /// 清空全部 playurl 预取缓存与在途映射（例如账号登录态变化后调用）。
+  void clearPlayUrlCache() {
+    _cacheEpoch++;
+    _playUrlCache.clear();
+    final keysToCancel = _inFlightPlayUrl.keys.toList();
+    for (final key in keysToCancel) {
+      _cancelAndRemoveInFlight(key, 'cache_cleared');
+    }
+  }
+
+  void _cancelAndRemoveInFlight(BiliPlayUrlCacheKey key, String reason) {
+    _inFlightPlayUrl.remove(key);
+    final token = _inFlightCancelTokens.remove(key);
+    if (token != null && !token.isCancelled) {
+      token.cancel(reason);
+    }
+  }
+
+  Future<BiliPlayUrlResult> _startAndCacheInFlight(
+    BiliPlayUrlCacheKey key,
+    Future<BiliPlayUrlResult> Function(CancelToken prefetchToken) loader,
+  ) {
+    final startEpoch = _cacheEpoch;
+    final prefetchToken = CancelToken();
+    Timer? timeoutTimer;
+    if (prefetchTimeout > Duration.zero) {
+      timeoutTimer = Timer(prefetchTimeout, () {
+        if (!prefetchToken.isCancelled) {
+          prefetchToken.cancel('prefetch_timeout');
+        }
+      });
+    }
+    late final Future<BiliPlayUrlResult> pending;
+    pending = loader(prefetchToken).then((result) {
+      // 仅当本次在途预取未被失效/覆盖时才回填缓存，防止旧请求回写过期数据。
+      if (_cacheEpoch == startEpoch &&
+          identical(_inFlightPlayUrl[key], pending)) {
+        _playUrlCache.put(key, result);
+      }
+      return result;
+    });
+    _inFlightPlayUrl[key] = pending;
+    _inFlightCancelTokens[key] = prefetchToken;
+    // 确保无论成功、失败或超时都清理定时器与在途槽位，不残留失败态也不阻断下次重试。
+    unawaited(
+      pending
+          .then<void>((_) {}, onError: (Object _, StackTrace _) {})
+          .whenComplete(() {
+            timeoutTimer?.cancel();
+            if (identical(_inFlightPlayUrl[key], pending)) {
+              _inFlightPlayUrl.remove(key);
+            }
+            if (identical(_inFlightCancelTokens[key], prefetchToken)) {
+              _inFlightCancelTokens.remove(key);
+            }
+          }),
+    );
+    return pending;
+  }
+
+  Future<T> _awaitWithCancelToken<T>(
+    Future<T> future,
+    CancelToken? cancelToken,
+  ) {
+    if (cancelToken == null) {
+      return future;
+    }
+    if (cancelToken.isCancelled) {
+      return Future<T>.error(
+        cancelToken.cancelError ??
+            DioException.requestCancelled(
+              requestOptions: RequestOptions(path: ''),
+              reason: 'cancelled',
+            ),
+      );
+    }
+    final completer = Completer<T>();
+    future.then(
+      (value) {
+        if (!completer.isCompleted) {
+          completer.complete(value);
+        }
+      },
+      onError: (Object error, StackTrace stackTrace) {
+        if (!completer.isCompleted) {
+          completer.completeError(error, stackTrace);
+        }
+      },
+    );
+    unawaited(
+      cancelToken.whenCancel.then((error) {
+        if (!completer.isCompleted) {
+          completer.completeError(error);
+        }
+      }),
+    );
+    return completer.future;
   }
 
   /// 获取番剧（PGC）剧集详情与分集列表（`/pgc/view/web/season`）。

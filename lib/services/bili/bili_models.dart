@@ -604,6 +604,7 @@ class BiliDynamicEntry {
             : attachedVideo;
 
     id = _asString(json['id_str'], _asString(json['id']));
+    mid = _asInt(author['mid']);
     name = _asString(author['name']);
     avatar = normalizeBiliImageUrl(_asString(author['face']));
     publishedAt = _asInt(author['pub_ts']);
@@ -640,6 +641,7 @@ class BiliDynamicEntry {
   }
 
   late final String id;
+  late final int mid;
   late final String name;
   late final String avatar;
   late final int publishedAt;
@@ -834,6 +836,62 @@ class BiliDashStream {
   /// 视频编码 ID：7=AVC(H.264), 12=HEVC(H.265), 13=AV1。
   final int codecid;
 
+  /// B 站 DASH 标准音轨 ID（AAC 立体声）。
+  static const int audioId64k = 30216;
+  static const int audioId132k = 30232;
+  static const int audioId192k = 30280;
+
+  /// B 站特殊高规音轨 ID（杜比全景声 / Hi-Res FLAC，默认跳过避免声道错位或音量异常）。
+  static const int audioIdDolby = 30250;
+  static const int audioIdHiResFlac = 30251;
+  static const int audioIdDolbySpatial = 30255;
+
+  /// 标准 AAC 音轨默认优先级：192k(30280) > 132k(30232) > 64k(30216)。
+  static const List<int> standardAudioPriority = <int>[
+    audioId192k,
+    audioId132k,
+    audioId64k,
+  ];
+
+  /// 是否为杜比（Dolby Atmos / E-AC-3 / AC-3）音轨。
+  bool get isDolbyAudio {
+    if (id == audioIdDolby || id == audioIdDolbySpatial) {
+      return true;
+    }
+    final lowerCodec = codecs.toLowerCase();
+    final lowerMime = mimeType.toLowerCase();
+    return lowerCodec.contains('ec-3') ||
+        lowerCodec.contains('ac-3') ||
+        lowerCodec.contains('eac3') ||
+        lowerCodec.contains('ac3') ||
+        lowerMime.contains('ec-3') ||
+        lowerMime.contains('dolby');
+  }
+
+  /// 是否为 Hi-Res FLAC 无损音轨。
+  bool get isFlacAudio {
+    if (id == audioIdHiResFlac) {
+      return true;
+    }
+    final lowerCodec = codecs.toLowerCase();
+    final lowerMime = mimeType.toLowerCase();
+    return lowerCodec.contains('flac') || lowerMime.contains('flac');
+  }
+
+  /// 是否为标准 AAC（立体声兼容）音轨。
+  bool get isStandardAacAudio {
+    if (isDolbyAudio || isFlacAudio) {
+      return false;
+    }
+    if (standardAudioPriority.contains(id)) {
+      return true;
+    }
+    final lowerCodec = codecs.toLowerCase();
+    return lowerCodec.isEmpty ||
+        lowerCodec.contains('mp4a') ||
+        lowerCodec.contains('aac');
+  }
+
   /// 全部候选 URL（去重，优先官方 UPOS/CDN，将 PCDN/MCDN/第三方边缘节点降权到末尾）。
   List<String> get preferredUrls {
     final seen = <String>{};
@@ -960,6 +1018,8 @@ class BiliDashMediaSource {
       'videoQuality': video.id,
       'videoCodecid': video.codecid,
       'audioId': audio?.id,
+      'audioCodecs': audio?.codecs,
+      'audioBandwidth': audio?.bandwidth,
       'httpHeaders': Map<String, String>.unmodifiable(headers),
     };
   }
@@ -1005,12 +1065,68 @@ class BiliPlayUrlResult {
   bool get hasPlayableStream =>
       videoStreams.isNotEmpty || durlSegments.isNotEmpty;
 
-  /// 从 DASH 流列表中挑选最佳视频轨与最高码率音频轨。
+  /// 按兼容性与清晰度优先级挑选最佳 DASH 音轨。
+  ///
+  /// 默认跳过杜比全景声（30250）与 Hi-Res FLAC（30251），避免在非专门解码链上出现音量偏小或声道错位：
+  /// 1. 优先标准 AAC：`30280(192k) > 30232(132k) > 30216(64k)`；
+  /// 2. 其次其他非杜比/非 FLAC 音轨（按 bandwidth 降序）；
+  /// 3. 仅当全部可用音轨都为杜比/FLAC（无任何 AAC）时，最后兜底（优先 FLAC 再杜比），避免彻底无声。
+  /// 若显式传入 [allowFlac] / [allowDolby] 为 true，则允许对应高规音轨参与优先选择。
+  BiliDashStream? selectBestAudioStream({
+    bool allowDolby = false,
+    bool allowFlac = false,
+  }) {
+    if (audioStreams.isEmpty) {
+      return null;
+    }
+
+    int audioRank(BiliDashStream stream) {
+      final isFlac = stream.isFlacAudio;
+      final isDolby = stream.isDolbyAudio;
+
+      if (isFlac) {
+        return allowFlac ? 0 : 100;
+      }
+      if (isDolby) {
+        return allowDolby ? 1 : 101;
+      }
+
+      final standardIdx = BiliDashStream.standardAudioPriority.indexOf(
+        stream.id,
+      );
+      if (standardIdx >= 0) {
+        // 标准 AAC 固定排在 10 / 11 / 12（30280 > 30232 > 30216）。
+        return 10 + standardIdx;
+      }
+      if (stream.isStandardAacAudio) {
+        return 20;
+      }
+      return 30;
+    }
+
+    final sortedAudio = List<BiliDashStream>.from(audioStreams)
+      ..sort((a, b) {
+        // 先保证可播地址优先，避免空的 30280 条目遮蔽可播的 30232/30216 导致静音。
+        final aHasUrl = a.preferredUrl.isNotEmpty ? 0 : 1;
+        final bHasUrl = b.preferredUrl.isNotEmpty ? 0 : 1;
+        if (aHasUrl != bHasUrl) return aHasUrl.compareTo(bHasUrl);
+        final rankCmp = audioRank(a).compareTo(audioRank(b));
+        if (rankCmp != 0) return rankCmp;
+        return b.bandwidth.compareTo(a.bandwidth);
+      });
+    final best = sortedAudio.first;
+    return best.preferredUrl.isEmpty ? null : best;
+  }
+
+  /// 从 DASH 流列表中挑选最佳视频轨与兼容标准音频轨。
   ///
   /// [codecPriority] 默认优先 AVC(7) → HEVC(12) → AV1(13)，以保证硬件解码兼容性。
+  /// 音频轨默认优先 `30280 > 30232 > 30216`，跳过杜比（30250）与 FLAC（30251）。
   BiliDashMediaSource? selectDashMedia({
     int? preferredQn,
     List<int> codecPriority = const <int>[7, 12, 13],
+    bool allowDolby = false,
+    bool allowFlac = false,
   }) {
     if (videoStreams.isEmpty) {
       return null;
@@ -1041,12 +1157,10 @@ class BiliPlayUrlResult {
       return b.bandwidth.compareTo(a.bandwidth);
     });
 
-    BiliDashStream? bestAudio;
-    if (audioStreams.isNotEmpty) {
-      final sortedAudio = List<BiliDashStream>.from(audioStreams)
-        ..sort((a, b) => b.bandwidth.compareTo(a.bandwidth));
-      bestAudio = sortedAudio.first;
-    }
+    final bestAudio = selectBestAudioStream(
+      allowDolby: allowDolby,
+      allowFlac: allowFlac,
+    );
 
     return BiliDashMediaSource(
       video: candidates.first,

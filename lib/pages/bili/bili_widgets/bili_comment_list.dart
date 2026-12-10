@@ -6,9 +6,11 @@ import 'dart:async';
 
 import 'package:dio/dio.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter_modular/flutter_modular.dart';
 import 'package:kazumi/bean/card/network_img_layer.dart';
 import 'package:kazumi/bean/widget/network_failure_state.dart';
 import 'package:kazumi/bean/widget/state_presentation.dart';
+import 'package:kazumi/pages/bili/bili_user_page.dart';
 import 'package:kazumi/pages/bili/bili_widgets/bili_formatters.dart';
 import 'package:kazumi/pages/bili/bili_widgets/bili_image_grid.dart';
 import 'package:kazumi/request/core/network_error_mapper.dart';
@@ -116,6 +118,7 @@ class BiliCommentList extends StatefulWidget {
     this.padding = const EdgeInsets.fromLTRB(12, 8, 12, 24),
     this.isLoggedIn = true,
     this.onOpenLogin,
+    this.onOpenUser,
   });
 
   final int oid;
@@ -126,6 +129,7 @@ class BiliCommentList extends StatefulWidget {
   final EdgeInsetsGeometry padding;
   final bool isLoggedIn;
   final VoidCallback? onOpenLogin;
+  final void Function(int mid, String name, String avatar)? onOpenUser;
 
   @override
   State<BiliCommentList> createState() => _BiliCommentListState();
@@ -597,6 +601,21 @@ class _BiliCommentListState extends State<BiliCommentList>
             key: ValueKey<String>('bili_comment_${comment.rpid}'),
             comment: comment,
             subState: subState,
+            onOpenUser: (member) {
+              if (member.mid <= 0) return;
+              if (widget.onOpenUser != null) {
+                widget.onOpenUser!(member.mid, member.uname, member.avatar);
+                return;
+              }
+              context.pushNamed(
+                '/bili/user',
+                arguments: BiliUserRouteArgs(
+                  mid: member.mid,
+                  initialName: member.uname,
+                  initialFace: member.avatar,
+                ),
+              );
+            },
             onToggleSubReplies: () => _toggleSubReplies(comment),
             onLoadMoreSubReplies: () {
               final st = _subStateFor(comment);
@@ -769,6 +788,7 @@ class _BiliCommentCard extends StatelessWidget {
     super.key,
     required this.comment,
     required this.subState,
+    required this.onOpenUser,
     required this.onToggleSubReplies,
     required this.onLoadMoreSubReplies,
     required this.onRetrySubReplies,
@@ -776,6 +796,7 @@ class _BiliCommentCard extends StatelessWidget {
 
   final BiliCommentItem comment;
   final _SubReplyState? subState;
+  final ValueChanged<BiliCommentMember> onOpenUser;
   final VoidCallback onToggleSubReplies;
   final VoidCallback onLoadMoreSubReplies;
   final VoidCallback onRetrySubReplies;
@@ -799,11 +820,18 @@ class _BiliCommentCard extends StatelessWidget {
           Row(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
-              NetworkImgLayer(
-                src: comment.member.avatar,
-                width: 36,
-                height: 36,
-                type: 'avatar',
+              InkWell(
+                key: ValueKey<String>('bili_comment_avatar_${comment.rpid}'),
+                borderRadius: BorderRadius.circular(18),
+                onTap: comment.member.mid > 0
+                    ? () => onOpenUser(comment.member)
+                    : null,
+                child: NetworkImgLayer(
+                  src: comment.member.avatar,
+                  width: 36,
+                  height: 36,
+                  type: 'avatar',
+                ),
               ),
               const SizedBox(width: 10),
               Expanded(
@@ -834,17 +862,26 @@ class _BiliCommentCard extends StatelessWidget {
                           const SizedBox(width: 6),
                         ],
                         Flexible(
-                          child: Text(
-                            comment.member.uname.isNotEmpty
-                                ? comment.member.uname
-                                : 'B 站用户',
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: theme.textTheme.labelLarge?.copyWith(
-                              fontWeight: FontWeight.w600,
-                              color: comment.member.isVip
-                                  ? colors.primary
-                                  : colors.onSurface,
+                          child: InkWell(
+                            key: ValueKey<String>(
+                              'bili_comment_user_${comment.rpid}',
+                            ),
+                            borderRadius: BorderRadius.circular(4),
+                            onTap: comment.member.mid > 0
+                                ? () => onOpenUser(comment.member)
+                                : null,
+                            child: Text(
+                              comment.member.uname.isNotEmpty
+                                  ? comment.member.uname
+                                  : 'B 站用户',
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: theme.textTheme.labelLarge?.copyWith(
+                                fontWeight: FontWeight.w600,
+                                color: comment.member.isVip
+                                    ? colors.primary
+                                    : colors.onSurface,
+                              ),
                             ),
                           ),
                         ),
@@ -1023,24 +1060,42 @@ class _BiliCommentCard extends StatelessWidget {
                   child: Row(
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
-                      NetworkImgLayer(
-                        src: reply.member.avatar,
-                        width: 24,
-                        height: 24,
-                        type: 'avatar',
+                      InkWell(
+                        key: ValueKey<String>(
+                          'bili_sub_reply_avatar_${reply.rpid}',
+                        ),
+                        borderRadius: BorderRadius.circular(12),
+                        onTap: reply.member.mid > 0
+                            ? () => onOpenUser(reply.member)
+                            : null,
+                        child: NetworkImgLayer(
+                          src: reply.member.avatar,
+                          width: 24,
+                          height: 24,
+                          type: 'avatar',
+                        ),
                       ),
                       const SizedBox(width: 8),
                       Expanded(
                         child: Column(
                           crossAxisAlignment: CrossAxisAlignment.start,
                           children: [
-                            Text(
-                              reply.member.uname.isNotEmpty
-                                  ? reply.member.uname
-                                  : 'B 站用户',
-                              style: theme.textTheme.labelSmall?.copyWith(
-                                fontWeight: FontWeight.w700,
-                                color: colors.onSurface,
+                            InkWell(
+                              key: ValueKey<String>(
+                                'bili_sub_reply_user_${reply.rpid}',
+                              ),
+                              borderRadius: BorderRadius.circular(4),
+                              onTap: reply.member.mid > 0
+                                  ? () => onOpenUser(reply.member)
+                                  : null,
+                              child: Text(
+                                reply.member.uname.isNotEmpty
+                                    ? reply.member.uname
+                                    : 'B 站用户',
+                                style: theme.textTheme.labelSmall?.copyWith(
+                                  fontWeight: FontWeight.w700,
+                                  color: colors.onSurface,
+                                ),
                               ),
                             ),
                             const SizedBox(height: 2),

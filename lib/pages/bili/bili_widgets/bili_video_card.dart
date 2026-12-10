@@ -1,5 +1,7 @@
 import 'package:flutter/material.dart';
+import 'package:flutter_modular/flutter_modular.dart';
 import 'package:kazumi/bean/card/network_img_layer.dart';
+import 'package:kazumi/pages/bili/bili_user_page.dart';
 import 'package:kazumi/pages/bili/bili_widgets/bili_formatters.dart';
 import 'package:kazumi/services/bili/bili_models.dart';
 import 'package:skeletonizer/skeletonizer.dart';
@@ -12,10 +14,28 @@ class BiliVideoCard extends StatelessWidget {
     super.key,
     required this.video,
     this.onTap,
+    this.onOwnerTap,
   });
 
   final BiliVideoSummary video;
   final VoidCallback? onTap;
+  final VoidCallback? onOwnerTap;
+
+  void _handleOwnerTap(BuildContext context) {
+    if (onOwnerTap != null) {
+      onOwnerTap!();
+      return;
+    }
+    if (video.owner.mid <= 0) return;
+    context.pushNamed(
+      '/bili/user',
+      arguments: BiliUserRouteArgs(
+        mid: video.owner.mid,
+        initialName: video.owner.name,
+        initialFace: video.owner.face,
+      ),
+    );
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -190,22 +210,40 @@ class BiliVideoCard extends StatelessWidget {
                           ),
                           const SizedBox(width: 6),
                         ] else ...[
-                          Icon(
-                            Icons.person_outline_rounded,
-                            size: 13,
-                            color: colors.onSurfaceVariant,
-                          ),
-                          const SizedBox(width: 3),
+                          const SizedBox.shrink(),
                         ],
                         Expanded(
-                          child: Text(
-                            video.owner.name.isNotEmpty
-                                ? video.owner.name
-                                : 'UP 主',
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: textTheme.labelSmall?.copyWith(
-                              color: colors.onSurfaceVariant,
+                          child: InkWell(
+                            key: ValueKey<String>(
+                              'bili_video_card_owner_${video.bvid}_${video.owner.mid}',
+                            ),
+                            borderRadius: BorderRadius.circular(4),
+                            onTap: (onOwnerTap != null || video.owner.mid > 0)
+                                ? () => _handleOwnerTap(context)
+                                : null,
+                            child: Row(
+                              children: [
+                                if (video.rcmdReason.isEmpty) ...[
+                                  Icon(
+                                    Icons.person_outline_rounded,
+                                    size: 13,
+                                    color: colors.onSurfaceVariant,
+                                  ),
+                                  const SizedBox(width: 3),
+                                ],
+                                Expanded(
+                                  child: Text(
+                                    video.owner.name.isNotEmpty
+                                        ? video.owner.name
+                                        : 'UP 主',
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: textTheme.labelSmall?.copyWith(
+                                      color: colors.onSurfaceVariant,
+                                    ),
+                                  ),
+                                ),
+                              ],
                             ),
                           ),
                         ),

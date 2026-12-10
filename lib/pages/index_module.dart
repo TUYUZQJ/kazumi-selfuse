@@ -11,6 +11,7 @@ import 'package:kazumi/pages/bili/bili_module.dart';
 import 'package:kazumi/pages/bili/bili_player_page.dart';
 import 'package:kazumi/pages/bili/bili_search_page.dart';
 import 'package:kazumi/pages/bili/bili_toview_page.dart';
+import 'package:kazumi/pages/bili/bili_user_page.dart';
 import 'package:kazumi/pages/bili/bili_video_page.dart';
 import 'package:kazumi/pages/collect/collect_module.dart';
 import 'package:kazumi/pages/collect/collect_page.dart';
@@ -48,6 +49,8 @@ import 'package:kazumi/services/bili/bili_live.dart';
 import 'package:kazumi/services/bili/bili_live_danmaku.dart';
 import 'package:kazumi/services/bili/bili_search.dart';
 import 'package:kazumi/services/bili/bili_toview_store.dart';
+import 'package:kazumi/services/bili/bili_user.dart';
+import 'package:kazumi/services/bili/bili_user_dynamic.dart';
 import 'package:kazumi/services/bili/bili_video.dart';
 import 'package:kazumi/services/jellyfin/jellyfin_playback_reporter.dart';
 import 'package:kazumi/services/jellyfin/jellyfin_service.dart';
@@ -214,6 +217,32 @@ final indexModule = createModule(
         '/bili/dynamic',
         child: (context, state) =>
             BiliDynamicPage(auth: inject<BiliAuthService>()),
+      )
+      ..route(
+        '/bili/user',
+        child: (context, state) {
+          final args = state.arguments;
+          final resolved = args is BiliUserRouteArgs
+              ? args
+              : BiliUserRouteArgs(
+                  mid:
+                      int.tryParse(state.uri.queryParameters['mid'] ?? '') ?? 0,
+                  initialName: state.uri.queryParameters['name'] ?? '',
+                  initialFace: state.uri.queryParameters['face'] ?? '',
+                  initialTabIndex:
+                      int.tryParse(state.uri.queryParameters['tab'] ?? '') ?? 0,
+                );
+          if (resolved.mid <= 0) {
+            return const RouteErrorPage(message: '用户参数无效，请返回后重试。');
+          }
+          return BiliUserPage(
+            args: resolved,
+            authService: inject<BiliAuthService>(),
+            userService: inject<BiliUserService>(),
+            userDynamicService: inject<BiliUserDynamicService>(),
+            videoService: inject<BiliVideoService>(),
+          );
+        },
       )
       ..route(
         '/bili/video',

@@ -1,18 +1,56 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:flutter_modular/flutter_modular.dart';
-import 'package:kazumi/bean/card/network_img_layer.dart';
+import 'package:kazumi/pages/bili/bili_playback_adapter.dart';
+import 'package:kazumi/pages/bili/bili_user_page.dart';
 import 'package:kazumi/pages/bili/bili_video_page.dart';
 import 'package:kazumi/pages/bili/bili_widgets/bili_activity_list.dart';
-import 'package:kazumi/pages/bili/bili_widgets/bili_formatters.dart';
-import 'package:kazumi/pages/bili/bili_widgets/bili_image_grid.dart';
+import 'package:kazumi/pages/bili/bili_widgets/bili_dynamic_card.dart';
 import 'package:kazumi/services/bili/bili_activity.dart';
 import 'package:kazumi/services/bili/bili_auth.dart';
 import 'package:kazumi/services/bili/bili_models.dart';
+import 'package:kazumi/services/bili/bili_video.dart';
 
 class BiliDynamicPage extends StatelessWidget {
-  const BiliDynamicPage({super.key, required this.auth});
+  const BiliDynamicPage({
+    super.key,
+    required this.auth,
+    this.onOpenUser,
+  });
 
   final BiliAuthService auth;
+  final BiliDynamicAuthorTapCallback? onOpenUser;
+
+  void _openUser(BuildContext context, int mid, String name, String avatar) {
+    if (mid <= 0) return;
+    if (onOpenUser != null) {
+      onOpenUser!(mid, name, avatar);
+      return;
+    }
+    context.pushNamed(
+      '/bili/user',
+      arguments: BiliUserRouteArgs(
+        mid: mid,
+        initialName: name,
+        initialFace: avatar,
+      ),
+    );
+  }
+
+  void _openVideo(BuildContext context, BiliVideoSummary video) {
+    final trace = BiliPlaybackStartupTrace(
+      videoKey:
+          '${video.bvid.isNotEmpty ? video.bvid : 'av${video.aid}'}:${video.cid}',
+    );
+    try {
+      unawaited(inject<BiliVideoService>().prefetchVideoSummary(video));
+    } catch (_) {}
+    context.pushNamed(
+      '/bili/video',
+      arguments: BiliVideoRouteArgs.fromSummary(video, startupTrace: trace),
+    );
+  }
 
   @override
   Widget build(BuildContext context) =>
@@ -21,114 +59,12 @@ class BiliDynamicPage extends StatelessWidget {
         auth: auth,
         fetch: BiliActivityService(auth.client).dynamics,
         idOf: (entry) => entry.id,
-        itemBuilder: (context, entry, _, _) => Card(
+        itemBuilder: (context, entry, _, _) => BiliDynamicCard(
           key: ValueKey(entry.id),
-          margin: const EdgeInsets.fromLTRB(12, 8, 12, 4),
-          child: Padding(
-            padding: const EdgeInsets.all(12),
-            child: _DynamicContent(entry: entry),
-          ),
+          entry: entry,
+          onAuthorTap: (mid, name, avatar) =>
+              _openUser(context, mid, name, avatar),
+          onVideoTap: (video) => _openVideo(context, video),
         ),
       );
-}
-
-class _DynamicContent extends StatelessWidget {
-  const _DynamicContent({required this.entry});
-
-  final BiliDynamicEntry entry;
-
-  @override
-  Widget build(BuildContext context) {
-    final theme = Theme.of(context);
-    final video = entry.video;
-    final original = entry.original;
-    final time = entry.publishedLabel.isNotEmpty
-        ? entry.publishedLabel
-        : entry.publishedAt > 0
-        ? DateTime.fromMillisecondsSinceEpoch(
-            entry.publishedAt * 1000,
-          ).toString().substring(0, 16)
-        : '';
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
-        Row(
-          children: [
-            NetworkImgLayer(
-              src: entry.avatar,
-              width: 38,
-              height: 38,
-              type: 'avatar',
-            ),
-            const SizedBox(width: 10),
-            Expanded(
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Text(entry.name, style: theme.textTheme.titleSmall),
-                  if (time.isNotEmpty)
-                    Text(time, style: theme.textTheme.bodySmall),
-                ],
-              ),
-            ),
-          ],
-        ),
-        if (entry.title.isNotEmpty)
-          Padding(
-            padding: const EdgeInsets.only(top: 8),
-            child: Text(entry.title, style: theme.textTheme.titleSmall),
-          ),
-        if (entry.body.isNotEmpty)
-          Padding(
-            padding: const EdgeInsets.only(top: 8),
-            child: Text(entry.body),
-          ),
-        if (entry.images.isNotEmpty)
-          Padding(
-            padding: const EdgeInsets.only(top: 8),
-            child: BiliImageGrid(images: entry.images),
-          ),
-        if (video != null)
-          Padding(
-            padding: const EdgeInsets.only(top: 8),
-            child: BiliActivityVideoTile(
-              video: video,
-              onTap: video.aid > 0 || video.bvid.isNotEmpty
-                  ? () => context.pushNamed(
-                      '/bili/video',
-                      arguments: BiliVideoRouteArgs.fromSummary(video),
-                    )
-                  : null,
-              detail: video.duration > 0
-                  ? formatBiliDuration(video.duration)
-                  : '',
-            ),
-          ),
-        if (entry.isForward)
-          Padding(
-            padding: const EdgeInsets.only(top: 8),
-            child: Material(
-              color: theme.colorScheme.surfaceContainerHighest,
-              borderRadius: BorderRadius.circular(12),
-              child: Padding(
-                padding: const EdgeInsets.all(12),
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Text(
-                      original == null ? '原动态不可见' : '转发动态',
-                      style: theme.textTheme.labelMedium,
-                    ),
-                    if (original != null) ...[
-                      const SizedBox(height: 8),
-                      _DynamicContent(entry: original),
-                    ],
-                  ],
-                ),
-              ),
-            ),
-          ),
-      ],
-    );
-  }
 }

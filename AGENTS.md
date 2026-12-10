@@ -266,3 +266,30 @@ Get-Content '<TOOLS>\codex_brief_<主题>.md' -Raw |
 **反例（已经踩过）**：
 - 弹幕凭据：上游靠 CI 注入 `--dart-define`，我们本地构建漏了 → 弹幕失效。如果一开始查了 `.github/workflows/release.yaml`，就不会走这一圈
 - 混淆注入：先写了混淆代码，但发布脚本仍传明文 define，等于没生效。查一下 `String.fromEnvironment` 的编译期行为就能避免
+
+## 十三、开发日志（DEVLOG）—— 强制
+
+**每个 agent 完成任务后，必须在 `DEVLOG.md` 末尾追加一节**（格式见该文件末尾模板）。
+
+原因：每个任务跑在**独立会话**里，后面的 agent 不知道前面做了什么。DEVLOG 是唯一的跨会话交接面。
+
+要求：
+1. 范围（改了哪些文件/模块）
+2. 决策（为什么这么做，尤其是放弃的方案）
+3. 门禁（analyze / test 的实际结果）
+4. 遗留（没做完的、已知问题）
+5. 下一步（建议下一个 agent 先做什么）
+
+不写 DEVLOG 视为任务未完成。
+
+## 十四、派工并发（给 agy / codex 的固定要求）
+
+每次派任务时，任务书或提示词里必须写明：
+
+```
+You may run up to 10 subagents in parallel.
+Subagents must use the Neon tier or above; never downgrade below Neon.
+When done, append a section to DEVLOG.md following its template.
+```
+
+小任务可以少开，但**上限是 10，下限是 Neon 档**，不许降级模型。

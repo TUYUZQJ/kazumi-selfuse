@@ -18,9 +18,99 @@ import 'package:kazumi/services/network/proxy_utils.dart';
 import 'package:kazumi/services/network/system_proxy_service.dart';
 import 'package:kazumi/services/storage/storage.dart';
 import 'package:kazumi/utils/async_serial_queue.dart';
+import 'package:kazumi/utils/audio_boost.dart';
 import 'package:kazumi/utils/media.dart';
 import 'package:media_kit/media_kit.dart';
 import 'package:media_kit_video/media_kit_video.dart';
+
+// ============================================================================
+// 播放启动耗时打点（点卡片 → playurl → openMedia → 首帧）
+// ============================================================================
+
+/// B 站播放启动阶段打点器（基于单调 [Stopwatch] 量化各阶段耗时与预取/预热命中率）。
+class BiliPlaybackStartupTrace {
+  BiliPlaybackStartupTrace({
+    required this.videoKey,
+    Stopwatch? stopwatch,
+  }) : _stopwatch = stopwatch ?? (Stopwatch()..start());
+
+  final String videoKey;
+  final Stopwatch _stopwatch;
+
+  int? pageInitMs;
+  int? warmUpStartedMs;
+  int? playUrlReadyMs;
+  int? openDoneMs;
+  int? firstFrameMs;
+
+  bool playUrlCacheHit = false;
+  bool playUrlInFlightJoined = false;
+  bool playerWarmedUp = false;
+  int? selectedAudioId;
+  String selectedAudioCodecs = '';
+  int selectedAudioBandwidth = 0;
+
+  int get elapsedMs => _stopwatch.elapsedMilliseconds;
+
+  void markPageInit() {
+    pageInitMs ??= _stopwatch.elapsedMilliseconds;
+  }
+
+  void markWarmUpStarted() {
+    warmUpStartedMs ??= _stopwatch.elapsedMilliseconds;
+    playerWarmedUp = true;
+  }
+
+  void markPlayUrlReady({
+    required bool cacheHit,
+    required bool inFlightJoined,
+  }) {
+    playUrlReadyMs ??= _stopwatch.elapsedMilliseconds;
+    playUrlCacheHit = cacheHit;
+    playUrlInFlightJoined = inFlightJoined;
+  }
+
+  void recordSelectedAudio({
+    int? audioId,
+    String codecs = '',
+    int bandwidth = 0,
+  }) {
+    selectedAudioId = audioId;
+    selectedAudioCodecs = codecs;
+    selectedAudioBandwidth = bandwidth;
+  }
+
+  void markOpenDone() {
+    openDoneMs ??= _stopwatch.elapsedMilliseconds;
+  }
+
+  /// 记录首帧到达耗时；仅首次生效，返回是否由本次触发完成记录。
+  bool markFirstFrame() {
+    if (firstFrameMs != null) {
+      return false;
+    }
+    firstFrameMs = _stopwatch.elapsedMilliseconds;
+    if (_stopwatch.isRunning) {
+      _stopwatch.stop();
+    }
+    return true;
+  }
+
+  String formatLogLine() {
+    final codecLabel =
+        selectedAudioCodecs.isEmpty ? 'unknown' : selectedAudioCodecs;
+    return 'BiliPlayer[startup]: key=$videoKey '
+        'cacheHit=$playUrlCacheHit inFlightJoined=$playUrlInFlightJoined '
+        'warmedUp=$playerWarmedUp '
+        'pageInit=${pageInitMs ?? -1}ms '
+        'playUrlReady=${playUrlReadyMs ?? -1}ms '
+        'openDone=${openDoneMs ?? -1}ms '
+        'firstFrame=${firstFrameMs ?? -1}ms '
+        'audioId=${selectedAudioId ?? -1} '
+        'audioCodecs=$codecLabel '
+        'audioBw=$selectedAudioBandwidth';
+  }
+}
 
 // ============================================================================
 // 播放失败可诊断错误分类
@@ -381,6 +471,9 @@ class BiliResolvedPlaybackSource {
     this.audioUrl,
     this.audioCandidates = const <String>[],
     this.audioCandidateIndex = 0,
+    this.audioId,
+    this.audioCodecs = '',
+    this.audioBandwidth = 0,
     this.videoCodecid = 0,
     this.degradeReason,
     this.requestedQn,
@@ -393,12 +486,24 @@ class BiliResolvedPlaybackSource {
   final String? audioUrl;
   final List<String> audioCandidates;
   final int audioCandidateIndex;
+
+  /// 实际选中的 DASH 音轨信息（用于调试日志与自检输出）。
+  final int? audioId;
+  final String audioCodecs;
+  final int audioBandwidth;
+
   final Map<String, String> headers;
   final int effectiveQn;
   final String effectiveQualityLabel;
   final int videoCodecid;
   final String? degradeReason;
   final int? requestedQn;
+
+  /// 实际选中音轨的调试摘要（id / codec / bandwidth）。
+  String get audioDebugSummary {
+    final codecText = audioCodecs.isEmpty ? 'unknown' : audioCodecs;
+    return 'audioId=${audioId ?? -1} codecs=$codecText bandwidth=$audioBandwidth';
+  }
 
   bool get hasNextBackupLine =>
       videoCandidateIndex + 1 < videoCandidates.length ||
@@ -416,6 +521,9 @@ class BiliResolvedPlaybackSource {
         audioUrl: audioUrl,
         audioCandidates: audioCandidates,
         audioCandidateIndex: audioCandidateIndex,
+        audioId: audioId,
+        audioCodecs: audioCodecs,
+        audioBandwidth: audioBandwidth,
         headers: headers,
         effectiveQn: effectiveQn,
         effectiveQualityLabel: effectiveQualityLabel,
@@ -434,6 +542,9 @@ class BiliResolvedPlaybackSource {
         audioUrl: audioCandidates[nextAudioIndex],
         audioCandidates: audioCandidates,
         audioCandidateIndex: nextAudioIndex,
+        audioId: audioId,
+        audioCodecs: audioCodecs,
+        audioBandwidth: audioBandwidth,
         headers: headers,
         effectiveQn: effectiveQn,
         effectiveQualityLabel: effectiveQualityLabel,
@@ -453,6 +564,9 @@ class BiliResolvedPlaybackSource {
     return BiliPlaybackOpenRequest(
       videoUrl: videoUrl,
       audioUrl: isDash ? audioUrl : null,
+      audioId: isDash ? audioId : null,
+      audioCodecs: isDash ? audioCodecs : '',
+      audioBandwidth: isDash ? audioBandwidth : 0,
       headers: headers,
       start: start,
       autoPlay: autoPlay,
@@ -543,7 +657,7 @@ abstract final class BiliPlaybackResolver {
       degradeReason = '未登录最高仅支持 480P，登录 B 站账号后可解锁 1080P';
     }
 
-    // 1. 优先选择 DASH 音视频分离流。
+    // 1. 优先选择 DASH 音视频分离流（音轨默认按 30280 > 30232 > 30216 挑选标准 AAC）。
     if (playUrl.isDash) {
       final dashSource = playUrl.selectDashMedia(
         preferredQn: effectiveTargetQn,
@@ -565,6 +679,9 @@ abstract final class BiliPlaybackResolver {
           audioUrl: audioCandidates.isNotEmpty ? audioCandidates.first : null,
           audioCandidates: audioCandidates,
           audioCandidateIndex: 0,
+          audioId: dashSource.audio?.id,
+          audioCodecs: dashSource.audio?.codecs ?? '',
+          audioBandwidth: dashSource.audio?.bandwidth ?? 0,
           headers: headers,
           effectiveQn: actualQn,
           effectiveQualityLabel: option.description,
@@ -624,6 +741,9 @@ class BiliPlaybackOpenRequest {
     required this.videoUrl,
     required this.headers,
     this.audioUrl,
+    this.audioId,
+    this.audioCodecs = '',
+    this.audioBandwidth = 0,
     this.start = Duration.zero,
     this.autoPlay = true,
     this.isLive = false,
@@ -631,6 +751,9 @@ class BiliPlaybackOpenRequest {
 
   final String videoUrl;
   final String? audioUrl;
+  final int? audioId;
+  final String audioCodecs;
+  final int audioBandwidth;
   final Map<String, String> headers;
   final Duration start;
   final bool autoPlay;
@@ -648,6 +771,8 @@ class BiliPlaybackOpenRequest {
 /// - 因此采用 `change-list audio-files clr ''` + `change-list audio-files append <audioUrl>`，
 ///   将完整音频 URL 作为单个列表元素注入，再调用 `player.open(Media(videoUrl, httpHeaders: ...))`，
 ///   让 mpv 在 `on_load` 阶段以同一套 `referrer` / `user-agent` 同步拉取并复用原生音画同步。
+/// - 同步强制 `audio-channels=stereo` + `audio-normalize-downmix=yes`，防止多声道（如 5.1）
+///   在立体声设备上丢失/衰减环绕或背景声道；并复用全局音量增强滤镜（`audio_boost.dart`）。
 class BiliDashMpvCommandPlan {
   const BiliDashMpvCommandPlan({
     required this.properties,
@@ -663,7 +788,26 @@ class BiliDashMpvCommandPlan {
   final Map<String, String> httpHeaders;
   final String? fallbackAudioTrackUri;
 
-  static BiliDashMpvCommandPlan build(BiliPlaybackOpenRequest request) {
+  /// 构造与主播放器一致的 mpv `af` 滤镜链（保留 scaletempo2 变速保调，并叠加全局音量增强设置）。
+  static String buildAudioFilter({
+    AudioBoostMode? modeOverride,
+    double? customDbOverride,
+  }) {
+    final mode = modeOverride ??
+        (GStorage.isSettingReady ? resolveAudioBoostMode() : AudioBoostMode.off);
+    final customDb = customDbOverride ??
+        (GStorage.isSettingReady ? resolveAudioBoostDb() : 0.0);
+    final boostFilter = audioBoostFilterFor(mode, customDb);
+    return boostFilter.isEmpty
+        ? 'scaletempo2=max-speed=8'
+        : 'scaletempo2=max-speed=8,$boostFilter';
+  }
+
+  static BiliDashMpvCommandPlan build(
+    BiliPlaybackOpenRequest request, {
+    AudioBoostMode? audioBoostModeOverride,
+    double? audioBoostDbOverride,
+  }) {
     final safeHeaders = BiliPlaybackResolver.sanitizePlaybackHeaders(
       request.headers,
       defaultReferer:
@@ -674,11 +818,22 @@ class BiliDashMpvCommandPlan {
     final userAgent = _headerIgnoreCase(safeHeaders, 'user-agent') ??
         BiliClient.defaultUserAgent;
 
+    final audioFilter = buildAudioFilter(
+      modeOverride: audioBoostModeOverride,
+      customDbOverride: audioBoostDbOverride,
+    );
+
     final properties = <String, String>{
       'referrer': referer,
       'user-agent': userAgent,
       'cache': 'yes',
       'cache-secs': request.isLive ? '10' : '90',
+      // 统一做立体声下混并归一化，避免 5.1/空间音轨导致背景音/人声比例异常。
+      'audio-channels': 'stereo',
+      'audio-normalize-downmix': 'yes',
+      // 与主播放器共用同一套音量上限与音量增强滤镜，避免 B 站比其他页面小声。
+      'volume-max': kAudioBoostVolumeMaxPercent.toString(),
+      'af': audioFilter,
     };
 
     final commands = <List<String>>[
@@ -746,12 +901,29 @@ abstract class BiliMediaPlayerBackend {
   Widget buildVideoSurface(BuildContext context, {BoxFit fit = BoxFit.contain});
 }
 
-/// 基于 `media_kit` + `libmpv` 的真实 B 站播放后端（支持 DASH 音视频分离与直播 HLS/FLV）。
-class MediaKitBiliPlayerBackend implements BiliMediaPlayerBackend {
+/// 可选播放器预热能力：进入播放页时立即初始化 libmpv 与 VideoController，与 playurl 请求并行。
+abstract interface class BiliWarmablePlayerBackend {
+  bool get isWarmedUp;
+  Future<void> warmUp();
+}
+
+/// 可选音频增强实时同步能力：当全局音量增强设置变化时同步更新 mpv `af` 滤镜。
+abstract interface class BiliAudioBoostBackend {
+  Future<void> applyAudioBoost();
+}
+
+/// 基于 `media_kit` + `libmpv` 的真实 B 站播放后端（支持 DASH 音视频分离、立体声下混、音量增强与预热）。
+class MediaKitBiliPlayerBackend
+    implements
+        BiliMediaPlayerBackend,
+        BiliWarmablePlayerBackend,
+        BiliAudioBoostBackend {
   MediaKitBiliPlayerBackend();
 
   Player? _player;
   VideoController? _videoController;
+  final ValueNotifier<VideoController?> _videoControllerNotifier =
+      ValueNotifier<VideoController?>(null);
   Future<Player>? _initFuture;
   final AsyncSerialQueue _openQueue = AsyncSerialQueue();
   int _openEpoch = 0;
@@ -814,6 +986,25 @@ class MediaKitBiliPlayerBackend implements BiliMediaPlayerBackend {
   @override
   double get volume => _volume;
 
+  @override
+  bool get isWarmedUp => _initialized && !_disposed;
+
+  /// 进入播放页时提前初始化 Player + VideoController + mpv 音频配置，与 playurl 请求并行。
+  @override
+  Future<void> warmUp() async {
+    if (_disposed) return;
+    try {
+      await _ensurePlayer();
+    } catch (e) {
+      if (!_disposed) {
+        KazumiLogger().w(
+          'BiliPlayer: player warm-up failed',
+          error: redactBiliSecrets(e.toString()),
+        );
+      }
+    }
+  }
+
   Future<Player> _ensurePlayer() {
     if (_disposed) {
       return Future<Player>.error(
@@ -860,7 +1051,7 @@ class MediaKitBiliPlayerBackend implements BiliMediaPlayerBackend {
       throw StateError('MediaKitBiliPlayerBackend has been disposed');
     }
     _player = player;
-    _videoController = VideoController(
+    final videoController = VideoController(
       player,
       configuration: VideoControllerConfiguration(
         enableHardwareAcceleration: haEnable,
@@ -869,6 +1060,10 @@ class MediaKitBiliPlayerBackend implements BiliMediaPlayerBackend {
         androidAttachSurfaceAfterVideoParameters: false,
       ),
     );
+    _videoController = videoController;
+    if (!_disposed) {
+      _videoControllerNotifier.value = videoController;
+    }
 
     _subs
       ..add(
@@ -916,15 +1111,35 @@ class MediaKitBiliPlayerBackend implements BiliMediaPlayerBackend {
 
     final platform = player.platform;
     if (platform is NativePlayer) {
+      String? tempPath;
       try {
-        await platform.setProperty('demuxer-cache-dir', await getPlayerTempPath());
+        tempPath = await getPlayerTempPath();
       } catch (_) {}
       if (_disposed) {
         throw StateError('MediaKitBiliPlayerBackend has been disposed');
       }
-      try {
-        await platform.setProperty('af', 'scaletempo2=max-speed=8');
-      } catch (_) {}
+      if (tempPath != null && tempPath.isNotEmpty) {
+        try {
+          await platform.setProperty('demuxer-cache-dir', tempPath);
+        } catch (_) {}
+      }
+      if (_disposed) {
+        throw StateError('MediaKitBiliPlayerBackend has been disposed');
+      }
+      final initProps = <String, String>{
+        'audio-channels': 'stereo',
+        'audio-normalize-downmix': 'yes',
+        'volume-max': kAudioBoostVolumeMaxPercent.toString(),
+        'af': BiliDashMpvCommandPlan.buildAudioFilter(),
+      };
+      for (final entry in initProps.entries) {
+        if (_disposed) {
+          throw StateError('MediaKitBiliPlayerBackend has been disposed');
+        }
+        try {
+          await platform.setProperty(entry.key, entry.value);
+        } catch (_) {}
+      }
       if (_disposed) {
         throw StateError('MediaKitBiliPlayerBackend has been disposed');
       }
@@ -953,11 +1168,16 @@ class MediaKitBiliPlayerBackend implements BiliMediaPlayerBackend {
       try {
         await player.setRate(_rate);
       } catch (_) {}
+      if (_disposed) {
+        throw StateError('MediaKitBiliPlayerBackend has been disposed');
+      }
     }
-    if ((_volume - 100.0).abs() > 0.001) {
-      try {
-        await player.setVolume(_volume);
-      } catch (_) {}
+    // 明确确保初始播放音量为 100.0（即 1.0 原生响度，不被压低）。
+    try {
+      await player.setVolume(_volume);
+    } catch (_) {}
+    if (_disposed) {
+      throw StateError('MediaKitBiliPlayerBackend has been disposed');
     }
     _initialized = true;
     return player;
@@ -1028,6 +1248,16 @@ class MediaKitBiliPlayerBackend implements BiliMediaPlayerBackend {
         }
       }
 
+      if (request.hasSeparateAudio) {
+        final codecLabel =
+            request.audioCodecs.isEmpty ? 'unknown' : request.audioCodecs;
+        KazumiLogger().i(
+          'BiliPlayer: opening DASH stream with audio '
+          'id=${request.audioId ?? -1} codecs=$codecLabel '
+          'bandwidth=${request.audioBandwidth}',
+        );
+      }
+
       if (_disposed || epoch != _openEpoch) return;
       await player.open(
         Media(
@@ -1037,6 +1267,29 @@ class MediaKitBiliPlayerBackend implements BiliMediaPlayerBackend {
         ),
         play: request.autoPlay,
       );
+
+      if (_disposed || epoch != _openEpoch) return;
+      if (platform is NativePlayer) {
+        // 与主播放器对齐：open() 后再次同步音量上限、立体声下混与全局音量增强滤镜，防止新轨加载重置滤镜链。
+        for (final key in const <String>[
+          'audio-channels',
+          'audio-normalize-downmix',
+          'volume-max',
+          'af',
+        ]) {
+          if (_disposed || epoch != _openEpoch) return;
+          final val = plan.properties[key];
+          if (val != null) {
+            try {
+              await platform.setProperty(key, val);
+            } catch (_) {}
+          }
+        }
+      }
+      if (_disposed || epoch != _openEpoch) return;
+      try {
+        await player.setVolume(_volume);
+      } catch (_) {}
 
       if (_disposed || epoch != _openEpoch) return;
       if (plan.fallbackAudioTrackUri != null && !attachedViaAudioFiles) {
@@ -1079,8 +1332,33 @@ class MediaKitBiliPlayerBackend implements BiliMediaPlayerBackend {
   }
 
   @override
+  Future<void> applyAudioBoost() async {
+    if (_disposed) return;
+    final player = _player;
+    if (player == null) return;
+    final platform = player.platform;
+    if (platform is! NativePlayer) return;
+    try {
+      await platform.setProperty(
+        'volume-max',
+        kAudioBoostVolumeMaxPercent.toString(),
+      );
+      if (_disposed) return;
+      await platform.setProperty(
+        'af',
+        BiliDashMpvCommandPlan.buildAudioFilter(),
+      );
+    } catch (e) {
+      KazumiLogger().w(
+        'BiliPlayer: failed to apply audio boost at runtime',
+        error: redactBiliSecrets(e.toString()),
+      );
+    }
+  }
+
+  @override
   Future<void> setVolume(double volume) async {
-    _volume = volume.clamp(0.0, 100.0);
+    _volume = volume.clamp(0.0, kAudioBoostVolumeMaxPercent.toDouble());
     await _player?.setVolume(_volume);
   }
 
@@ -1093,6 +1371,13 @@ class MediaKitBiliPlayerBackend implements BiliMediaPlayerBackend {
   Future<void> dispose() async {
     if (_disposed) return;
     _disposed = true;
+    // 若预热初始化仍在途，先等待其感知 _disposed 后安全退出，避免原生 FFI 与 player.dispose() 竞态。
+    final pendingInit = _initFuture;
+    if (pendingInit != null) {
+      try {
+        await pendingInit;
+      } catch (_) {}
+    }
     for (final sub in _subs) {
       await sub.cancel();
     }
@@ -1100,10 +1385,15 @@ class MediaKitBiliPlayerBackend implements BiliMediaPlayerBackend {
     final player = _player;
     _player = null;
     _videoController = null;
+    _videoControllerNotifier.value = null;
     if (player != null) {
       try {
         await player.dispose();
       } catch (_) {}
+    }
+    // 若 ValueListenableBuilder 尚未在下一帧卸载，避免提前 dispose 触发 used-after-disposed。
+    if (!_videoControllerNotifier.hasListeners) {
+      _videoControllerNotifier.dispose();
     }
     await _positionController.close();
     await _durationController.close();
@@ -1116,20 +1406,19 @@ class MediaKitBiliPlayerBackend implements BiliMediaPlayerBackend {
 
   @override
   Widget buildVideoSurface(BuildContext context, {BoxFit fit = BoxFit.contain}) {
-    final controller = _videoController;
-    if (controller == null) {
-      return const ColoredBox(
-        color: Colors.black,
-        child: Center(
-          child: CircularProgressIndicator(),
-        ),
-      );
-    }
-    return Video(
-      controller: controller,
-      controls: NoVideoControls,
-      pauseUponEnteringBackgroundMode: false,
-      fit: fit,
+    return ValueListenableBuilder<VideoController?>(
+      valueListenable: _videoControllerNotifier,
+      builder: (context, controller, _) {
+        if (controller == null) {
+          return const ColoredBox(color: Colors.black);
+        }
+        return Video(
+          controller: controller,
+          controls: NoVideoControls,
+          pauseUponEnteringBackgroundMode: false,
+          fit: fit,
+        );
+      },
     );
   }
 }

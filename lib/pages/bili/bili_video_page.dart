@@ -11,7 +11,9 @@ import 'package:flutter_modular/flutter_modular.dart';
 import 'package:kazumi/bean/card/network_img_layer.dart';
 import 'package:kazumi/bean/widget/network_failure_state.dart';
 import 'package:kazumi/bean/widget/state_presentation.dart';
+import 'package:kazumi/pages/bili/bili_playback_adapter.dart';
 import 'package:kazumi/pages/bili/bili_player_page.dart';
+import 'package:kazumi/pages/bili/bili_user_page.dart';
 import 'package:kazumi/pages/bili/bili_widgets/bili_comment_list.dart';
 import 'package:kazumi/pages/bili/bili_widgets/bili_formatters.dart';
 import 'package:kazumi/pages/bili/bili_widgets/bili_toview_button.dart';
@@ -36,11 +38,13 @@ class BiliVideoRouteArgs {
     this.title = '',
     this.cover = '',
     this.initialPosition = Duration.zero,
+    this.startupTrace,
   });
 
   factory BiliVideoRouteArgs.fromSummary(
     BiliVideoSummary summary, {
     Duration initialPosition = Duration.zero,
+    BiliPlaybackStartupTrace? startupTrace,
   }) {
     return BiliVideoRouteArgs(
       bvid: summary.bvid,
@@ -49,14 +53,19 @@ class BiliVideoRouteArgs {
       title: summary.title,
       cover: summary.cover,
       initialPosition: initialPosition,
+      startupTrace: startupTrace,
     );
   }
 
-  factory BiliVideoRouteArgs.fromBangumi(BiliBangumiSummary bangumi) {
+  factory BiliVideoRouteArgs.fromBangumi(
+    BiliBangumiSummary bangumi, {
+    BiliPlaybackStartupTrace? startupTrace,
+  }) {
     return BiliVideoRouteArgs(
       seasonId: bangumi.seasonId,
       title: bangumi.title,
       cover: bangumi.cover,
+      startupTrace: startupTrace,
     );
   }
 
@@ -68,6 +77,7 @@ class BiliVideoRouteArgs {
   final String title;
   final String cover;
   final Duration initialPosition;
+  final BiliPlaybackStartupTrace? startupTrace;
 
   bool get isBangumiMode => (seasonId ?? 0) > 0;
 }
@@ -86,6 +96,7 @@ class BiliVideoDetailPage extends StatefulWidget {
     this.backendFactory,
     this.autoPlay = true,
     this.onOpenVideo,
+    this.onOpenUser,
     this.onOpenLogin,
     this.onOpenFullscreen,
   });
@@ -100,6 +111,7 @@ class BiliVideoDetailPage extends StatefulWidget {
   final BiliMediaPlayerBackend Function()? backendFactory;
   final bool autoPlay;
   final ValueChanged<BiliVideoSummary>? onOpenVideo;
+  final void Function(int mid, String name, String face)? onOpenUser;
   final VoidCallback? onOpenLogin;
   final ValueChanged<BiliPlayerRouteArgs>? onOpenFullscreen;
 
@@ -163,7 +175,34 @@ class _BiliVideoDetailPageState extends State<BiliVideoDetailPage>
         _tryInject<BiliDanmakuService>() ??
         BiliDanmakuService(_authService.client);
 
+    // 详情页 onLoad 时若已有 cid/epId，立即与详情接口并行预取默认清晰度 playurl（与卡片预取同键去重）。
+    _prefetchInitialPlayUrlIfKnown();
     unawaited(_loadDetail());
+  }
+
+  void _prefetchInitialPlayUrlIfKnown() {
+    if (widget.args.isBangumiMode) {
+      if ((widget.args.epId ?? 0) > 0) {
+        unawaited(
+          _videoService.prefetchBangumiPlayUrl(
+            epId: widget.args.epId,
+            cid: widget.args.cid > 0 ? widget.args.cid : null,
+            aid: widget.args.aid > 0 ? widget.args.aid : null,
+          ),
+        );
+      }
+      return;
+    }
+    if (widget.args.cid > 0 &&
+        (widget.args.bvid.isNotEmpty || widget.args.aid > 0)) {
+      unawaited(
+        _videoService.prefetchPlayUrl(
+          bvid: widget.args.bvid.isNotEmpty ? widget.args.bvid : null,
+          aid: widget.args.aid > 0 ? widget.args.aid : null,
+          cid: widget.args.cid,
+        ),
+      );
+    }
   }
 
   @override
@@ -209,6 +248,18 @@ class _BiliVideoDetailPageState extends State<BiliVideoDetailPage>
           );
           if (found >= 0) initialIdx = found;
         }
+        if ((widget.args.epId ?? 0) <= 0 && season.episodes.isNotEmpty) {
+          final ep = season.episodes[initialIdx];
+          if (ep.epId > 0 || ep.cid > 0) {
+            unawaited(
+              _videoService.prefetchBangumiPlayUrl(
+                epId: ep.epId > 0 ? ep.epId : null,
+                cid: ep.cid > 0 ? ep.cid : null,
+                aid: ep.aid > 0 ? ep.aid : null,
+              ),
+            );
+          }
+        }
         setState(() {
           _seasonDetail = season;
           _selectedPartIndex = initialIdx;
@@ -227,6 +278,20 @@ class _BiliVideoDetailPageState extends State<BiliVideoDetailPage>
             (p) => p.cid == widget.args.cid,
           );
           if (found >= 0) initialIdx = found;
+        }
+        final resolvedCid =
+            detail.pages.isNotEmpty ? detail.pages[initialIdx].cid : detail.cid;
+        // 仅当进入详情页时未携带有效 cid（如搜索/动态入口）时，详情返回后立即触发 playurl 预取。
+        if (widget.args.cid <= 0 &&
+            resolvedCid > 0 &&
+            (detail.bvid.isNotEmpty || detail.aid > 0)) {
+          unawaited(
+            _videoService.prefetchPlayUrl(
+              bvid: detail.bvid.isNotEmpty ? detail.bvid : null,
+              aid: detail.aid > 0 ? detail.aid : null,
+              cid: resolvedCid,
+            ),
+          );
         }
         setState(() {
           _detail = detail;
@@ -389,9 +454,14 @@ class _BiliVideoDetailPageState extends State<BiliVideoDetailPage>
       widget.onOpenVideo!(video);
       return;
     }
+    final trace = BiliPlaybackStartupTrace(
+      videoKey:
+          '${video.bvid.isNotEmpty ? video.bvid : 'av${video.aid}'}:${video.cid}',
+    );
+    unawaited(_videoService.prefetchVideoSummary(video));
     context.pushNamed(
       '/bili/video',
-      arguments: BiliVideoRouteArgs.fromSummary(video),
+      arguments: BiliVideoRouteArgs.fromSummary(video, startupTrace: trace),
     );
   }
 
@@ -401,6 +471,22 @@ class _BiliVideoDetailPageState extends State<BiliVideoDetailPage>
       return;
     }
     context.pushNamed('/bili/login');
+  }
+
+  void _openUser(int mid, String name, String face) {
+    if (mid <= 0) return;
+    if (widget.onOpenUser != null) {
+      widget.onOpenUser!(mid, name, face);
+      return;
+    }
+    context.pushNamed(
+      '/bili/user',
+      arguments: BiliUserRouteArgs(
+        mid: mid,
+        initialName: name,
+        initialFace: face,
+      ),
+    );
   }
 
   @override
@@ -438,6 +524,7 @@ class _BiliVideoDetailPageState extends State<BiliVideoDetailPage>
                     ? widget.args.initialPosition
                     : Duration.zero,
                 autoPlay: widget.autoPlay,
+                startupTrace: widget.args.startupTrace,
                 authService: _authService,
                 videoService: _videoService,
                 danmakuService: _danmakuService,
@@ -513,6 +600,7 @@ class _BiliVideoDetailPageState extends State<BiliVideoDetailPage>
       commentService: _commentService,
       isLoggedIn: _authService.isLoggedIn,
       onOpenLogin: _openLogin,
+      onOpenUser: _openUser,
     );
   }
 
@@ -783,6 +871,13 @@ class _BiliVideoDetailPageState extends State<BiliVideoDetailPage>
                     ),
                     video: item,
                     onTap: () => _openRelatedVideo(item),
+                    onOwnerTap: item.owner.mid > 0
+                        ? () => _openUser(
+                            item.owner.mid,
+                            item.owner.name,
+                            item.owner.face,
+                          )
+                        : null,
                   ),
                 );
               },
@@ -799,36 +894,55 @@ class _BiliVideoDetailPageState extends State<BiliVideoDetailPage>
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
-        // UP 主信息行
+        // UP 主信息行（点击头像或昵称进入 UP 主个人空间）
         Row(
           children: [
-            NetworkImgLayer(
-              src: detail.owner.face,
-              width: 38,
-              height: 38,
-              type: 'avatar',
-            ),
-            const SizedBox(width: 10),
             Expanded(
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Text(
-                    detail.owner.name.isNotEmpty ? detail.owner.name : 'UP 主',
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: theme.textTheme.titleSmall?.copyWith(
-                      fontWeight: FontWeight.w700,
+              child: InkWell(
+                key: const ValueKey<String>('bili_video_owner_entry'),
+                borderRadius: BorderRadius.circular(8),
+                onTap: detail.owner.mid > 0
+                    ? () => _openUser(
+                        detail.owner.mid,
+                        detail.owner.name,
+                        detail.owner.face,
+                      )
+                    : null,
+                child: Row(
+                  children: [
+                    NetworkImgLayer(
+                      src: detail.owner.face,
+                      width: 38,
+                      height: 38,
+                      type: 'avatar',
                     ),
-                  ),
-                  if (detail.tname.isNotEmpty)
-                    Text(
-                      detail.tname,
-                      style: theme.textTheme.labelSmall?.copyWith(
-                        color: colors.onSurfaceVariant,
+                    const SizedBox(width: 10),
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(
+                            detail.owner.name.isNotEmpty
+                                ? detail.owner.name
+                                : 'UP 主',
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: theme.textTheme.titleSmall?.copyWith(
+                              fontWeight: FontWeight.w700,
+                            ),
+                          ),
+                          if (detail.tname.isNotEmpty)
+                            Text(
+                              detail.tname,
+                              style: theme.textTheme.labelSmall?.copyWith(
+                                color: colors.onSurfaceVariant,
+                              ),
+                            ),
+                        ],
                       ),
                     ),
-                ],
+                  ],
+                ),
               ),
             ),
             if (widget.toview != null && (detail.aid > 0 || detail.bvid.isNotEmpty))
@@ -1131,10 +1245,12 @@ class _BiliRelatedVideoTile extends StatelessWidget {
     super.key,
     required this.video,
     required this.onTap,
+    this.onOwnerTap,
   });
 
   final BiliVideoSummary video;
   final VoidCallback onTap;
+  final VoidCallback? onOwnerTap;
 
   @override
   Widget build(BuildContext context) {
@@ -1213,12 +1329,18 @@ class _BiliRelatedVideoTile extends StatelessWidget {
                         ),
                       ),
                       const Spacer(),
-                      Text(
-                        video.owner.name.isNotEmpty ? video.owner.name : 'UP 主',
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: theme.textTheme.labelSmall?.copyWith(
-                          color: colors.onSurfaceVariant,
+                      InkWell(
+                        onTap: onOwnerTap,
+                        borderRadius: BorderRadius.circular(4),
+                        child: Text(
+                          video.owner.name.isNotEmpty
+                              ? video.owner.name
+                              : 'UP 主',
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: theme.textTheme.labelSmall?.copyWith(
+                            color: colors.onSurfaceVariant,
+                          ),
                         ),
                       ),
                       const SizedBox(height: 2),

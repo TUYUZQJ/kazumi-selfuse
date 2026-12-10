@@ -22,10 +22,13 @@ import 'package:kazumi/services/bili/bili_auth.dart';
 import 'package:kazumi/services/bili/bili_client.dart';
 import 'package:kazumi/services/bili/bili_comment.dart';
 import 'package:kazumi/services/bili/bili_danmaku.dart';
+import 'package:kazumi/services/bili/bili_image_saver.dart';
 import 'package:kazumi/services/bili/bili_live.dart';
 import 'package:kazumi/services/bili/bili_live_danmaku.dart';
 import 'package:kazumi/services/bili/bili_search.dart';
 import 'package:kazumi/services/bili/bili_toview_store.dart';
+import 'package:kazumi/services/bili/bili_user.dart';
+import 'package:kazumi/services/bili/bili_user_dynamic.dart';
 import 'package:kazumi/services/bili/bili_video.dart';
 import 'package:kazumi/services/download/download_manager.dart';
 import 'package:kazumi/services/jellyfin/jellyfin_playback_reporter.dart';
@@ -105,6 +108,15 @@ final coreModule = createModule(
       )
       ..addSingleton<BiliLiveDanmakuService>(
         (BiliClient client) => BiliLiveDanmakuService(client),
+      )
+      ..addSingleton<BiliUserService>(
+        (BiliClient client) => BiliUserService(client),
+      )
+      ..addSingleton<BiliUserDynamicService>(
+        (BiliClient client) => BiliUserDynamicService(client),
+      )
+      ..addSingleton<BiliImageSaver>(
+        (BiliClient client) => BiliImageSaver(client),
       )
       ..addSingleton<ServiceHostRegistry>(() => ServiceHostRegistry.instance)
       ..addSingleton<NetworkConnectivityMonitor>(

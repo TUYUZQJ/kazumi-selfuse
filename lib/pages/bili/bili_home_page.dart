@@ -12,6 +12,8 @@ import 'package:kazumi/bean/card/network_img_layer.dart';
 import 'package:kazumi/bean/widget/network_failure_state.dart';
 import 'package:kazumi/bean/widget/state_presentation.dart';
 import 'package:kazumi/pages/bili/bili_live_page.dart';
+import 'package:kazumi/pages/bili/bili_playback_adapter.dart';
+import 'package:kazumi/pages/bili/bili_user_page.dart';
 import 'package:kazumi/pages/bili/bili_video_page.dart';
 import 'package:kazumi/pages/bili/bili_widgets/bili_formatters.dart';
 import 'package:kazumi/pages/bili/bili_widgets/bili_video_card.dart';
@@ -20,6 +22,7 @@ import 'package:kazumi/services/bili/bili_auth.dart';
 import 'package:kazumi/services/bili/bili_live.dart';
 import 'package:kazumi/services/bili/bili_models.dart';
 import 'package:kazumi/services/bili/bili_search.dart';
+import 'package:kazumi/services/bili/bili_video.dart';
 import 'package:kazumi/services/storage/feature_flags.dart';
 import 'package:kazumi/services/storage/storage.dart';
 
@@ -51,6 +54,7 @@ class BiliHomePage extends StatefulWidget {
     this.authService,
     this.searchService,
     this.liveService,
+    this.videoService,
     this.showLiveEntry,
     this.autoLoad = true,
     this.autoValidateSession = true,
@@ -58,12 +62,14 @@ class BiliHomePage extends StatefulWidget {
     this.onOpenLogin,
     this.onOpenSettings,
     this.onVideoTap,
+    this.onOwnerTap,
     this.onLiveRoomTap,
   });
 
   final BiliAuthService? authService;
   final BiliSearchService? searchService;
   final BiliLiveService? liveService;
+  final BiliVideoService? videoService;
 
   /// 测试可显式覆写是否展示「直播」入口；为 null 时读取 [SettingsKeys.biliShowLiveEntry]。
   final bool? showLiveEntry;
@@ -73,6 +79,7 @@ class BiliHomePage extends StatefulWidget {
   final VoidCallback? onOpenLogin;
   final VoidCallback? onOpenSettings;
   final ValueChanged<BiliVideoSummary>? onVideoTap;
+  final ValueChanged<BiliOwner>? onOwnerTap;
   final ValueChanged<BiliLiveRoom>? onLiveRoomTap;
 
   @override
@@ -83,6 +90,7 @@ class _BiliHomePageState extends State<BiliHomePage> {
   late final BiliAuthService _authService;
   late final BiliSearchService _searchService;
   late final BiliLiveService _liveService;
+  BiliVideoService? _videoService;
   bool _ownsAuthService = false;
 
   final _recommendState = _BiliFeedState<BiliVideoSummary>();
@@ -127,6 +135,7 @@ class _BiliHomePageState extends State<BiliHomePage> {
     _liveService = widget.liveService ??
         _tryInject<BiliLiveService>() ??
         BiliLiveService(_authService.client);
+    _videoService = widget.videoService ?? _tryInject<BiliVideoService>();
 
     _authService.addListener(_onAuthChanged);
     for (final entry in _scrollControllers.entries) {
@@ -384,13 +393,24 @@ class _BiliHomePageState extends State<BiliHomePage> {
   }
 
   void _handleVideoTap(BiliVideoSummary video) {
+    // 卡片点击即刻并行预取 playurl，减少进入播放页后的串行等待。
+    if (widget.videoService != null || widget.onVideoTap == null) {
+      final videoService = _videoService;
+      if (videoService != null) {
+        unawaited(videoService.prefetchVideoSummary(video));
+      }
+    }
     if (widget.onVideoTap != null) {
       widget.onVideoTap!(video);
       return;
     }
+    final trace = BiliPlaybackStartupTrace(
+      videoKey:
+          '${video.bvid.isNotEmpty ? video.bvid : 'av${video.aid}'}:${video.cid}',
+    );
     context.pushNamed(
       '/bili/video',
-      arguments: BiliVideoRouteArgs.fromSummary(video),
+      arguments: BiliVideoRouteArgs.fromSummary(video, startupTrace: trace),
     );
   }
 
@@ -402,6 +422,22 @@ class _BiliHomePageState extends State<BiliHomePage> {
     context.pushNamed(
       '/bili/live',
       arguments: BiliLiveRouteArgs.fromRoom(room),
+    );
+  }
+
+  void _handleOwnerTap(BiliOwner owner) {
+    if (owner.mid <= 0) return;
+    if (widget.onOwnerTap != null) {
+      widget.onOwnerTap!(owner);
+      return;
+    }
+    context.pushNamed(
+      '/bili/user',
+      arguments: BiliUserRouteArgs(
+        mid: owner.mid,
+        initialName: owner.name,
+        initialFace: owner.face,
+      ),
     );
   }
 
@@ -806,6 +842,9 @@ class _BiliHomePageState extends State<BiliHomePage> {
                   ),
                   video: video,
                   onTap: () => _handleVideoTap(video),
+                  onOwnerTap: video.owner.mid > 0
+                      ? () => _handleOwnerTap(video.owner)
+                      : null,
                 );
               },
             ),

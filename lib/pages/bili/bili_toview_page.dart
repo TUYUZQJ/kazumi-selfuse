@@ -1,10 +1,14 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:flutter_modular/flutter_modular.dart';
+import 'package:kazumi/pages/bili/bili_playback_adapter.dart';
 import 'package:kazumi/pages/bili/bili_video_page.dart';
 import 'package:kazumi/pages/bili/bili_widgets/bili_activity_list.dart';
 import 'package:kazumi/pages/bili/bili_widgets/bili_formatters.dart';
 import 'package:kazumi/pages/bili/bili_widgets/bili_video_card.dart';
 import 'package:kazumi/services/bili/bili_toview_store.dart';
+import 'package:kazumi/services/bili/bili_video.dart';
 
 class BiliToviewPage extends StatefulWidget {
   const BiliToviewPage({super.key, required this.store});
@@ -108,10 +112,24 @@ class _BiliToviewPageState extends State<BiliToviewPage> {
                 ? formatBiliDuration(video.duration)
                 : '',
             onTap: video.aid > 0 || video.bvid.isNotEmpty
-                ? () => context.pushNamed(
-                    '/bili/video',
-                    arguments: BiliVideoRouteArgs.fromSummary(video),
-                  )
+                ? () {
+                    final trace = BiliPlaybackStartupTrace(
+                      videoKey:
+                          '${video.bvid.isNotEmpty ? video.bvid : 'av${video.aid}'}:${video.cid}',
+                    );
+                    try {
+                      unawaited(
+                        inject<BiliVideoService>().prefetchVideoSummary(video),
+                      );
+                    } catch (_) {}
+                    context.pushNamed(
+                      '/bili/video',
+                      arguments: BiliVideoRouteArgs.fromSummary(
+                        video,
+                        startupTrace: trace,
+                      ),
+                    );
+                  }
                 : null,
             trailing: IconButton(
               tooltip: '移除',

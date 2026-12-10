@@ -7,10 +7,11 @@ import 'package:flutter/material.dart';
 import 'package:flutter_modular/flutter_modular.dart';
 import 'package:kazumi/bean/appbar/sys_app_bar.dart';
 import 'package:kazumi/bean/card/network_img_layer.dart';
-import 'package:kazumi/bean/dialog/dialog_helper.dart';
 import 'package:kazumi/bean/widget/network_failure_state.dart';
 import 'package:kazumi/bean/widget/state_presentation.dart';
 import 'package:kazumi/pages/bili/bili_live_page.dart';
+import 'package:kazumi/pages/bili/bili_playback_adapter.dart';
+import 'package:kazumi/pages/bili/bili_user_page.dart';
 import 'package:kazumi/pages/bili/bili_video_page.dart';
 import 'package:kazumi/pages/bili/bili_widgets/bili_formatters.dart';
 import 'package:kazumi/pages/bili/bili_widgets/bili_video_card.dart';
@@ -20,6 +21,7 @@ import 'package:kazumi/request/core/network_error_mapper.dart';
 import 'package:kazumi/services/bili/bili_auth.dart';
 import 'package:kazumi/services/bili/bili_models.dart';
 import 'package:kazumi/services/bili/bili_search.dart';
+import 'package:kazumi/services/bili/bili_video.dart';
 import 'package:kazumi/services/storage/storage.dart';
 
 /// B 站搜索页支持的内容分类 Tab。
@@ -63,6 +65,7 @@ class BiliSearchScreen extends StatefulWidget {
     super.key,
     this.searchService,
     this.authService,
+    this.videoService,
     // 兼容现有路由的构造参数，页面使用独立的 B 站历史仓库。
     ISearchHistoryRepository? historyRepository,
     this.biliHistoryRepository,
@@ -76,6 +79,7 @@ class BiliSearchScreen extends StatefulWidget {
 
   final BiliSearchService? searchService;
   final BiliAuthService? authService;
+  final BiliVideoService? videoService;
   final BiliSearchHistoryRepository? biliHistoryRepository;
   final String initialQuery;
   final VoidCallback? onOpenLogin;
@@ -91,6 +95,7 @@ class BiliSearchScreen extends StatefulWidget {
 class _BiliSearchScreenState extends State<BiliSearchScreen> {
   late final BiliAuthService _authService;
   late final BiliSearchService _searchService;
+  BiliVideoService? _videoService;
   late final BiliSearchHistoryRepository? _historyRepository;
   bool _ownsAuthService = false;
 
@@ -138,6 +143,7 @@ class _BiliSearchScreenState extends State<BiliSearchScreen> {
     _searchService = widget.searchService ??
         _tryInject<BiliSearchService>() ??
         BiliSearchService(_authService.client);
+    _videoService = widget.videoService ?? _tryInject<BiliVideoService>();
     _historyRepository = widget.biliHistoryRepository ??
         (GStorage.isSettingReady ? BiliSearchHistoryRepository() : null);
 
@@ -453,13 +459,23 @@ class _BiliSearchScreenState extends State<BiliSearchScreen> {
   }
 
   void _handleVideoTap(BiliVideoSummary video) {
+    if (widget.videoService != null || widget.onVideoTap == null) {
+      final videoService = _videoService;
+      if (videoService != null) {
+        unawaited(videoService.prefetchVideoSummary(video));
+      }
+    }
     if (widget.onVideoTap != null) {
       widget.onVideoTap!(video);
       return;
     }
+    final trace = BiliPlaybackStartupTrace(
+      videoKey:
+          '${video.bvid.isNotEmpty ? video.bvid : 'av${video.aid}'}:${video.cid}',
+    );
     context.pushNamed(
       '/bili/video',
-      arguments: BiliVideoRouteArgs.fromSummary(video),
+      arguments: BiliVideoRouteArgs.fromSummary(video, startupTrace: trace),
     );
   }
 
@@ -468,9 +484,10 @@ class _BiliSearchScreenState extends State<BiliSearchScreen> {
       widget.onBangumiTap!(item);
       return;
     }
+    final trace = BiliPlaybackStartupTrace(videoKey: 'ss:${item.seasonId}');
     context.pushNamed(
       '/bili/video',
-      arguments: BiliVideoRouteArgs.fromBangumi(item),
+      arguments: BiliVideoRouteArgs.fromBangumi(item, startupTrace: trace),
     );
   }
 
@@ -479,9 +496,26 @@ class _BiliSearchScreenState extends State<BiliSearchScreen> {
       widget.onUserTap!(user);
       return;
     }
-    KazumiDialog.showToast(
-      context: context,
-      message: 'UP 主：${user.uname}（UID ${user.mid}）',
+    if (user.mid <= 0) return;
+    context.pushNamed(
+      '/bili/user',
+      arguments: BiliUserRouteArgs(
+        mid: user.mid,
+        initialName: user.uname,
+        initialFace: user.face,
+      ),
+    );
+  }
+
+  void _handleOwnerTap(BiliOwner owner) {
+    if (owner.mid <= 0) return;
+    context.pushNamed(
+      '/bili/user',
+      arguments: BiliUserRouteArgs(
+        mid: owner.mid,
+        initialName: owner.name,
+        initialFace: owner.face,
+      ),
     );
   }
 
@@ -759,6 +793,9 @@ class _BiliSearchScreenState extends State<BiliSearchScreen> {
           key: ValueKey<String>('bili_search_video_${item.bvid}_$index'),
           video: item,
           onTap: () => _handleVideoTap(item),
+          onOwnerTap: item.owner.mid > 0
+              ? () => _handleOwnerTap(item.owner)
+              : null,
         );
       case BiliSearchTab.bangumi:
         final item = _bangumiState.items[index];
@@ -830,10 +867,12 @@ class _BiliSearchVideoTile extends StatelessWidget {
     super.key,
     required this.video,
     required this.onTap,
+    this.onOwnerTap,
   });
 
   final BiliVideoSummary video;
   final VoidCallback onTap;
+  final VoidCallback? onOwnerTap;
 
   @override
   Widget build(BuildContext context) {
@@ -909,27 +948,31 @@ class _BiliSearchVideoTile extends StatelessWidget {
                         ),
                       ),
                       const Spacer(),
-                      Row(
-                        children: [
-                          Icon(
-                            Icons.person_outline_rounded,
-                            size: 13,
-                            color: colors.onSurfaceVariant,
-                          ),
-                          const SizedBox(width: 3),
-                          Expanded(
-                            child: Text(
-                              video.owner.name.isNotEmpty
-                                  ? video.owner.name
-                                  : 'UP 主',
-                              maxLines: 1,
-                              overflow: TextOverflow.ellipsis,
-                              style: theme.textTheme.labelSmall?.copyWith(
-                                color: colors.onSurfaceVariant,
+                      InkWell(
+                        borderRadius: BorderRadius.circular(4),
+                        onTap: onOwnerTap,
+                        child: Row(
+                          children: [
+                            Icon(
+                              Icons.person_outline_rounded,
+                              size: 13,
+                              color: colors.onSurfaceVariant,
+                            ),
+                            const SizedBox(width: 3),
+                            Expanded(
+                              child: Text(
+                                video.owner.name.isNotEmpty
+                                    ? video.owner.name
+                                    : 'UP 主',
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: theme.textTheme.labelSmall?.copyWith(
+                                  color: colors.onSurfaceVariant,
+                                ),
                               ),
                             ),
-                          ),
-                        ],
+                          ],
+                        ),
                       ),
                       const SizedBox(height: 2),
                       Text(
