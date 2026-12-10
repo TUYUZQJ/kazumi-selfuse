@@ -433,11 +433,10 @@ class _BiliHomePageState extends State<BiliHomePage> {
     }
 
     final safeBottom = MediaQuery.paddingOf(context).bottom;
-    final topInset = capsuleStyle ? CapsuleAppBar.extentOf(context) + 4 : 4.0;
     final bottomInset = capsuleStyle ? 88 + safeBottom : 16 + safeBottom;
 
     return Padding(
-      padding: EdgeInsets.only(top: topInset),
+      padding: const EdgeInsets.only(top: 4),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
@@ -675,20 +674,20 @@ class _BiliHomePageState extends State<BiliHomePage> {
     final colors = Theme.of(context).colorScheme;
     return Padding(
       padding: const EdgeInsets.fromLTRB(12, 2, 12, 8),
-      child: Row(
+      child: Wrap(
+        alignment: WrapAlignment.spaceBetween,
+        crossAxisAlignment: WrapCrossAlignment.center,
+        spacing: 8,
         children: [
-          for (var i = 0; i < sections.length; i++) ...[
-            if (i > 0) const SizedBox(width: 8),
+          for (final section in sections)
             ChoiceChip(
-              key: ValueKey<String>('bili_home_tab_${sections[i].name}'),
-              label: Text(sections[i].label),
-              selected: sections[i] == active,
+              key: ValueKey<String>('bili_home_tab_${section.name}'),
+              label: Text(section.label),
+              selected: section == active,
               showCheckmark: false,
               selectedColor: colors.secondaryContainer,
-              onSelected: (_) => _selectSection(sections[i]),
+              onSelected: (_) => _selectSection(section),
             ),
-          ],
-          const Spacer(),
           TextButton.icon(
             key: const ValueKey<String>('bili_home_settings_chip'),
             onPressed: _openSettings,
@@ -888,7 +887,6 @@ class _BiliHomePageState extends State<BiliHomePage> {
 
     Widget buildScaffold(bool capsuleStyle, bool showLiveEntry) {
       return Scaffold(
-        extendBodyBehindAppBar: capsuleStyle,
         appBar: capsuleStyle
             ? CapsuleAppBar(
                 context,

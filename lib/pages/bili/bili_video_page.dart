@@ -341,6 +341,7 @@ class _BiliVideoDetailPageState extends State<BiliVideoDetailPage>
       final position = playerState?.currentPosition ?? Duration.zero;
       final qn = playerState?.currentQn;
       await playerState?.pausePlayback();
+      if (!mounted || ModalRoute.isCurrentOf(context) == false) return;
 
       final routeArgs = BiliPlayerRouteArgs(
         bvid: _activeBvid,
@@ -358,7 +359,6 @@ class _BiliVideoDetailPageState extends State<BiliVideoDetailPage>
         widget.onOpenFullscreen!(routeArgs);
         return;
       }
-      if (!mounted) return;
       final result = await Navigator.of(context).push<Map<String, dynamic>>(
         MaterialPageRoute<Map<String, dynamic>>(
           builder: (_) => BiliPlayerPage(

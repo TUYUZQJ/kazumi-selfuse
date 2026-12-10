@@ -1,4 +1,3 @@
-import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 /// 九宫格必须固定三列：宽屏不能排进第 4 列，窄屏不能被裁切。

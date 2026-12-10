@@ -1629,6 +1629,8 @@ class BiliCommentItem {
     this.location = '',
     this.isTop = false,
     this.previewReplies = const <BiliCommentItem>[],
+    this.imageUrls = const <String>[],
+    this.emoteUrls = const <String, String>{},
   });
 
   final int rpid;
@@ -1646,12 +1648,35 @@ class BiliCommentItem {
   final String location;
   final bool isTop;
   final List<BiliCommentItem> previewReplies;
+  final List<String> imageUrls;
+  final Map<String, String> emoteUrls;
+
+  static String? _imageUrl(Object? value) {
+    if (value is! String) return null;
+    final url = normalizeBiliImageUrl(value);
+    final uri = Uri.tryParse(url);
+    return uri != null && uri.scheme == 'https' && uri.host.isNotEmpty
+        ? url
+        : null;
+  }
 
   factory BiliCommentItem.fromJson(
     Map<String, dynamic> json, {
     bool isTop = false,
   }) {
     final content = _asMap(json['content']);
+    final picture = content['picture'];
+    final imageUrls = <String>{
+      for (final item in _asList(content['pictures']))
+        if (_imageUrl(_asMap(item)['img_src']) case final url?) url,
+      if (_imageUrl(picture is Map ? picture['img_src'] ?? picture['url'] : picture)
+          case final url?)
+        url,
+    };
+    final emotes = {
+      ..._asMap(content['emots']),
+      ..._asMap(content['emote']),
+    };
     final replyControl = _asMap(json['reply_control']);
     final subRepliesJson = _asList(json['replies']);
     return BiliCommentItem(
@@ -1667,6 +1692,12 @@ class BiliCommentItem {
       member: BiliCommentMember.fromJson(_asMap(json['member'])),
       location: _asString(replyControl['location']),
       isTop: isTop,
+      imageUrls: List.unmodifiable(imageUrls),
+      emoteUrls: Map.unmodifiable({
+        for (final entry in emotes.entries)
+          if (_imageUrl(_asMap(entry.value)['url']) case final url?)
+            entry.key: url,
+      }),
       previewReplies: [
         for (final sub in subRepliesJson)
           BiliCommentItem.fromJson(_asMap(sub)),

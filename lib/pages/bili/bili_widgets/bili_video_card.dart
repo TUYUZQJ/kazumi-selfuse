@@ -71,40 +71,51 @@ class BiliVideoCard extends StatelessWidget {
                             padding: const EdgeInsets.fromLTRB(8, 16, 8, 6),
                             child: Row(
                               children: [
-                                const Icon(
-                                  Icons.play_arrow_rounded,
-                                  size: 14,
-                                  color: Colors.white,
-                                ),
-                                const SizedBox(width: 2),
-                                Text(
-                                  formatBiliCount(video.stat.view),
-                                  style: textTheme.labelSmall?.copyWith(
-                                    color: Colors.white,
-                                    fontWeight: FontWeight.w500,
-                                  ),
-                                ),
-                                if (video.stat.danmaku > 0) ...[
-                                  const SizedBox(width: 8),
-                                  const Icon(
-                                    Icons.subtitles_outlined,
-                                    size: 12,
-                                    color: Colors.white70,
-                                  ),
-                                  const SizedBox(width: 2),
-                                  Flexible(
-                                    child: Text(
-                                      formatBiliCount(video.stat.danmaku),
-                                      maxLines: 1,
-                                      overflow: TextOverflow.ellipsis,
-                                      style: textTheme.labelSmall?.copyWith(
-                                        color: Colors.white70,
+                                Expanded(
+                                  child: Row(
+                                    children: [
+                                      const Icon(
+                                        Icons.play_arrow_rounded,
+                                        size: 14,
+                                        color: Colors.white,
                                       ),
-                                    ),
+                                      const SizedBox(width: 2),
+                                      Flexible(
+                                        child: Text(
+                                          formatBiliCount(video.stat.view),
+                                          maxLines: 1,
+                                          overflow: TextOverflow.ellipsis,
+                                          style: textTheme.labelSmall?.copyWith(
+                                            color: Colors.white,
+                                            fontWeight: FontWeight.w500,
+                                          ),
+                                        ),
+                                      ),
+                                      if (video.stat.danmaku > 0) ...[
+                                        const SizedBox(width: 8),
+                                        const Icon(
+                                          Icons.subtitles_outlined,
+                                          size: 12,
+                                          color: Colors.white70,
+                                        ),
+                                        const SizedBox(width: 2),
+                                        Flexible(
+                                          child: Text(
+                                            formatBiliCount(video.stat.danmaku),
+                                            maxLines: 1,
+                                            overflow: TextOverflow.ellipsis,
+                                            style: textTheme.labelSmall
+                                                ?.copyWith(
+                                                  color: Colors.white70,
+                                                ),
+                                          ),
+                                        ),
+                                      ],
+                                    ],
                                   ),
-                                ],
-                                const Spacer(),
-                                if (video.duration > 0)
+                                ),
+                                if (video.duration > 0) ...[
+                                  const SizedBox(width: 4),
                                   Container(
                                     padding: const EdgeInsets.symmetric(
                                       horizontal: 5,
@@ -122,6 +133,7 @@ class BiliVideoCard extends StatelessWidget {
                                       ),
                                     ),
                                   ),
+                                ],
                               ],
                             ),
                           ),

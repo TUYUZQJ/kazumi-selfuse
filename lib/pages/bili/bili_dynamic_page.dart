@@ -1,10 +1,10 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_modular/flutter_modular.dart';
 import 'package:kazumi/bean/card/network_img_layer.dart';
-import 'package:kazumi/bean/widget/image_preview.dart';
 import 'package:kazumi/pages/bili/bili_video_page.dart';
 import 'package:kazumi/pages/bili/bili_widgets/bili_activity_list.dart';
 import 'package:kazumi/pages/bili/bili_widgets/bili_formatters.dart';
+import 'package:kazumi/pages/bili/bili_widgets/bili_image_grid.dart';
 import 'package:kazumi/services/bili/bili_activity.dart';
 import 'package:kazumi/services/bili/bili_auth.dart';
 import 'package:kazumi/services/bili/bili_models.dart';
@@ -86,7 +86,7 @@ class _DynamicContent extends StatelessWidget {
         if (entry.images.isNotEmpty)
           Padding(
             padding: const EdgeInsets.only(top: 8),
-            child: _DynamicImages(images: entry.images),
+            child: BiliImageGrid(images: entry.images),
           ),
         if (video != null)
           Padding(
@@ -131,38 +131,4 @@ class _DynamicContent extends StatelessWidget {
       ],
     );
   }
-}
-
-class _DynamicImages extends StatelessWidget {
-  const _DynamicImages({required this.images});
-
-  final List<String> images;
-
-  @override
-  Widget build(BuildContext context) => LayoutBuilder(
-    builder: (context, constraints) {
-      const spacing = 4.0;
-      // 固定三列：宽屏按可用宽度放大、窄屏压缩，避免出现第 4 列
-      final size = (constraints.maxWidth - 2 * spacing) / 3;
-      return Wrap(
-        spacing: spacing,
-        runSpacing: spacing,
-        children: [
-          for (var index = 0; index < images.length; index++)
-            InkWell(
-              onTap: () => ImageViewer.show(
-                context,
-                imageUrls: images,
-                initialIndex: index,
-              ),
-              child: NetworkImgLayer(
-                src: images[index],
-                width: size,
-                height: size,
-              ),
-            ),
-        ],
-      );
-    },
-  );
 }

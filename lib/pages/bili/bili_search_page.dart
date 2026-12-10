@@ -1,4 +1,4 @@
-// B 站搜索页（批次 3A：多类型 Tab、搜索历史复用、懒加载列表与三态处理）。
+// B 站搜索页：多类型 Tab、独立搜索历史、懒加载列表与三态处理。
 
 import 'dart:async';
 
@@ -10,11 +10,11 @@ import 'package:kazumi/bean/card/network_img_layer.dart';
 import 'package:kazumi/bean/dialog/dialog_helper.dart';
 import 'package:kazumi/bean/widget/network_failure_state.dart';
 import 'package:kazumi/bean/widget/state_presentation.dart';
-import 'package:kazumi/modules/search/search_history_module.dart';
 import 'package:kazumi/pages/bili/bili_live_page.dart';
 import 'package:kazumi/pages/bili/bili_video_page.dart';
 import 'package:kazumi/pages/bili/bili_widgets/bili_formatters.dart';
 import 'package:kazumi/pages/bili/bili_widgets/bili_video_card.dart';
+import 'package:kazumi/repositories/bili_search_history_repository.dart';
 import 'package:kazumi/repositories/search_history_repository.dart';
 import 'package:kazumi/request/core/network_error_mapper.dart';
 import 'package:kazumi/services/bili/bili_auth.dart';
@@ -57,13 +57,15 @@ class _BiliSearchTabState<T> {
   }
 }
 
-/// B 站搜索页：支持视频 / 番剧 / 用户 / 直播四类搜索、复用项目搜索历史与懒加载分页。
+/// B 站搜索页：支持视频 / 番剧 / 用户 / 直播四类搜索及懒加载分页。
 class BiliSearchScreen extends StatefulWidget {
   const BiliSearchScreen({
     super.key,
     this.searchService,
     this.authService,
-    this.historyRepository,
+    // 兼容现有路由的构造参数，页面使用独立的 B 站历史仓库。
+    ISearchHistoryRepository? historyRepository,
+    this.biliHistoryRepository,
     this.initialQuery = '',
     this.onOpenLogin,
     this.onVideoTap,
@@ -74,7 +76,7 @@ class BiliSearchScreen extends StatefulWidget {
 
   final BiliSearchService? searchService;
   final BiliAuthService? authService;
-  final ISearchHistoryRepository? historyRepository;
+  final BiliSearchHistoryRepository? biliHistoryRepository;
   final String initialQuery;
   final VoidCallback? onOpenLogin;
   final ValueChanged<BiliVideoSummary>? onVideoTap;
@@ -87,11 +89,9 @@ class BiliSearchScreen extends StatefulWidget {
 }
 
 class _BiliSearchScreenState extends State<BiliSearchScreen> {
-  static const int _maxHistoryCount = 10;
-
   late final BiliAuthService _authService;
   late final BiliSearchService _searchService;
-  late final ISearchHistoryRepository? _historyRepository;
+  late final BiliSearchHistoryRepository? _historyRepository;
   bool _ownsAuthService = false;
 
   final TextEditingController _inputController = TextEditingController();
@@ -115,7 +115,7 @@ class _BiliSearchScreenState extends State<BiliSearchScreen> {
 
   BiliSearchTab _activeTab = BiliSearchTab.video;
   String _submittedQuery = '';
-  List<SearchHistory> _histories = <SearchHistory>[];
+  List<String> _histories = <String>[];
 
   static T? _tryInject<T extends Object>() {
     try {
@@ -138,9 +138,8 @@ class _BiliSearchScreenState extends State<BiliSearchScreen> {
     _searchService = widget.searchService ??
         _tryInject<BiliSearchService>() ??
         BiliSearchService(_authService.client);
-    _historyRepository = widget.historyRepository ??
-        _tryInject<ISearchHistoryRepository>() ??
-        (GStorage.isSettingReady ? SearchHistoryRepository() : null);
+    _historyRepository = widget.biliHistoryRepository ??
+        (GStorage.isSettingReady ? BiliSearchHistoryRepository() : null);
 
     _authService.addListener(_onAuthChanged);
     _inputController.addListener(_onInputChanged);
@@ -154,7 +153,7 @@ class _BiliSearchScreenState extends State<BiliSearchScreen> {
       _inputController.text = initial;
       WidgetsBinding.instance.addPostFrameCallback((_) {
         if (mounted) {
-          unawaited(_submitSearch(initial));
+          unawaited(_submitSearch(initial, dismissKeyboard: false));
         }
       });
     }
@@ -198,21 +197,16 @@ class _BiliSearchScreenState extends State<BiliSearchScreen> {
 
   Future<void> _recordHistory(String keyword) async {
     final repo = _historyRepository;
-    final trimmed = keyword.trim();
-    if (repo == null || trimmed.isEmpty) return;
-    final isPrivateMode = GStorage.tryGetSetting(SettingsKeys.privateMode);
-    if (isPrivateMode) return;
-    await repo.deleteDuplicates(trimmed);
-    if (repo.isHistoryFull(_maxHistoryCount)) {
-      await repo.deleteOldest();
-    }
-    await repo.saveHistory(trimmed);
-    if (mounted) {
-      _loadHistories();
+    if (repo == null || GStorage.tryGetSetting(SettingsKeys.privateMode)) return;
+    try {
+      await repo.saveHistory(keyword);
+      if (mounted) _loadHistories();
+    } catch (_) {
+      // 历史写入失败时，搜索仍可继续。
     }
   }
 
-  Future<void> _deleteHistory(SearchHistory history) async {
+  Future<void> _deleteHistory(String history) async {
     final repo = _historyRepository;
     if (repo == null) return;
     await repo.deleteHistory(history);
@@ -258,21 +252,17 @@ class _BiliSearchScreenState extends State<BiliSearchScreen> {
     }
   }
 
-  Future<void> _submitSearch(String rawKeyword) async {
+  Future<void> _submitSearch(
+    String rawKeyword, {
+    bool dismissKeyboard = true,
+  }) async {
     final keyword = rawKeyword.trim();
-    _inputFocusNode.unfocus();
+    if (dismissKeyboard) _inputFocusNode.unfocus();
     if (_inputController.text != keyword) {
       _inputController.value = TextEditingValue(
         text: keyword,
         selection: TextSelection.collapsed(offset: keyword.length),
       );
-    }
-
-    if (keyword.isEmpty) {
-      setState(() {
-        _submittedQuery = '';
-      });
-      return;
     }
 
     for (final token in _cancelTokens.values) {
@@ -288,10 +278,8 @@ class _BiliSearchScreenState extends State<BiliSearchScreen> {
       _liveState.resetForQuery(keyword);
     });
 
-    try {
-      await _recordHistory(keyword);
-    } catch (_) {}
-    if (!mounted || _submittedQuery != keyword) return;
+    if (keyword.isEmpty) return;
+    unawaited(_recordHistory(keyword));
     await _fetchTab(_activeTab, refresh: true);
   }
 
@@ -521,6 +509,7 @@ class _BiliSearchScreenState extends State<BiliSearchScreen> {
           key: const ValueKey<String>('bili_search_input'),
           controller: _inputController,
           focusNode: _inputFocusNode,
+          autofocus: true,
           textInputAction: TextInputAction.search,
           onSubmitted: _submitSearch,
           decoration: InputDecoration(
@@ -541,12 +530,7 @@ class _BiliSearchScreenState extends State<BiliSearchScreen> {
                     key: const ValueKey<String>('bili_search_clear'),
                     tooltip: '清空输入',
                     icon: const Icon(Icons.close_rounded, size: 18),
-                    onPressed: () {
-                      _inputController.clear();
-                      setState(() {
-                        _submittedQuery = '';
-                      });
-                    },
+                    onPressed: () => _submitSearch('', dismissKeyboard: false),
                   )
                 : null,
           ),
@@ -682,9 +666,9 @@ class _BiliSearchScreenState extends State<BiliSearchScreen> {
           children: [
             for (final history in _histories)
               InputChip(
-                key: ValueKey<String>('bili_history_${history.keyword}'),
-                label: Text(history.keyword),
-                onPressed: () => _submitSearch(history.keyword),
+                key: ValueKey<String>('bili_history_$history'),
+                label: Text(history),
+                onPressed: () => _submitSearch(history),
                 onDeleted: () => _deleteHistory(history),
                 deleteButtonTooltipMessage: '删除记录',
                 backgroundColor: colors.surfaceContainerLow,

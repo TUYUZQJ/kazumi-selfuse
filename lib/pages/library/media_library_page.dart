@@ -1,6 +1,8 @@
 import 'dart:math' as math;
 
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:kazumi/bean/appbar/sys_app_bar.dart';
 import 'package:kazumi/bean/widget/connected_button_group.dart';
 import 'package:kazumi/pages/library/library_jellyfin_view.dart';
@@ -13,6 +15,7 @@ import 'package:kazumi/pages/manga_server/library_manga_server_view.dart';
 import 'package:kazumi/pages/menu/route_visibility.dart';
 import 'package:kazumi/pages/neosekai/library_neosekai_view.dart';
 import 'package:kazumi/repositories/manga_repository.dart';
+import 'package:kazumi/services/jellyfin/jellyfin_network_utils.dart';
 import 'package:kazumi/services/jellyfin/jellyfin_playback_reporter.dart';
 import 'package:kazumi/services/jellyfin/jellyfin_service.dart';
 import 'package:kazumi/services/local/local_media_picker_service.dart';
@@ -23,6 +26,7 @@ import 'package:kazumi/services/manga_server/manga_server_service.dart';
 import 'package:kazumi/services/neosekai/neosekai_service.dart';
 import 'package:kazumi/services/storage/feature_flags.dart';
 import 'package:kazumi/services/storage/storage.dart';
+import 'package:url_launcher/url_launcher.dart';
 
 class MediaLibraryPage extends StatefulWidget {
   const MediaLibraryPage({
@@ -51,6 +55,17 @@ class MediaLibraryPage extends StatefulWidget {
 }
 
 class _MediaLibraryPageState extends State<MediaLibraryPage> {
+  static const _androidIntentChannel = MethodChannel(
+    'com.predidit.kazumi/intent',
+  );
+  static final _tailscaleIntent = Uri.parse(
+    'intent://#Intent;package=com.tailscale.ipn;end',
+  );
+  static final _tailscaleMachinesUrl = Uri.https(
+    'login.tailscale.com',
+    '/admin/machines',
+  );
+
   final _jellyfinKey = GlobalKey<LibraryJellyfinViewState>();
   final _localKey = GlobalKey<LibraryLocalViewState>();
   final _mangaKey = GlobalKey<LibraryMangaViewState>();
@@ -61,6 +76,7 @@ class _MediaLibraryPageState extends State<MediaLibraryPage> {
   NeoSekaiService? _ownedNeoSekaiService;
   late Listenable _headerListenable;
   late Listenable _bodyListenable;
+  bool _openingTailscale = false;
   // 懒加载：只有访问过的分段才真正构建（媒体库首开曾一次性 init 5 个重页面）
   final Set<MediaLibrarySegment> _visitedSegments = <MediaLibrarySegment>{};
   // 加载/忙碌状态仅影响 AppBar 按钮，使用 ValueNotifier 合并进 _headerListenable，
@@ -209,27 +225,97 @@ class _MediaLibraryPageState extends State<MediaLibraryPage> {
     _neosekaiLoading.value = loading;
   }
 
+  List<Widget> _buildJellyfinAppBarActions() {
+    final config = widget.jellyfinService.loadConfig();
+    final hosts = normalizeJellyfinServerUrls(
+      config.allCandidateServerUrls,
+    ).map((url) => Uri.parse(url).host).toList();
+    final needsTailscale = hosts.any(isTailscaleHost);
+    final lanOnly =
+        !needsTailscale &&
+        hosts.isNotEmpty &&
+        hosts.every(isPrivateOrLoopbackHost);
+
+    return [
+      if (config.isConfigured)
+        IconButton(
+          tooltip: '刷新媒体库',
+          icon: const Icon(Icons.refresh_rounded),
+          onPressed: _jellyfinLoading.value
+              ? null
+              : () => _jellyfinKey.currentState?.refresh(force: true),
+        ),
+      IconButton(
+        tooltip: needsTailscale
+            ? '打开 Tailscale（当前服务器需要 Tailscale）'
+            : '打开 Tailscale',
+        icon: const Icon(Icons.shield_outlined),
+        onPressed: () => _openTailscale(lanOnly: lanOnly),
+      ),
+      IconButton(
+        tooltip: 'Jellyfin 设置',
+        icon: const Icon(Icons.settings_outlined),
+        onPressed: () => _jellyfinKey.currentState?.openSettings(),
+      ),
+    ];
+  }
+
+  Future<void> _openTailscale({required bool lanOnly}) async {
+    if (_openingTailscale) return;
+    _openingTailscale = true;
+    try {
+      final opened =
+          (!kIsWeb &&
+              defaultTargetPlatform == TargetPlatform.android &&
+              await _openTailscaleAndroid()) ||
+          await _launchExternal(_tailscaleMachinesUrl);
+      if (!mounted || (opened && !lanOnly)) return;
+
+      final messages = <Widget>[
+        if (!opened) const Text('未检测到 Tailscale，请先安装或在系统里打开'),
+        if (lanOnly) const Text('当前使用的是局域网地址，可能不需要 Tailscale'),
+      ];
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: messages,
+          ),
+        ),
+      );
+    } finally {
+      _openingTailscale = false;
+    }
+  }
+
+  Future<bool> _openTailscaleAndroid() async {
+    if (await _launchExternal(_tailscaleIntent)) return true;
+
+    // Android 插件用 ACTION_VIEW 转发 URI，不解析 #Intent 内的包名。
+    try {
+      return await _androidIntentChannel.invokeMethod<bool>('openTailscale') ??
+          false;
+    } on Exception {
+      return false;
+    }
+  }
+
+  Future<bool> _launchExternal(Uri uri) async {
+    try {
+      return await launchUrl(uri, mode: LaunchMode.externalApplication);
+    } on Exception {
+      return false;
+    }
+  }
+
   List<Widget> _buildAppBarActions(
     MediaLibrarySegment segment, {
     required bool neosekaiEnabled,
   }) {
     // 仅查询当前激活分段对应的服务状态，避免非当前分段重复触发 loadConfig/loadProfiles。
     return switch (segment) {
-      MediaLibrarySegment.jellyfin => <Widget>[
-          if (widget.jellyfinService.isConfigured)
-            IconButton(
-              tooltip: '刷新媒体库',
-              icon: const Icon(Icons.refresh_rounded),
-              onPressed: _jellyfinLoading.value
-                  ? null
-                  : () => _jellyfinKey.currentState?.refresh(force: true),
-            ),
-          IconButton(
-            tooltip: 'Jellyfin 设置',
-            icon: const Icon(Icons.settings_outlined),
-            onPressed: () => _jellyfinKey.currentState?.openSettings(),
-          ),
-        ],
+      MediaLibrarySegment.jellyfin => _buildJellyfinAppBarActions(),
       MediaLibrarySegment.local => <Widget>[
           if (widget.localHistoryController.items.isNotEmpty)
             IconButton(

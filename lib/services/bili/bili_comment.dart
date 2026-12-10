@@ -47,7 +47,7 @@ class BiliCommentService {
       'type': type,
       'mode': mode,
       'plat': 1,
-      'seek_rpid': '',
+      if (nextOffset.isEmpty && nextCursor <= 0) 'seek_rpid': '',
       'web_location': '1315875',
       'pagination_str': paginationStr,
       if (nextOffset.isEmpty && nextCursor > 0) 'next': nextCursor,

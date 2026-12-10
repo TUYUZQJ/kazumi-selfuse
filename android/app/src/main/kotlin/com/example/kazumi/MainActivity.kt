@@ -1,6 +1,7 @@
 package com.example.kazumi
 
 import android.app.PendingIntent
+import android.content.ActivityNotFoundException
 import android.content.Intent
 import android.content.IntentFilter
 import android.content.BroadcastReceiver
@@ -161,6 +162,8 @@ class MainActivity: AudioServiceActivity() {
             } else if (call.method == "getAndroidSdkVersion") {
                 val sdkVersion = getAndroidSdkVersion()
                 result.success(sdkVersion)
+            } else if (call.method == "openTailscale") {
+                result.success(openTailscale())
             } else if (call.method == "setSystemBarsHidden") {
                 systemBarsHidden = call.arguments as? Boolean ?: false
                 applySystemBarsState()
@@ -264,6 +267,20 @@ class MainActivity: AudioServiceActivity() {
 
     private fun getAndroidSdkVersion(): Int {
         return Build.VERSION.SDK_INT
+    }
+
+    private fun openTailscale(): Boolean {
+        // 使用 Tailscale 的启动入口，兼容不同版本的 Activity 实现。
+        return try {
+            val launchIntent = packageManager.getLaunchIntentForPackage("com.tailscale.ipn")
+                ?: return false
+            startActivity(launchIntent)
+            true
+        } catch (_: ActivityNotFoundException) {
+            false
+        } catch (_: SecurityException) {
+            false
+        }
     }
 
     // System bars belong to the full size window; replayed on leaving PiP.

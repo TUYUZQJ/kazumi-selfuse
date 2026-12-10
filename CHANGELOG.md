@@ -5,6 +5,21 @@ Kazumi 自用 fork 的版本记录。上游基线见 `docs/HANDOVER.md` §6.1。
 
 ---
 
+## [2.9.13] - 2026-12-10
+
+### 新增
+- **媒体库「打开 Tailscale」入口**：Jellyfin 分段的顶栏新增盾牌按钮，Android 先用 `intent://#Intent;package=com.tailscale.ipn;end` 拉起 Tailscale App，失败回落 `login.tailscale.com/admin/machines`，再失败用 SnackBar 提示；当已配置的服务器地址里含 `*.ts.net` 时 tooltip 追加「当前服务器需要 Tailscale」，纯局域网配置点击时提示「可能不需要」。
+- **B 站评论支持图片**：主评论与二级回复解析 `content.pictures`，新增 `bili_image_grid` 多图缩略图并接入项目图片预览；表情加载失败回退为 `[文字]`。
+
+### 修复
+- **B 站首页顶部遮挡**：`extendBodyBehindAppBar` 与手算 `CapsuleAppBar.extentOf()+4` 不匹配，账号卡被胶囊顶栏压住；改为由 `Scaffold` 按顶栏实际高度排布，并覆盖 0dp/44dp 顶部 inset 与 1.3× 字号。
+- **B 站播放器未交接**：每次 `pushNamed('/bili/video')` 都新建播放后端且旧页留在栈里继续播放；现在交接前先停止并释放旧后端，快速连点多个视频只保留最后一个在播。
+- **B 站评论翻页提前结束**：`cursorStuck` 分支在「游标相同但返回了新评论」时误判为结束；改为按 `is_end` 停止，重复页仍继续推进游标。
+- **B 站搜索需点两次**：搜索页缺 `autofocus`，且等待历史写入后才发请求；现在进页即聚焦弹键盘、路由带关键词即自动搜索、回车直接提交、空关键词停在历史页。
+- **B 站搜索历史与番剧搜索混用**：新增 `bili_search_history_repository`，两侧历史读写与清空完全隔离。
+
+---
+
 ## [未发布]
 
 ### 新增

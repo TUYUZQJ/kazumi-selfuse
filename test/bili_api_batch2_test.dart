@@ -947,7 +947,7 @@ void main() {
     });
 
     test('comment cursor pagination forwards pagination_str offset and parses sub-replies', () async {
-      final seenPaginationStrs = <String>[];
+      final commentQueries = <Map<String, String>>[];
       final adapter = _FakeBiliAdapter((options) {
         if (options.uri.path == '/x/frontend/finger/spi') {
           return _jsonResponse(options, {'code': 0, 'data': {'b_3': 'CMT-BUVID'}});
@@ -965,16 +965,15 @@ void main() {
           });
         }
         if (options.uri.path == '/x/v2/reply/wbi/main') {
-          final pStr = options.uri.queryParameters['pagination_str'] ?? '';
-          seenPaginationStrs.add(pStr);
-          final isPage1 = seenPaginationStrs.length == 1;
+          commentQueries.add(options.uri.queryParameters);
+          final isPage1 = commentQueries.length == 1;
           return _jsonResponse(options, {
             'code': 0,
             'data': {
               'cursor': {
                 'all_count': 42,
                 'is_end': !isPage1,
-                'next': isPage1 ? 2 : 0,
+                'next': isPage1 ? 2 : 3,
                 'mode': 3,
                 'pagination_reply': {
                   'next_offset': isPage1 ? 'CURSOR_TOKEN_PAGE_2' : '',
@@ -1058,13 +1057,64 @@ void main() {
       expect(page2.isEnd, isTrue);
       expect(page2.hasMore, isFalse);
       expect(page2.replies.single.message, '第二页主评论');
-      expect(seenPaginationStrs[0], '{"offset":""}');
-      expect(seenPaginationStrs[1], '{"offset":"CURSOR_TOKEN_PAGE_2"}');
+      expect(commentQueries[0]['pagination_str'], '{"offset":""}');
+      expect(commentQueries[0]['seek_rpid'], '');
+      expect(commentQueries[1]['pagination_str'], '{"offset":"CURSOR_TOKEN_PAGE_2"}');
+      expect(commentQueries[1], isNot(contains('next')));
+      expect(commentQueries[1], isNot(contains('seek_rpid')));
+
+      await comments.fetchComments(
+        oid: 170001,
+        mode: BiliCommentService.modeLatest,
+        nextCursor: 12,
+      );
+      expect(commentQueries[2]['mode'], '2');
+      expect(commentQueries[2]['next'], '12');
+      expect(commentQueries[2], isNot(contains('seek_rpid')));
 
       final subPage = await comments.fetchSubReplies(oid: 170001, rootRpid: 1001);
       expect(subPage.totalCount, 15);
       expect(subPage.hasMore, isTrue);
       expect(subPage.replies.single.message, '二级回复 1');
+    });
+
+    test('评论附件兼容单图、多图及两种表情字段', () {
+      final multi = BiliCommentItem.fromJson({
+        'content': {
+          'pictures': [
+            {'img_src': '//i0.hdslb.com/first.png'},
+            {'img_src': 'http://i0.hdslb.com/second.png'},
+            {'img_src': null},
+            '无效图片',
+          ],
+          'picture': {'img_src': 'https://i0.hdslb.com/first.png'},
+          'emote': {
+            '[笑哭]': {'url': '//i0.hdslb.com/emote.png'},
+          },
+          'emots': {
+            '[赞]': {'url': 'https://i0.hdslb.com/like.png'},
+            '[坏数据]': 5,
+          },
+        },
+      });
+      expect(multi.imageUrls, [
+        'https://i0.hdslb.com/first.png',
+        'https://i0.hdslb.com/second.png',
+      ]);
+      expect(multi.emoteUrls, {
+        '[笑哭]': 'https://i0.hdslb.com/emote.png',
+        '[赞]': 'https://i0.hdslb.com/like.png',
+      });
+      for (final picture in [
+        '//i0.hdslb.com/single.jpg',
+        {'img_src': '//i0.hdslb.com/single.jpg'},
+      ]) {
+        final single = BiliCommentItem.fromJson({
+          'content': {'picture': picture},
+        });
+        expect(single.message, isEmpty);
+        expect(single.imageUrls, ['https://i0.hdslb.com/single.jpg']);
+      }
     });
 
     test('danmaku XML decodes raw deflate, unescapes entities, converts to Kazumi DanmakuEntry', () async {

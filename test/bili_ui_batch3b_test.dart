@@ -6,8 +6,11 @@ import 'dart:typed_data';
 import 'package:canvas_danmaku/canvas_danmaku.dart' as canvas;
 import 'package:dio/dio.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter_modular/flutter_modular.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:hive_ce/hive.dart';
+import 'package:kazumi/bean/card/network_img_layer.dart';
+import 'package:kazumi/bean/widget/image_preview.dart';
 import 'package:kazumi/pages/bili/bili_live_page.dart';
 import 'package:kazumi/pages/bili/bili_player_page.dart';
 import 'package:kazumi/pages/bili/bili_video_page.dart';
@@ -32,6 +35,9 @@ class _TestPathProvider extends PathProviderPlatform {
 
   @override
   Future<String?> getApplicationSupportPath() async => path;
+
+  @override
+  Future<String?> getTemporaryPath() async => path;
 }
 
 // ============================================================================
@@ -74,10 +80,17 @@ class _InMemoryStore implements BiliCredentialStore {
 }
 
 class _FakePlayerBackend implements BiliMediaPlayerBackend {
-  final List<BiliPlaybackOpenRequest> openRequests = <BiliPlaybackOpenRequest>[];
-  final StreamController<Duration> _pos = StreamController<Duration>.broadcast();
-  final StreamController<Duration> _dur = StreamController<Duration>.broadcast();
-  final StreamController<Duration> _buf = StreamController<Duration>.broadcast();
+  final List<BiliPlaybackOpenRequest> openRequests =
+      <BiliPlaybackOpenRequest>[];
+  final List<String> calls = <String>[];
+  Future<void>? openGate;
+  Future<void>? disposeGate;
+  final StreamController<Duration> _pos =
+      StreamController<Duration>.broadcast();
+  final StreamController<Duration> _dur =
+      StreamController<Duration>.broadcast();
+  final StreamController<Duration> _buf =
+      StreamController<Duration>.broadcast();
   final StreamController<bool> _playing = StreamController<bool>.broadcast();
   final StreamController<bool> _buffering = StreamController<bool>.broadcast();
   final StreamController<bool> _completed = StreamController<bool>.broadcast();
@@ -133,7 +146,9 @@ class _FakePlayerBackend implements BiliMediaPlayerBackend {
 
   @override
   Future<void> openMedia(BiliPlaybackOpenRequest request) async {
+    calls.add('open');
     openRequests.add(request);
+    await openGate;
     _curPos = request.start;
     _isPlaying = request.autoPlay;
     _isBuffering = false;
@@ -146,6 +161,7 @@ class _FakePlayerBackend implements BiliMediaPlayerBackend {
 
   @override
   Future<void> play() async {
+    calls.add('play');
     _isPlaying = true;
     if (!_playing.isClosed) _playing.add(true);
   }
@@ -183,11 +199,14 @@ class _FakePlayerBackend implements BiliMediaPlayerBackend {
 
   @override
   Future<void> stop() async {
+    calls.add('stop');
     _isPlaying = false;
   }
 
   @override
   Future<void> dispose() async {
+    calls.add('dispose');
+    await disposeGate;
     disposed = true;
     await _pos.close();
     await _dur.close();
@@ -593,6 +612,19 @@ Widget _wrapMaterial(Widget child) {
   );
 }
 
+_FakeVideoService _playableVideoService(BiliAuthService auth) {
+  return _FakeVideoService(auth.client, authService: auth)
+    ..onPlayUrl = ({bvid, aid, required cid, preferredQn}) async {
+      return BiliPlayUrlResult.fromJson(
+        _sampleDashPlayUrlJson(),
+        headers: auth.client.buildPlaybackHeaders(),
+        isLoggedIn: false,
+        isVip: false,
+        requestedQuality: preferredQn,
+      );
+    };
+}
+
 void main() {
   late Directory tempDir;
   late PathProviderPlatform originalPathProvider;
@@ -618,6 +650,231 @@ void main() {
       }
     }
   });
+
+  group('B 站视频播放交接', () {
+    testWidgets('从详情点相关推荐，旧后端释放后才起播，返回不自动重播旧视频', (tester) async {
+      final auth = BiliAuthService(store: _InMemoryStore());
+      addTearDown(auth.dispose);
+      const related = BiliVideoSummary(
+        aid: 2,
+        bvid: 'BV_related',
+        cid: 102,
+        title: '相关推荐测试视频',
+        cover: '',
+        duration: 60,
+        pubdate: 0,
+        owner: BiliOwner(mid: 1, name: '测试 UP'),
+        stat: BiliVideoStat(),
+      );
+      final videoService = _playableVideoService(auth)
+        ..onDetail = ({bvid, aid}) async {
+          return BiliVideoDetail(
+            aid: aid!,
+            bvid: bvid!,
+            cid: aid + 100,
+            title: '视频 $aid',
+            desc: '',
+            cover: '',
+            duration: 60,
+            pubdate: 0,
+            tname: '',
+            owner: related.owner,
+            stat: related.stat,
+            pages: const [],
+          );
+        }
+        ..onRelated = ({bvid, aid}) async => aid == 1 ? [related] : [];
+      final firstReleased = Completer<void>();
+      final first = _FakePlayerBackend()..disposeGate = firstReleased.future;
+      final second = _FakePlayerBackend();
+      final firstDanmaku = PlayerDanmakuController(
+        isLocalPlayback: () => false,
+      );
+      final danmaku = _FakeDanmakuService(auth.client)
+        ..onFetchRaw = (cid) async => BiliDanmakuService.parseDanmakuXml(
+          '<i><d p="3.0,1,25,16777215,0,0,u,1">第一条</d>'
+          '<d p="3.0,1,25,16777215,0,0,u,2">第二条</d></i>',
+        );
+      final module = createModule(
+        register: (c) {
+          c.route(
+            '/bili/video',
+            child: (context, state) {
+              final args =
+                  (state.arguments as BiliVideoRouteArgs?) ??
+                  const BiliVideoRouteArgs(bvid: 'BV_first', aid: 1, cid: 101);
+              return BiliVideoDetailPage(
+                args: args,
+                authService: auth,
+                videoService: videoService,
+                danmakuService: danmaku,
+                danmakuController: args.aid == 1 ? firstDanmaku : null,
+                backendFactory: () => args.aid == 1 ? first : second,
+              );
+            },
+          );
+        },
+      );
+      await tester.pumpWidget(
+        ModularApp(
+          module: module,
+          initialRoute: '/bili/video',
+          child: Builder(
+            builder: (context) => MaterialApp.router(
+              routerConfig: ModularApp.routerConfigOf(context),
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(first.playing, isTrue);
+      final firstCanvas = firstDanmaku.canvasController;
+
+      try {
+        first.emitPosition(const Duration(seconds: 3));
+        await tester.pump();
+        await tester.tap(find.text(related.title));
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 300));
+        expect(first.calls, ['open', 'play', 'stop', 'dispose']);
+        expect(first.playing, isFalse);
+        expect(firstCanvas.isRunning(), isFalse);
+        expect(firstDanmaku.hasCanvasController, isFalse);
+        expect(firstDanmaku.danDanmakus, isEmpty);
+        expect(second.calls, isEmpty);
+      } finally {
+        firstReleased.complete();
+        await tester.pump();
+      }
+
+      await tester.pumpAndSettle();
+      expect(first.disposed, isTrue);
+      expect(second.calls, ['open', 'play']);
+      expect(second.playing, isTrue);
+
+      await tester.binding.handlePopRoute();
+      await tester.pumpAndSettle();
+      expect(second.calls, ['open', 'play', 'stop', 'dispose']);
+      expect(second.disposed, isTrue);
+      expect(first.calls, ['open', 'play', 'stop', 'dispose']);
+      expect([first, second].where((backend) => backend.playing), isEmpty);
+      expect(find.byTooltip('继续播放'), findsOneWidget);
+    });
+
+    testWidgets('第一个开流未完成时快速切三次，只有最后一个后端起播', (tester) async {
+      final auth = BiliAuthService(store: _InMemoryStore());
+      addTearDown(auth.dispose);
+      final videoService = _playableVideoService(auth);
+      final nav = GlobalKey<NavigatorState>();
+      final openGate = Completer<void>();
+      final first = _FakePlayerBackend()..openGate = openGate.future;
+      final second = _FakePlayerBackend();
+      final third = _FakePlayerBackend();
+      await tester.pumpWidget(
+        MaterialApp(
+          navigatorKey: nav,
+          home: const Scaffold(body: Text('上一级')),
+        ),
+      );
+
+      Future<void> pushPlayer(int id, _FakePlayerBackend backend) async {
+        unawaited(
+          nav.currentState!.push(
+            MaterialPageRoute<void>(
+              builder: (_) => BiliPlayerPage(
+                args: BiliPlayerRouteArgs(aid: id, cid: 100 + id),
+                authService: auth,
+                videoService: videoService,
+                danmakuService: _FakeDanmakuService(auth.client),
+                backendFactory: () => backend,
+              ),
+            ),
+          ),
+        );
+        await tester.pump();
+      }
+
+      try {
+        await pushPlayer(1, first);
+        await tester.pump();
+        expect(first.calls, ['open']);
+        await pushPlayer(2, second);
+        await pushPlayer(3, third);
+        expect(third.calls, isEmpty);
+      } finally {
+        openGate.complete();
+        await tester.pump();
+      }
+      await tester.pumpAndSettle();
+
+      expect(first.calls, ['open', 'stop', 'dispose']);
+      expect(second.calls, ['stop', 'dispose']);
+      expect(third.calls, ['open', 'play']);
+      expect([first, second, third].where((backend) => backend.playing), [
+        third,
+      ]);
+
+      // 模拟 Android 系统返回键，退出动画结束前即可释放当前播放器。
+      await tester.binding.handlePopRoute();
+      await tester.pump();
+      expect(third.calls, ['open', 'play', 'stop', 'dispose']);
+      expect(third.disposed, isTrue);
+      await tester.pumpAndSettle();
+      expect(
+        [first, second, third].where((backend) => backend.playing),
+        isEmpty,
+      );
+    });
+
+    testWidgets('全屏退出先释放后端，详情页恢复同一视频的进度、倍速和暂停状态', (tester) async {
+      final auth = BiliAuthService(store: _InMemoryStore());
+      addTearDown(auth.dispose);
+      final inline = _FakePlayerBackend();
+      final fullscreen = _FakePlayerBackend();
+      final resumed = _FakePlayerBackend();
+      final backends = [inline, fullscreen, resumed].iterator;
+      await tester.pumpWidget(
+        _wrapMaterial(
+          BiliVideoDetailPage(
+            args: const BiliVideoRouteArgs(
+              bvid: 'BV_fullscreen',
+              aid: 1,
+              cid: 101,
+            ),
+            authService: auth,
+            videoService: _playableVideoService(auth),
+            danmakuService: _FakeDanmakuService(auth.client),
+            backendFactory: () {
+              expect(backends.moveNext(), isTrue);
+              return backends.current;
+            },
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      inline.emitPosition(const Duration(seconds: 12));
+      await tester.pump();
+      await tester.tap(find.byTooltip('全屏播放'));
+      await tester.pumpAndSettle();
+      expect(inline.calls, ['open', 'play', 'stop', 'dispose']);
+      expect(fullscreen.playing, isTrue);
+      expect(fullscreen.openRequests.single.start, const Duration(seconds: 12));
+
+      await tester.tap(find.byKey(const ValueKey('bili_player_speed_btn')));
+      await tester.tap(find.byTooltip('暂停'));
+      fullscreen.emitPosition(const Duration(seconds: 34));
+      await tester.pump();
+      await tester.binding.handlePopRoute();
+      await tester.pumpAndSettle();
+
+      expect(fullscreen.calls, ['open', 'play', 'stop', 'dispose']);
+      expect(resumed.calls, ['open']);
+      expect(resumed.playing, isFalse);
+      expect(resumed.rate, 1.25);
+      expect(resumed.openRequests.single.start, const Duration(seconds: 34));
+    });
+  });
+
   // ==========================================================================
   // 1. DASH 音视频流的解析、封装、mpv 命令计划与 Headers 校验
   // ==========================================================================
@@ -1066,6 +1323,144 @@ void main() {
   // 5. 评论区：游标分页、二级回复折叠展开、空态与安全富文本
   // ==========================================================================
   group('Batch 3B · 评论列表组件', () {
+    testWidgets('相同游标可以继续翻页，按 rpid 去重并在 is_end 停止', (tester) async {
+      final client = BiliClient();
+      final idsByPage = [
+        [1],
+        [1, 2],
+        [2],
+        [1, 2],
+        [2, 3],
+        [3, 4],
+      ];
+      var request = 0;
+      final commentService = _FakeCommentService(client)
+        ..onFetchComments = ({
+          required oid,
+          required mode,
+          required nextCursor,
+          required nextOffset,
+        }) async {
+          final ids = idsByPage[request++];
+          return BiliCommentPage.fromMainJson({
+            'cursor': {
+              'next': 2,
+              'is_end': request == idsByPage.length,
+              'pagination_reply': {
+                'next_offset': switch (request) {
+                  1 || 2 => '重复游标',
+                  3 => '过渡游标',
+                  _ => '更新游标',
+                },
+              },
+            },
+            'replies': [
+              for (final id in ids)
+                {
+                  'rpid': id,
+                  'content': {'message': '第 $id 条评论'},
+                },
+            ],
+          });
+        };
+
+      await tester.pumpWidget(MaterialApp(
+        home: Scaffold(body: BiliCommentList(oid: 1, commentService: commentService)),
+      ));
+      await tester.pumpAndSettle();
+      final more = find.byKey(const ValueKey<String>('bili_comment_load_more'));
+      for (final expectedRequests in [2, 4, 5, 6]) {
+        expect(more, findsOneWidget);
+        await tester.tap(more);
+        await tester.pumpAndSettle();
+        expect(request, expectedRequests);
+      }
+      expect(commentService.requestedOffsets, [
+        '',
+        '重复游标',
+        '重复游标',
+        '过渡游标',
+        '更新游标',
+        '更新游标',
+      ]);
+      for (var id = 1; id <= 4; id++) {
+        expect(find.text('第 $id 条评论', findRichText: true), findsOneWidget);
+      }
+      expect(more, findsNothing);
+      expect(find.text('没有更多评论了'), findsOneWidget);
+      await tester.drag(find.byType(ListView), const Offset(0, -320));
+      await tester.pumpAndSettle();
+      expect(request, 6);
+    });
+
+    testWidgets('纯图评论展示缩略图并打开当前图片，表情加载失败时保留文字', (tester) async {
+      const images = [
+        'https://example.com/first.jpg',
+        'https://example.com/second.jpg',
+      ];
+      final client = BiliClient();
+      final commentService = _FakeCommentService(client)
+        ..onFetchComments = ({
+          required oid,
+          required mode,
+          required nextCursor,
+          required nextOffset,
+        }) async => BiliCommentPage.fromMainJson({
+          'cursor': {'is_end': true},
+          'replies': [
+            {
+              'rpid': 1,
+              'content': {
+                'pictures': [for (final url in images) {'img_src': url}],
+              },
+            },
+            {
+              'rpid': 2,
+              'content': {
+                'message': '[笑哭]',
+                'emots': {
+                  '[笑哭]': {'url': 'https://example.com/emote.png'},
+                },
+              },
+            },
+          ],
+        });
+      ImageViewerRouteArgs? args;
+      await tester.pumpWidget(ModularApp(
+        module: createModule(register: (module) {
+          module
+            ..route('/', child: (_, _) => Scaffold(
+              body: BiliCommentList(oid: 1, commentService: commentService),
+            ))
+            ..route(ImageViewer.routePath, child: (_, state) {
+              args = state.arguments as ImageViewerRouteArgs;
+              return const Scaffold(body: Text('图片预览页'));
+            });
+        }),
+        child: Builder(builder: (context) => MaterialApp.router(
+          routerConfig: ModularApp.routerConfigOf(context),
+        )),
+      ));
+      await tester.pumpAndSettle();
+
+      expect(find.text('[笑哭]'), findsOneWidget);
+      expect(tester.takeException(), isNull);
+      final thumbnails = [
+        for (final url in images)
+          find.byWidgetPredicate((widget) => widget is NetworkImgLayer && widget.src == url),
+      ];
+      for (final thumbnail in thumbnails) {
+        expect(thumbnail, findsOneWidget);
+      }
+      expect(tester.getTopLeft(thumbnails.first).dy, tester.getTopLeft(thumbnails.last).dy);
+      await tester.tap(thumbnails.last);
+      await tester.pumpAndSettle();
+      expect(find.text('图片预览页'), findsOneWidget);
+      expect(args?.imageUrls, images);
+      expect(args?.initialIndex, 1);
+      await tester.pumpWidget(const SizedBox.shrink());
+    });
+
     test('parseBiliCommentTokens safely parses emotes, mentions and malformed text', () {
       final tokens = parseBiliCommentTokens('太强了[doge] @UP主 [热词_666] [未闭合');
       expect(

@@ -5,9 +5,9 @@ import 'package:dio/dio.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:hive_ce/hive.dart';
+import 'package:kazumi/bean/appbar/sys_app_bar.dart';
 import 'package:kazumi/bean/card/network_img_layer.dart';
 import 'package:kazumi/bean/widget/network_failure_state.dart';
-import 'package:kazumi/modules/search/search_history_module.dart';
 import 'package:kazumi/pages/bili/bili_home_page.dart';
 import 'package:kazumi/pages/bili/bili_login_page.dart';
 import 'package:kazumi/pages/bili/bili_search_page.dart';
@@ -16,6 +16,7 @@ import 'package:kazumi/pages/bili/bili_widgets/bili_formatters.dart';
 import 'package:kazumi/pages/bili/bili_widgets/bili_qr_code.dart';
 import 'package:kazumi/pages/bili/bili_widgets/bili_video_card.dart';
 import 'package:kazumi/pages/settings/settings_search_index.dart';
+import 'package:kazumi/repositories/bili_search_history_repository.dart';
 import 'package:kazumi/repositories/search_history_repository.dart';
 import 'package:kazumi/services/bili/bili_auth.dart';
 import 'package:kazumi/services/bili/bili_client.dart';
@@ -68,28 +69,21 @@ class _InMemoryBiliCredentialStore implements BiliCredentialStore {
   }
 }
 
-class _FakeSearchHistoryRepository implements ISearchHistoryRepository {
-  final List<SearchHistory> _items = <SearchHistory>[];
-  int _tick = 1000;
+class _FakeBiliSearchHistoryRepository implements BiliSearchHistoryRepository {
+  final List<String> _items = [];
 
   @override
-  List<SearchHistory> getAllHistories() {
-    final copy = List<SearchHistory>.from(_items);
-    copy.sort((a, b) => b.timestamp.compareTo(a.timestamp));
-    return copy;
+  List<String> getAllHistories() => List.of(_items);
+
+  @override
+  Future<void> saveHistory(String keyword) async {
+    _items.remove(keyword);
+    _items.insert(0, keyword);
   }
 
   @override
-  Future<bool> saveHistory(String keyword) async {
-    _items.add(SearchHistory(keyword, _tick++));
-    return true;
-  }
-
-  @override
-  Future<void> deleteHistory(SearchHistory history) async {
-    _items.removeWhere(
-      (h) => h.keyword == history.keyword && h.timestamp == history.timestamp,
-    );
+  Future<void> deleteHistory(String keyword) async {
+    _items.remove(keyword);
   }
 
   @override
@@ -97,20 +91,6 @@ class _FakeSearchHistoryRepository implements ISearchHistoryRepository {
     _items.clear();
   }
 
-  @override
-  Future<void> deleteDuplicates(String keyword) async {
-    _items.removeWhere((h) => h.keyword == keyword);
-  }
-
-  @override
-  bool isHistoryFull(int maxCount) => _items.length >= maxCount;
-
-  @override
-  Future<void> deleteOldest() async {
-    if (_items.isEmpty) return;
-    _items.sort((a, b) => a.timestamp.compareTo(b.timestamp));
-    _items.removeAt(0);
-  }
 }
 
 class _FakeBiliSearchService extends BiliSearchService {
@@ -424,6 +404,96 @@ void main() {
   });
 
   group('2. BiliHomePage widget tests', () {
+    for (final loggedIn in [false, true]) {
+      for (final topInset in [0.0, 44.0]) {
+        testWidgets(
+          'capsule home lays out session, shortcuts and feed at 360dp/1.3x '
+          '(loggedIn: $loggedIn, topInset: $topInset)',
+          (tester) async {
+            await tester.runAsync(() async {
+              await GStorage.putSetting(
+                SettingsKeys.featureCapsuleAppBar,
+                true,
+              );
+            });
+            tester.view.physicalSize = const Size(360, 800);
+            tester.view.devicePixelRatio = 1;
+            tester.view.padding = FakeViewPadding(top: topInset);
+            tester.view.viewPadding = FakeViewPadding(top: topInset);
+            tester.platformDispatcher.textScaleFactorTestValue = 1.3;
+            addTearDown(tester.view.reset);
+            addTearDown(
+              tester.platformDispatcher.clearTextScaleFactorTestValue,
+            );
+
+            final store = _InMemoryBiliCredentialStore();
+            if (loggedIn) {
+              store.credentials = const BiliCredentials(
+                sessdata: 'test-session',
+                biliJct: 'test-csrf',
+                dedeUserId: '123',
+              );
+              store.cachedUser = const BiliUserInfo(
+                mid: 123,
+                uname: 'TEPPER · 很长的测试账号名称 · 很长的测试账号名称',
+                face: '',
+                level: 6,
+                isLogin: true,
+                vipType: 2,
+                vipStatus: 1,
+                vipLabel: '年度大会员',
+              );
+            }
+            final auth = _FakeBiliAuthService(memoryStore: store);
+            addTearDown(auth.dispose);
+            await tester.pumpWidget(
+              MaterialApp(
+                home: BiliHomePage(
+                  authService: auth,
+                  searchService: _FakeBiliSearchService()
+                    ..onRecommend = (_) async => [_makeVideo(1)],
+                  liveService: _FakeBiliLiveService(),
+                  autoValidateSession: false,
+                  showLiveEntry: true,
+                ),
+              ),
+            );
+            await tester.pumpAndSettle();
+
+            final toolbar = tester.getRect(find.byType(SysAppBar));
+            final card = tester.getRect(
+              find.byKey(
+                ValueKey(
+                  loggedIn ? 'bili_home_account_bar' : 'bili_home_login_prompt',
+                ),
+              ),
+            );
+            final grid = tester.getRect(find.byType(BiliVideoCard));
+            expect(find.byType(CapsuleAppBar), findsOneWidget);
+            expect(toolbar.top, topInset > 0 ? topInset : 16);
+            expect(card.top, greaterThan(toolbar.bottom));
+            for (final label in ['历史', '稍后再看', '动态']) {
+              final shortcut = tester.getRect(
+                find.widgetWithText(TextButton, label),
+              );
+              expect(shortcut.top, greaterThanOrEqualTo(card.bottom));
+              for (final tab in ['推荐', '热门', '直播', 'B 站设置']) {
+                final section = tester.getRect(
+                  tab == 'B 站设置'
+                      ? find.byKey(const ValueKey('bili_home_settings_chip'))
+                      : find.widgetWithText(ChoiceChip, tab),
+                );
+                expect(section.top, greaterThanOrEqualTo(shortcut.bottom));
+                expect(section.bottom, lessThanOrEqualTo(grid.top));
+                expect(section.right, lessThanOrEqualTo(360));
+              }
+            }
+            await tester.pumpWidget(const SizedBox.shrink());
+          },
+        );
+      }
+    }
+
     testWidgets(
       'shows skeleton while loading, renders video cards using NetworkImgLayer, and shows guest login prompt',
       (tester) async {
@@ -676,6 +746,39 @@ void main() {
   });
 
   group('3. BiliSearchPage widget tests', () {
+    test('B 站历史独立读写、去重及清空，保留原共用历史', () async {
+      final bangumi = SearchHistoryRepository();
+      final bili = BiliSearchHistoryRepository();
+      await bangumi.clearAllHistories();
+      await bili.clearAllHistories();
+      addTearDown(bangumi.clearAllHistories);
+      addTearDown(bili.clearAllHistories);
+
+      await bangumi.saveHistory('旧共用历史');
+      expect(bili.getAllHistories(), isEmpty);
+
+      await bili.saveHistory('B站历史');
+      await bili.saveHistory('第二条');
+      await bili.saveHistory(' B站历史 ');
+      expect(GStorage.getStringListSettingByName('biliSearchHistory'), [
+        'B站历史',
+        '第二条',
+      ]);
+      expect(bangumi.getAllHistories().map((history) => history.keyword), [
+        '旧共用历史',
+      ]);
+
+      await bili.deleteHistory('第二条');
+      expect(bili.getAllHistories(), ['B站历史']);
+      await bili.clearAllHistories();
+      expect(bili.getAllHistories(), isEmpty);
+      expect(bangumi.getAllHistories().single.keyword, '旧共用历史');
+
+      await bili.saveHistory('仍在B站');
+      await bangumi.clearAllHistories();
+      expect(bili.getAllHistories(), ['仍在B站']);
+    });
+
     testWidgets(
       'submits keyword, saves & clicks history, switches all 4 tabs, and handles lazy rendering',
       (tester) async {
@@ -683,11 +786,13 @@ void main() {
         tester.view.devicePixelRatio = 1.0;
         addTearDown(tester.view.reset);
 
-        final historyRepo = _FakeSearchHistoryRepository();
+        final historyRepo = _FakeBiliSearchHistoryRepository();
         await historyRepo.saveHistory('旧历史关键词');
 
+        final videoQueries = <String>[];
         final searchService = _FakeBiliSearchService()
           ..onSearchVideos = (kw, page) async {
+            videoQueries.add(kw);
             return BiliSearchPage<BiliVideoSummary>(
               items: List<BiliVideoSummary>.generate(
                 40,
@@ -756,29 +861,32 @@ void main() {
             home: BiliSearchScreen(
               authService: authService,
               searchService: searchService,
-              historyRepository: historyRepo,
+              biliHistoryRepository: historyRepo,
             ),
           ),
         );
         await tester.pumpAndSettle();
 
-        // 历史记录已展示
+        final input = find.byKey(const ValueKey<String>('bili_search_input'));
+        expect(tester.widget<TextField>(input).focusNode!.hasFocus, isTrue);
+        expect(tester.testTextInput.isVisible, isTrue);
+        expect(videoQueries, isEmpty);
         expect(find.text('旧历史关键词'), findsOneWidget);
 
-        // 输入新关键词并提交
-        await tester.enterText(
-          find.byKey(const ValueKey<String>('bili_search_input')),
-          '孤独摇滚',
-        );
+        await tester.enterText(input, '孤独摇滚');
+        await tester.testTextInput.receiveAction(TextInputAction.search);
+        await tester.pumpAndSettle();
+        expect(videoQueries, ['孤独摇滚']);
+        expect(find.text('孤独摇滚-视频 #1'), findsOneWidget);
+
+        // 重复提交同一个词仍会搜索，历史里只保留一条。
         await tester.tap(
           find.byKey(const ValueKey<String>('bili_search_submit')),
         );
         await tester.pumpAndSettle();
 
-        expect(
-          historyRepo.getAllHistories().map((h) => h.keyword),
-          contains('孤独摇滚'),
-        );
+        expect(videoQueries, ['孤独摇滚', '孤独摇滚']);
+        expect(historyRepo.getAllHistories(), ['孤独摇滚', '旧历史关键词']);
         expect(find.text('孤独摇滚-视频 #1'), findsOneWidget);
 
         // 性能断言：40 条搜索结果首屏懒加载，不一次构建全部条目。
@@ -826,8 +934,10 @@ void main() {
       addTearDown(tester.view.reset);
 
       var failFirst = true;
+      final queries = <String>[];
       final searchService = _FakeBiliSearchService()
         ..onSearchVideos = (kw, page) async {
+          queries.add(kw);
           if (failFirst) {
             throw const BiliException(
               kind: BiliErrorKind.network,
@@ -850,13 +960,19 @@ void main() {
               memoryStore: _InMemoryBiliCredentialStore(),
             ),
             searchService: searchService,
-            historyRepository: _FakeSearchHistoryRepository(),
-            initialQuery: '空关键词测试',
+            biliHistoryRepository: _FakeBiliSearchHistoryRepository(),
+            initialQuery: ' 初始关键词 ',
           ),
         ),
       );
       await tester.pumpAndSettle();
 
+      final input = tester.widget<TextField>(
+        find.byKey(const ValueKey<String>('bili_search_input')),
+      );
+      expect(input.controller!.text, '初始关键词');
+      expect(input.focusNode!.hasFocus, isTrue);
+      expect(queries, ['初始关键词']);
       expect(find.byType(NetworkFailureView), findsOneWidget);
 
       failFirst = false;

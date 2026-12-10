@@ -10,6 +10,7 @@ import 'package:kazumi/bean/card/network_img_layer.dart';
 import 'package:kazumi/bean/widget/network_failure_state.dart';
 import 'package:kazumi/bean/widget/state_presentation.dart';
 import 'package:kazumi/pages/bili/bili_widgets/bili_formatters.dart';
+import 'package:kazumi/pages/bili/bili_widgets/bili_image_grid.dart';
 import 'package:kazumi/request/core/network_error_mapper.dart';
 import 'package:kazumi/services/bili/bili_client.dart';
 import 'package:kazumi/services/bili/bili_comment.dart';
@@ -149,8 +150,8 @@ class _BiliCommentListState extends State<BiliCommentList>
   bool _isLoadingMore = false;
   bool _hasLoadedOnce = false;
   bool _hasMore = false;
+  bool _autoLoadPaused = false;
   bool _commentsDisabled = false;
-  String? _paginationStopNotice;
   NetworkFailure? _error;
   NetworkFailure? _loadMoreError;
   CancelToken? _mainCancelToken;
@@ -209,8 +210,8 @@ class _BiliCommentListState extends State<BiliCommentList>
       _isLoadingMore = false;
       _hasLoadedOnce = false;
       _hasMore = false;
+      _autoLoadPaused = false;
       _commentsDisabled = false;
-      _paginationStopNotice = null;
       _error = null;
       _loadMoreError = null;
     });
@@ -220,7 +221,7 @@ class _BiliCommentListState extends State<BiliCommentList>
   }
 
   void _onScroll() {
-    if (!_scrollController.hasClients) return;
+    if (_autoLoadPaused || !_scrollController.hasClients) return;
     if (_scrollController.position.extentAfter <= 220) {
       unawaited(_fetchMain(refresh: false));
     }
@@ -238,7 +239,6 @@ class _BiliCommentListState extends State<BiliCommentList>
       _isLoading = false;
       _isLoadingMore = false;
       _hasMore = false;
-      _paginationStopNotice = null;
       _error = null;
       _loadMoreError = null;
     });
@@ -274,7 +274,7 @@ class _BiliCommentListState extends State<BiliCommentList>
         _error = null;
         _loadMoreError = null;
         _commentsDisabled = false;
-        _paginationStopNotice = null;
+        _autoLoadPaused = false;
       } else {
         _isLoadingMore = true;
         _loadMoreError = null;
@@ -299,7 +299,6 @@ class _BiliCommentListState extends State<BiliCommentList>
           _hasLoadedOnce = true;
           _error = null;
           _loadMoreError = null;
-          _paginationStopNotice = null;
           if (page.totalCount > 0) {
             _totalCount = page.totalCount;
           }
@@ -323,26 +322,20 @@ class _BiliCommentListState extends State<BiliCommentList>
         return;
       }
 
-      // 分页加载：若服务器返回全重复页但游标仍有推进，最多自动推进 N 页；
-      // 若游标卡死或连续 N 页均无新增评论，则停止分页并给出明确提示，防止死循环卡死。
+      // 同一游标可能返回不同评论，按 rpid 去重。
+      // 游标未变且整页重复，或连续多页无新增时暂停自动加载。
       final seen = _items.map((e) => e.rpid).toSet();
       final newlyAdded = <BiliCommentItem>[];
-      var consecutiveEmptyPages = 0;
       var latestTotalCount = _totalCount;
-      var latestNextCursor = cursorToFetch;
-      var latestNextOffset = offsetToFetch;
       var latestHasMore = _hasMore;
-      String? stopNotice;
 
-      while (true) {
-        final prevCursor = cursorToFetch;
-        final prevOffset = offsetToFetch;
+      for (var attempt = 0; attempt < _maxConsecutiveDuplicatePages; attempt++) {
         final page = await widget.commentService.fetchComments(
           oid: widget.oid,
           type: widget.type,
           mode: requestMode,
-          nextCursor: prevCursor,
-          nextOffset: prevOffset,
+          nextCursor: cursorToFetch,
+          nextOffset: offsetToFetch,
           cancelToken: token,
         );
         if (!mounted || token.isCancelled || _mode != requestMode) return;
@@ -350,46 +343,19 @@ class _BiliCommentListState extends State<BiliCommentList>
         if (page.totalCount > 0) {
           latestTotalCount = page.totalCount;
         }
-        latestNextCursor = page.nextCursor;
-        latestNextOffset = page.nextOffset;
+        final cursorUnchanged =
+            page.nextCursor == cursorToFetch && page.nextOffset == offsetToFetch;
+        cursorToFetch = page.nextCursor;
+        offsetToFetch = page.nextOffset;
         latestHasMore = page.hasMore;
 
-        var addedThisPage = 0;
         for (final item in page.replies) {
           if (seen.add(item.rpid)) {
             newlyAdded.add(item);
-            addedThisPage++;
           }
         }
 
-        final cursorStuck =
-            page.nextOffset == prevOffset && page.nextCursor == prevCursor;
-        if (addedThisPage > 0) {
-          if (cursorStuck && latestHasMore) {
-            latestHasMore = false;
-            stopNotice = '评论游标未更新，已停止继续加载';
-          }
-          break;
-        }
-
-        if (!page.hasMore) {
-          latestHasMore = false;
-          break;
-        }
-        if (cursorStuck) {
-          latestHasMore = false;
-          stopNotice = '评论游标未更新，已停止继续加载';
-          break;
-        }
-
-        consecutiveEmptyPages++;
-        if (consecutiveEmptyPages >= _maxConsecutiveDuplicatePages) {
-          latestHasMore = false;
-          stopNotice = '连续多页无新评论，已停止继续加载';
-          break;
-        }
-        cursorToFetch = page.nextCursor;
-        offsetToFetch = page.nextOffset;
+        if (newlyAdded.isNotEmpty || !latestHasMore || cursorUnchanged) break;
       }
 
       if (!mounted || token.isCancelled || _mode != requestMode) return;
@@ -400,13 +366,11 @@ class _BiliCommentListState extends State<BiliCommentList>
         _error = null;
         _loadMoreError = null;
         _totalCount = latestTotalCount;
-        _nextCursor = latestNextCursor;
-        _nextOffset = latestNextOffset;
+        _nextCursor = cursorToFetch;
+        _nextOffset = offsetToFetch;
         _hasMore = latestHasMore;
-        _paginationStopNotice = stopNotice;
-        if (newlyAdded.isNotEmpty) {
-          _items.addAll(newlyAdded);
-        }
+        _autoLoadPaused = latestHasMore && newlyAdded.isEmpty;
+        _items.addAll(newlyAdded);
       });
     } catch (e) {
       if (!mounted || token.isCancelled || _mode != requestMode) return;
@@ -430,6 +394,8 @@ class _BiliCommentListState extends State<BiliCommentList>
           _error = failure;
         } else {
           _isLoadingMore = false;
+          _nextCursor = cursorToFetch;
+          _nextOffset = offsetToFetch;
           _loadMoreError = failure;
         }
       });
@@ -577,7 +543,7 @@ class _BiliCommentListState extends State<BiliCommentList>
       );
     }
 
-    if (_hasLoadedOnce && _items.isEmpty) {
+    if (_hasLoadedOnce && _items.isEmpty && !_hasMore) {
       return NetworkEmptyState(
         key: const ValueKey<String>('bili_comment_empty'),
         icon: Icons.chat_bubble_outline_rounded,
@@ -733,13 +699,20 @@ class _BiliCommentListState extends State<BiliCommentList>
     if (_hasMore) {
       return Padding(
         padding: const EdgeInsets.symmetric(vertical: 8),
-        child: Center(
-          child: OutlinedButton.icon(
-            key: const ValueKey<String>('bili_comment_load_more'),
-            onPressed: () => _fetchMain(refresh: false),
-            icon: const Icon(Icons.expand_more_rounded, size: 18),
-            label: const Text('加载更多评论'),
-          ),
+        child: Column(
+          children: [
+            if (_autoLoadPaused)
+              const Text(
+                '暂未加载到新评论',
+                key: ValueKey<String>('bili_comment_pagination_notice'),
+              ),
+            OutlinedButton.icon(
+              key: const ValueKey<String>('bili_comment_load_more'),
+              onPressed: () => _fetchMain(refresh: false),
+              icon: const Icon(Icons.expand_more_rounded, size: 18),
+              label: Text(_autoLoadPaused ? '继续加载评论' : '加载更多评论'),
+            ),
+          ],
         ),
       );
     }
@@ -748,10 +721,7 @@ class _BiliCommentListState extends State<BiliCommentList>
       padding: const EdgeInsets.symmetric(vertical: 12),
       child: Center(
         child: Text(
-          _paginationStopNotice ?? '没有更多评论了',
-          key: _paginationStopNotice != null
-              ? const ValueKey<String>('bili_comment_pagination_notice')
-              : null,
+          '没有更多评论了',
           style: Theme.of(context).textTheme.bodySmall?.copyWith(
             color: Theme.of(context).colorScheme.onSurfaceVariant,
           ),
@@ -891,7 +861,7 @@ class _BiliCommentCard extends StatelessWidget {
                       ],
                     ),
                     const SizedBox(height: 4),
-                    BiliCommentRichText(message: comment.message),
+                    _CommentContent(comment),
                     const SizedBox(height: 6),
                     Row(
                       children: [
@@ -1074,8 +1044,8 @@ class _BiliCommentCard extends StatelessWidget {
                               ),
                             ),
                             const SizedBox(height: 2),
-                            BiliCommentRichText(
-                              message: reply.message,
+                            _CommentContent(
+                              reply,
                               style: theme.textTheme.bodySmall,
                             ),
                             const SizedBox(height: 2),
@@ -1153,15 +1123,47 @@ class _BiliCommentCard extends StatelessWidget {
   }
 }
 
-/// 评论内容安全富文本渲染：高亮 `@提及`，将 `[表情]` 渲染为轻标签，避免特殊字符崩溃。
+class _CommentContent extends StatelessWidget {
+  const _CommentContent(this.comment, {this.style});
+
+  final BiliCommentItem comment;
+  final TextStyle? style;
+
+  @override
+  Widget build(BuildContext context) {
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        if (comment.message.isNotEmpty)
+          BiliCommentRichText(
+            message: comment.message,
+            emoteUrls: comment.emoteUrls,
+            style: style,
+          ),
+        if (comment.imageUrls.isNotEmpty)
+          Padding(
+            padding: EdgeInsets.only(top: comment.message.isEmpty ? 0 : 6),
+            child: ConstrainedBox(
+              constraints: const BoxConstraints(maxWidth: 260),
+              child: BiliImageGrid(images: comment.imageUrls),
+            ),
+          ),
+      ],
+    );
+  }
+}
+
+/// 评论富文本：高亮提及，表情缺少图片或加载失败时保留原文字。
 class BiliCommentRichText extends StatelessWidget {
   const BiliCommentRichText({
     super.key,
     required this.message,
+    this.emoteUrls = const {},
     this.style,
   });
 
   final String message;
+  final Map<String, String> emoteUrls;
   final TextStyle? style;
 
   @override
@@ -1190,15 +1192,35 @@ class BiliCommentRichText extends StatelessWidget {
                   fontWeight: FontWeight.w600,
                 ),
               ),
-              BiliCommentTokenKind.emote => TextSpan(
-                text: token.text,
-                style: baseStyle?.copyWith(
+              BiliCommentTokenKind.emote => _emoteSpan(
+                token.text,
+                baseStyle?.copyWith(
                   color: colors.tertiary,
                   fontWeight: FontWeight.w500,
                 ),
               ),
             },
         ],
+      ),
+    );
+  }
+
+  InlineSpan _emoteSpan(String label, TextStyle? style) {
+    final url = emoteUrls[label];
+    if (url == null) return TextSpan(text: label, style: style);
+
+    final fallback = Text(label, style: style);
+    final size = (style?.fontSize ?? 14) * 1.4;
+    return WidgetSpan(
+      alignment: PlaceholderAlignment.middle,
+      child: Image.network(
+        url,
+        width: size,
+        height: size,
+        semanticLabel: label,
+        frameBuilder: (context, child, frame, _) =>
+            frame == null ? fallback : child,
+        errorBuilder: (context, error, stackTrace) => fallback,
       ),
     );
   }

@@ -57,6 +57,20 @@ bool shouldBypassJellyfinProxy(Uri uri) =>
     isPrivateOrLoopbackHost(uri.host) ||
     ServiceHostRegistry.instance.isManagedNonPublicHost(uri.host);
 
+bool isTailscaleHost(String host) {
+  final cleaned = host.toLowerCase().replaceFirst(RegExp(r'\.+$'), '');
+  if (cleaned.endsWith('.ts.net')) return true;
+
+  final address = InternetAddress.tryParse(cleaned);
+  if (address == null || address.type != InternetAddressType.IPv4) return false;
+  final bytes = address.rawAddress;
+  return _isTailscaleIPv4(bytes[0], bytes[1]);
+}
+
+// Tailscale 使用的 IPv4 地址范围为 100.64.0.0/10。
+bool _isTailscaleIPv4(int first, int second) =>
+    first == 100 && second >= 64 && second <= 127;
+
 bool _isPrivateOrLoopbackIPv4(Uint8List bytes) {
   if (bytes.length != 4) {
     return false;
@@ -79,8 +93,7 @@ bool _isPrivateOrLoopbackIPv4(Uint8List bytes) {
   if (b0 == 192 && b1 == 168) {
     return true;
   }
-  // 100.64.0.0/10 (RFC 6598 CGNAT / Tailscale: 100.64.0.0 - 100.127.255.255)
-  if (b0 == 100 && b1 >= 64 && b1 <= 127) {
+  if (_isTailscaleIPv4(b0, b1)) {
     return true;
   }
   // 169.254.0.0/16 (link-local)

@@ -1098,10 +1098,10 @@ void main() {
   });
 
   // ==========================================================================
-  // Item 5: 主评论重复页自动推进游标或停止并给出提示
+  // Item 5: 主评论重复页自动推进游标或暂停自动加载
   // ==========================================================================
   group('Item 5: BiliCommentList 重复页防卡死与自动推进', () {
-    testWidgets('连续 N=2 页游标推进但均无新增评论时自动停止分页并展示提示', (tester) async {
+    testWidgets('连续两页无新增时暂停自动加载并保留继续加载入口', (tester) async {
       final client = BiliClient();
       final service = _FakeCommentService(client)
         ..onFetchComments = ({
@@ -1150,14 +1150,16 @@ void main() {
       await tester.tap(loadMoreBtn);
       await tester.pumpAndSettle();
 
-      // 连续 2 页无新增后自动停止分页：隐藏「加载更多评论」，显示提示文案
-      expect(find.byKey(const ValueKey<String>('bili_comment_load_more')), findsNothing);
+      expect(loadMoreBtn, findsOneWidget);
+      expect(find.text('继续加载评论'), findsOneWidget);
       expect(
         find.byKey(const ValueKey<String>('bili_comment_pagination_notice')),
         findsOneWidget,
       );
-      expect(find.text('连续多页无新评论，已停止继续加载'), findsOneWidget);
+      expect(find.text('暂未加载到新评论'), findsOneWidget);
       // 1 次首屏 + 2 次连续空页探测即止
+      await tester.drag(find.byType(ListView), const Offset(0, -200));
+      await tester.pumpAndSettle();
       expect(service.fetchCalls, 3);
     });
 
@@ -1222,7 +1224,7 @@ void main() {
       expect(service.fetchCalls, 3);
     });
 
-    testWidgets('游标卡死返回重复页时立即停止并提示', (tester) async {
+    testWidgets('同一游标返回重复页时暂停自动加载并允许继续', (tester) async {
       final client = BiliClient();
       final service = _FakeCommentService(client)
         ..onFetchComments = ({
@@ -1254,8 +1256,8 @@ void main() {
       await tester.tap(find.byKey(const ValueKey<String>('bili_comment_load_more')));
       await tester.pumpAndSettle();
 
-      expect(find.byKey(const ValueKey<String>('bili_comment_load_more')), findsNothing);
-      expect(find.text('评论游标未更新，已停止继续加载'), findsOneWidget);
+      expect(find.text('继续加载评论'), findsOneWidget);
+      expect(find.text('暂未加载到新评论'), findsOneWidget);
       expect(service.fetchCalls, 2);
     });
   });

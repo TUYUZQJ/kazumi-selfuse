@@ -2,7 +2,9 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:hive_ce/hive.dart';
 import 'package:kazumi/modules/jellyfin/jellyfin_models.dart';
@@ -494,6 +496,212 @@ void main() {
       expect(service.lastProbeResults[baseUrl]?.isReachable, isTrue);
       expect(service.lastProbeResults[baseUrl]?.latency, isNotNull);
     });
+  });
+
+  group('媒体库打开 Tailscale', () {
+    const intentUrl = 'intent://#Intent;package=com.tailscale.ipn;end';
+    const machinesUrl = 'https://login.tailscale.com/admin/machines';
+    const tooltip = '打开 Tailscale';
+    const tailnetTooltip = '打开 Tailscale（当前服务器需要 Tailscale）';
+    const lanMessage = '当前使用的是局域网地址，可能不需要 Tailscale';
+    const failureMessage = '未检测到 Tailscale，请先安装或在系统里打开';
+
+    List<String> mockLaunchers(
+      WidgetTester tester, {
+      required TargetPlatform platform,
+      required bool Function(String url) launchUrl,
+      bool opensNativeApp = false,
+    }) {
+      debugDefaultTargetPlatformOverride = platform;
+      addTearDown(() => debugDefaultTargetPlatformOverride = null);
+      final calls = <String>[];
+      final messenger = tester.binding.defaultBinaryMessenger;
+      messenger.setMockMethodCallHandler(
+        const MethodChannel('plugins.flutter.io/url_launcher'),
+        (call) async {
+          expect(call.method, 'launch');
+          expect(call.arguments['useWebView'], isFalse);
+          expect(call.arguments['useSafariVC'], isFalse);
+          expect(call.arguments['universalLinksOnly'], isFalse);
+          final url = call.arguments['url'] as String;
+          calls.add(url);
+          return launchUrl(url);
+        },
+      );
+      messenger.setMockMethodCallHandler(
+        const MethodChannel('com.predidit.kazumi/intent'),
+        (call) async {
+          expect(call.method, 'openTailscale');
+          calls.add(call.method);
+          return opensNativeApp;
+        },
+      );
+      return calls;
+    }
+
+    Future<_FakeJellyfinService> pumpLibrary(
+      WidgetTester tester, {
+      List<String> serverUrls = const [],
+    }) async {
+      if (serverUrls.isNotEmpty) {
+        await tester.runAsync(
+          () => seedConfiguredJellyfin(serverUrls: serverUrls),
+        );
+      }
+      final service = _FakeJellyfinService(
+        fetchCompleterFactory: ({required probeServer}) async => const [],
+      );
+      final reporter = JellyfinPlaybackReporter(service);
+      final history = LocalHistoryController(LocalHistoryRepository());
+      final tabState = MediaLibraryTabState();
+      addTearDown(() {
+        reporter.dispose();
+        service.dispose();
+        history.dispose();
+        tabState.dispose();
+      });
+      await tester.pumpWidget(
+        MaterialApp(
+          home: MediaLibraryPage(
+            jellyfinService: service,
+            playbackReporter: reporter,
+            localHistoryController: history,
+            localPickerService: const LocalMediaPickerService(),
+            tabState: tabState,
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      return service;
+    }
+
+    testWidgets('只在 Jellyfin 分段显示，位于刷新和设置之间且仍可刷新', (tester) async {
+      final service = await pumpLibrary(
+        tester,
+        serverUrls: const ['http://192.168.1.10:8096'],
+      );
+      final refresh = find.byTooltip('刷新媒体库');
+      final tailscale = find.byTooltip(tooltip);
+      final settings = find.byWidgetPredicate(
+        (widget) => widget is IconButton && widget.tooltip == 'Jellyfin 设置',
+      );
+      expect(tailscale, findsOneWidget);
+      expect(
+        tester.getCenter(refresh).dx,
+        lessThan(tester.getCenter(tailscale).dx),
+      );
+      expect(
+        tester.getCenter(tailscale).dx,
+        lessThan(tester.getCenter(settings).dx),
+      );
+      expect(tester.widget<IconButton>(settings).onPressed, isNotNull);
+      expect(service.fetchCount, 1);
+      await tester.tap(refresh);
+      await tester.pumpAndSettle();
+      expect(service.probeServerCalls, [true, true]);
+
+      for (final tab in ['本地文件', '本地漫画']) {
+        await tester.tap(find.text(tab));
+        await tester.pumpAndSettle();
+        expect(tailscale, findsNothing);
+        expect(settings, findsNothing);
+        expect(refresh, findsNothing);
+      }
+      await _drainWidgetTreeAndHive(tester);
+    });
+
+    testWidgets('Android 先提交 intent URL，纯局域网仍可打开并提示', (tester) async {
+      final calls = mockLaunchers(
+        tester,
+        platform: TargetPlatform.android,
+        launchUrl: (_) => true,
+      );
+      final service = await pumpLibrary(
+        tester,
+        serverUrls: const ['http://192.168.1.10:8096', 'http://nas.local'],
+      );
+      await tester.tap(find.byTooltip(tooltip));
+      await tester.pumpAndSettle();
+      expect(calls, [intentUrl]);
+      expect(find.text(lanMessage), findsOneWidget);
+      expect(service.fetchCount, 1);
+      await _drainWidgetTreeAndHive(tester);
+    });
+
+    testWidgets('Android 插件拒绝 intent 时，原生包启动成功即停止降级', (tester) async {
+      final calls = mockLaunchers(
+        tester,
+        platform: TargetPlatform.android,
+        launchUrl: (_) => throw PlatformException(code: 'ACTIVITY_NOT_FOUND'),
+        opensNativeApp: true,
+      );
+      await pumpLibrary(tester, serverUrls: const ['http://100.64.1.2:8096']);
+      await tester.tap(find.byTooltip(tailnetTooltip));
+      await tester.pumpAndSettle();
+      expect(calls, [intentUrl, 'openTailscale']);
+      expect(find.byType(SnackBar), findsNothing);
+      await _drainWidgetTreeAndHive(tester);
+    });
+
+    testWidgets('任一 Jellyfin 候选是 ts.net 时提示，App 无法启动则打开管理页', (tester) async {
+      final calls = mockLaunchers(
+        tester,
+        platform: TargetPlatform.android,
+        launchUrl: (url) => url == machinesUrl,
+      );
+      await pumpLibrary(
+        tester,
+        serverUrls: const [
+          'http://192.168.1.10:8096',
+          'https://nas.demo.ts.net',
+        ],
+      );
+      await tester.tap(find.byTooltip(tailnetTooltip));
+      await tester.pumpAndSettle();
+      expect(calls, [intentUrl, 'openTailscale', machinesUrl]);
+      expect(find.byType(SnackBar), findsNothing);
+      await _drainWidgetTreeAndHive(tester);
+    });
+
+    testWidgets('Android App 和管理页都打不开时显示 SnackBar', (tester) async {
+      final calls = mockLaunchers(
+        tester,
+        platform: TargetPlatform.android,
+        launchUrl: (_) => throw PlatformException(code: 'ACTIVITY_NOT_FOUND'),
+      );
+      await pumpLibrary(tester);
+      await tester.tap(find.byTooltip(tooltip));
+      await tester.pumpAndSettle();
+      expect(calls, [intentUrl, 'openTailscale', machinesUrl]);
+      expect(find.byType(SnackBar), findsOneWidget);
+      expect(find.text(failureMessage), findsOneWidget);
+      expect(find.text(lanMessage), findsNothing);
+      expect(tester.takeException(), isNull);
+      await _drainWidgetTreeAndHive(tester);
+    });
+
+    for (final desktop in [
+      TargetPlatform.windows,
+      TargetPlatform.macOS,
+      TargetPlatform.linux,
+    ]) {
+      testWidgets('$desktop 点击直接打开管理页', (tester) async {
+        final calls = mockLaunchers(
+          tester,
+          platform: desktop,
+          launchUrl: (_) => true,
+        );
+        await pumpLibrary(
+          tester,
+          serverUrls: const ['https://nas.ts.net.example.com'],
+        );
+        await tester.tap(find.byTooltip(tooltip));
+        await tester.pumpAndSettle();
+        expect(calls, [machinesUrl]);
+        expect(find.byType(SnackBar), findsNothing);
+        await _drainWidgetTreeAndHive(tester);
+      });
+    }
   });
 
   group('MediaLibraryPage 懒加载与冷启动首屏渲染', () {
