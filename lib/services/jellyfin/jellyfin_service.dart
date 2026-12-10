@@ -11,6 +11,7 @@ import 'package:kazumi/request/config/api_endpoints.dart';
 import 'package:kazumi/services/jellyfin/jellyfin_exception.dart';
 import 'package:kazumi/services/jellyfin/jellyfin_network_utils.dart';
 import 'package:kazumi/services/jellyfin/jellyfin_probe.dart';
+import 'package:kazumi/services/jellyfin/jellyfin_resume_aggregator.dart';
 import 'package:kazumi/services/logging/logger.dart';
 import 'package:kazumi/services/network/network_connectivity_monitor.dart';
 import 'package:kazumi/services/network/service_host.dart';
@@ -962,7 +963,8 @@ class JellyfinService extends ChangeNotifier {
   }
 
   /// 拉取服务端「继续观看」列表（`GET /Users/{userId}/Items/Resume`），
-  /// 严格保持服务端按最近播放倒序返回的多剧集/电影条目顺序，不在客户端按剧集强行折叠。
+  /// 在数据层按剧集（`SeriesId`）聚合，使每部剧仅保留最近观看的一集；
+  /// 电影或无 `SeriesId` 的独立条目各自保留，结果按最近观看时间倒序返回。
   Future<List<JellyfinMediaItem>> fetchResumeItems({
     int limit = 20,
     bool probeServer = false,
@@ -974,13 +976,15 @@ class JellyfinService extends ChangeNotifier {
     return _withAutoReauth((config) async {
       final baseUrl = _requireBaseUrl(config);
       final headers = buildAuthHeaders(token: config.accessToken);
+      // 适当放大服务端单次拉取窗口，避免同一部剧的多集旧断点把其他在看剧集挤出前 limit 条。
+      final requestLimit = limit > 0 ? max(limit * 3, 60) : limit;
 
       return _withDio(baseUrl, (dio) async {
         final payload = await _requestJsonMap(
           () => dio.get<dynamic>(
             '/Users/${config.userId}/Items/Resume',
             queryParameters: <String, dynamic>{
-              'Limit': limit,
+              'Limit': requestLimit,
               'Recursive': true,
               'MediaTypes': 'Video',
               'Fields': _resumeItemFields,
@@ -992,10 +996,15 @@ class JellyfinService extends ChangeNotifier {
           ),
           endpoint: '/Users/{userId}/Items/Resume',
         );
-        return _parseItemsList(
+        final rawItems = _parseItemsList(
           payload['Items'] ?? payload['items'],
           JellyfinMediaItem.fromJson,
         );
+        final aggregated = aggregateJellyfinResumeItems(rawItems);
+        if (limit > 0 && aggregated.length > limit) {
+          return List<JellyfinMediaItem>.unmodifiable(aggregated.take(limit));
+        }
+        return aggregated;
       });
     }, allowFailover: !probeServer);
   }
@@ -1065,6 +1074,36 @@ class JellyfinService extends ChangeNotifier {
       );
     }
     return null;
+  }
+
+  /// 为「继续观看」卡片构建封面地址：
+  /// 剧集分集优先使用所属剧集（Series）的 Primary 海报，而非单集缩略图；
+  /// 若剧集无 Primary 海报标签或条目为电影/独立单集，则回退条目自身 Primary 封面。
+  String? buildResumeCardImageUrl(
+    JellyfinMediaItem item, {
+    int? maxHeight = 450,
+    int? maxWidth,
+    JellyfinConfig? config,
+    String? baseUrl,
+  }) {
+    final seriesId = item.seriesId?.trim() ?? '';
+    if (seriesId.isNotEmpty && item.hasSeriesPrimaryImage) {
+      return buildItemPrimaryImageUrlById(
+        seriesId,
+        item.seriesPrimaryImageTag,
+        maxHeight: maxHeight,
+        maxWidth: maxWidth,
+        config: config,
+        baseUrl: baseUrl,
+      );
+    }
+    return buildPrimaryImageUrl(
+      item,
+      maxHeight: maxHeight,
+      maxWidth: maxWidth,
+      config: config,
+      baseUrl: baseUrl,
+    );
   }
 
   String? buildItemPrimaryImageUrlById(

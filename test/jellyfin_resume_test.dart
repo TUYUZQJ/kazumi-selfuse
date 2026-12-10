@@ -9,6 +9,8 @@ import 'package:kazumi/modules/bangumi/bangumi_item.dart';
 import 'package:kazumi/modules/jellyfin/jellyfin_models.dart';
 import 'package:kazumi/modules/roads/road_module.dart';
 import 'package:kazumi/pages/history/history_controller.dart';
+import 'package:kazumi/pages/jellyfin/jellyfin_continue_watching_section.dart';
+import 'package:kazumi/pages/jellyfin/jellyfin_poster_image.dart';
 import 'package:kazumi/pages/jellyfin/jellyfin_series_page.dart';
 import 'package:kazumi/pages/library/library_jellyfin_view.dart';
 import 'package:kazumi/pages/library/library_tab_state.dart';
@@ -20,6 +22,7 @@ import 'package:kazumi/repositories/history_repository.dart';
 import 'package:kazumi/services/download/download_manager.dart';
 import 'package:kazumi/services/jellyfin/jellyfin_exception.dart';
 import 'package:kazumi/services/jellyfin/jellyfin_playback_reporter.dart';
+import 'package:kazumi/services/jellyfin/jellyfin_resume_aggregator.dart';
 import 'package:kazumi/services/jellyfin/jellyfin_service.dart';
 import 'package:kazumi/services/storage/storage.dart';
 import 'package:path/path.dart' as p;
@@ -490,7 +493,7 @@ void main() {
       ]);
     });
 
-    test('fetchResumeItems 请求 /Users/{userId}/Items/Resume 并保留多剧集顺序与 UserData.LastPlayedDate', () async {
+    test('fetchResumeItems 请求 /Users/{userId}/Items/Resume 并按剧集聚合保留最近观看集与多剧集顺序', () async {
       _RecordedHttpRequest? resumeReq;
       final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
       server.listen((request) async {
@@ -578,11 +581,10 @@ void main() {
       expect(resumeReq!.queryParameters['MediaTypes'], 'Video');
       expect(resumeReq!.queryParameters['Recursive'], 'true');
 
-      // 完整保留服务端返回顺序与多剧集场景（不丢失剧集 B，且剧集 A 最新集排第一）
+      // 同剧集 ep-A-5 与 ep-A-3 聚合为最近观看的 ep-A-5，同时保留剧集 B 并按最近观看时间倒序
       expect(items.map((e) => e.id).toList(), <String>[
         'ep-A-5',
         'ep-B-1',
-        'ep-A-3',
       ]);
       expect(items.first.playbackPositionTicks, 120 * jellyfinTicksPerSecond);
       expect(
@@ -590,6 +592,396 @@ void main() {
         DateTime.utc(2026, 12, 8, 8, 0, 0),
       );
       expect(items.first.seriesPrimaryImageTag, 'series-tag-a');
+    });
+  });
+
+  group('继续观看按剧集聚合（aggregateJellyfinResumeItems）', () {
+    test('三条同剧不同集聚合为 1 条，且保留最近观看那一集的原始引用与断点', () {
+      final ep9 = JellyfinMediaItem(
+        id: 'ep-sbr-9',
+        name: '骇人恶兽 其一',
+        type: 'Episode',
+        seriesId: 'series-sbr',
+        seriesName: '飙马野郎',
+        seasonNumber: 1,
+        episodeNumber: 9,
+        primaryImageTag: 'ep-tag-9',
+        seriesPrimaryImageTag: 'series-tag-sbr',
+        runTimeTicks: 1500 * jellyfinTicksPerSecond,
+        playbackPositionTicks: 1320 * jellyfinTicksPerSecond,
+        lastPlayedDate: DateTime.utc(2026, 12, 8, 10, 0),
+      );
+      final ep11 = JellyfinMediaItem(
+        id: 'ep-sbr-11',
+        name: '骇人恶兽 其三',
+        type: 'Episode',
+        seriesId: 'series-sbr',
+        seriesName: '飙马野郎',
+        seasonNumber: 1,
+        episodeNumber: 11,
+        primaryImageTag: 'ep-tag-11',
+        seriesPrimaryImageTag: 'series-tag-sbr',
+        runTimeTicks: 1500 * jellyfinTicksPerSecond,
+        playbackPositionTicks: 1294 * jellyfinTicksPerSecond,
+        lastPlayedDate: DateTime.utc(2026, 12, 9, 21, 30),
+      );
+      final ep10 = JellyfinMediaItem(
+        id: 'ep-sbr-10',
+        name: '骇人恶兽 其二',
+        type: 'Episode',
+        seriesId: 'series-sbr',
+        seriesName: '飙马野郎',
+        seasonNumber: 1,
+        episodeNumber: 10,
+        primaryImageTag: 'ep-tag-10',
+        seriesPrimaryImageTag: 'series-tag-sbr',
+        runTimeTicks: 1500 * jellyfinTicksPerSecond,
+        playbackPositionTicks: 800 * jellyfinTicksPerSecond,
+        lastPlayedDate: DateTime.utc(2026, 12, 9, 12, 0),
+      );
+
+      final result = aggregateJellyfinResumeItems(<JellyfinMediaItem>[
+        ep9,
+        ep11,
+        ep10,
+      ]);
+
+      expect(result, hasLength(1));
+      expect(identical(result.first, ep11), isTrue);
+      expect(result.first.id, 'ep-sbr-11');
+      expect(result.first.playbackPositionTicks, 1294 * jellyfinTicksPerSecond);
+      expect(result.first.seriesId, 'series-sbr');
+      expect(result.first.seriesPrimaryImageTag, 'series-tag-sbr');
+    });
+
+    test('两部剧各两条聚合后为 2 条，并按最近观看时间倒序排列', () {
+      final items = <JellyfinMediaItem>[
+        JellyfinMediaItem(
+          id: 'ep-A-1',
+          name: '第 1 集',
+          type: 'Episode',
+          seriesId: 'series-A',
+          seriesName: '剧集 A',
+          seasonNumber: 1,
+          episodeNumber: 1,
+          playbackPositionTicks: 100 * jellyfinTicksPerSecond,
+          lastPlayedDate: DateTime.utc(2026, 12, 6, 8, 0),
+        ),
+        JellyfinMediaItem(
+          id: 'ep-B-2',
+          name: '第 2 集',
+          type: 'Episode',
+          seriesId: 'series-B',
+          seriesName: '剧集 B',
+          seasonNumber: 1,
+          episodeNumber: 2,
+          playbackPositionTicks: 240 * jellyfinTicksPerSecond,
+          lastPlayedDate: DateTime.utc(2026, 12, 9, 15, 0),
+        ),
+        JellyfinMediaItem(
+          id: 'ep-A-4',
+          name: '第 4 集',
+          type: 'Episode',
+          seriesId: 'series-A',
+          seriesName: '剧集 A',
+          seasonNumber: 1,
+          episodeNumber: 4,
+          playbackPositionTicks: 420 * jellyfinTicksPerSecond,
+          lastPlayedDate: DateTime.utc(2026, 12, 8, 20, 0),
+        ),
+        JellyfinMediaItem(
+          id: 'ep-B-1',
+          name: '第 1 集',
+          type: 'Episode',
+          seriesId: 'series-B',
+          seriesName: '剧集 B',
+          seasonNumber: 1,
+          episodeNumber: 1,
+          playbackPositionTicks: 600 * jellyfinTicksPerSecond,
+          lastPlayedDate: DateTime.utc(2026, 12, 7, 10, 0),
+        ),
+      ];
+
+      final result = aggregateJellyfinResumeItems(items);
+
+      expect(result, hasLength(2));
+      expect(result.map((e) => e.id).toList(), <String>['ep-B-2', 'ep-A-4']);
+    });
+
+    test('电影（无 SeriesId 或空串）多条各自独立，不被误合并', () {
+      final movie1 = JellyfinMediaItem(
+        id: 'movie-1',
+        name: '千与千寻',
+        type: 'Movie',
+        seriesId: null,
+        playbackPositionTicks: 1800 * jellyfinTicksPerSecond,
+        lastPlayedDate: DateTime.utc(2026, 12, 8, 20, 0),
+      );
+      final movie2 = JellyfinMediaItem(
+        id: 'movie-2',
+        name: '红猪',
+        type: 'Movie',
+        seriesId: '   ',
+        playbackPositionTicks: 900 * jellyfinTicksPerSecond,
+        lastPlayedDate: DateTime.utc(2026, 12, 9, 22, 0),
+      );
+      final movie3 = JellyfinMediaItem(
+        id: 'movie-3',
+        name: '幽灵公主',
+        type: 'Movie',
+        playbackPositionTicks: 1200 * jellyfinTicksPerSecond,
+        lastPlayedDate: DateTime.utc(2026, 12, 7, 18, 0),
+      );
+
+      final result = aggregateJellyfinResumeItems(<JellyfinMediaItem>[
+        movie1,
+        movie2,
+        movie3,
+      ]);
+
+      expect(result, hasLength(3));
+      expect(
+        result.map((e) => e.id).toList(),
+        <String>['movie-2', 'movie-1', 'movie-3'],
+      );
+    });
+
+    test('LastPlayedDate 缺失时退化为 PlaybackPositionTicks > 0 中排序最靠后的条目', () {
+      const ep1 = JellyfinMediaItem(
+        id: 'ep-1',
+        name: '第 1 集',
+        type: 'Episode',
+        seriesId: 'series-nodate',
+        seriesName: '无时间剧集',
+        playbackPositionTicks: 300 * jellyfinTicksPerSecond,
+      );
+      const ep2 = JellyfinMediaItem(
+        id: 'ep-2',
+        name: '第 2 集',
+        type: 'Episode',
+        seriesId: 'series-nodate',
+        seriesName: '无时间剧集',
+        playbackPositionTicks: 120 * jellyfinTicksPerSecond,
+      );
+      const ep3 = JellyfinMediaItem(
+        id: 'ep-3',
+        name: '第 3 集',
+        type: 'Episode',
+        seriesId: 'series-nodate',
+        seriesName: '无时间剧集',
+        playbackPositionTicks: 0,
+      );
+
+      final result = aggregateJellyfinResumeItems(const <JellyfinMediaItem>[
+        ep1,
+        ep2,
+        ep3,
+      ]);
+
+      expect(result, hasLength(1));
+      expect(result.first.id, 'ep-2');
+    });
+
+    test('同一集重复出现与长时间未看的老剧均正确处理', () {
+      final dupOld = JellyfinMediaItem(
+        id: 'ep-A-5',
+        name: '第 5 集',
+        type: 'Episode',
+        seriesId: 'series-A',
+        seriesName: '剧集 A',
+        playbackPositionTicks: 100 * jellyfinTicksPerSecond,
+        lastPlayedDate: DateTime.utc(2026, 12, 10, 9, 0),
+      );
+      final dupNew = JellyfinMediaItem(
+        id: 'ep-A-5',
+        name: '第 5 集',
+        type: 'Episode',
+        seriesId: 'series-A',
+        seriesName: '剧集 A',
+        playbackPositionTicks: 420 * jellyfinTicksPerSecond,
+        lastPlayedDate: DateTime.utc(2026, 12, 10, 9, 0),
+      );
+      final longAgoEp1 = JellyfinMediaItem(
+        id: 'ep-old-1',
+        name: '第 1 集',
+        type: 'Episode',
+        seriesId: 'series-old',
+        seriesName: '两年前的老剧',
+        playbackPositionTicks: 200 * jellyfinTicksPerSecond,
+        lastPlayedDate: DateTime.utc(2024, 1, 15, 20, 0),
+      );
+      final longAgoEp2 = JellyfinMediaItem(
+        id: 'ep-old-2',
+        name: '第 2 集',
+        type: 'Episode',
+        seriesId: 'series-old',
+        seriesName: '两年前的老剧',
+        playbackPositionTicks: 500 * jellyfinTicksPerSecond,
+        lastPlayedDate: DateTime.utc(2024, 1, 16, 20, 0),
+      );
+      final dupMovieA = JellyfinMediaItem(
+        id: 'movie-dup',
+        name: '重复电影',
+        type: 'Movie',
+        playbackPositionTicks: 300 * jellyfinTicksPerSecond,
+        lastPlayedDate: DateTime.utc(2026, 12, 9, 8, 0),
+      );
+      final dupMovieB = JellyfinMediaItem(
+        id: 'movie-dup',
+        name: '重复电影',
+        type: 'Movie',
+        playbackPositionTicks: 600 * jellyfinTicksPerSecond,
+        lastPlayedDate: DateTime.utc(2026, 12, 9, 9, 0),
+      );
+
+      final result = aggregateJellyfinResumeItems(<JellyfinMediaItem>[
+        longAgoEp1,
+        dupOld,
+        dupMovieA,
+        dupNew,
+        longAgoEp2,
+        dupMovieB,
+      ]);
+
+      expect(result, hasLength(3));
+      expect(
+        result.map((e) => e.id).toList(),
+        <String>['ep-A-5', 'movie-dup', 'ep-old-2'],
+      );
+      expect(result[0].playbackPositionTicks, 420 * jellyfinTicksPerSecond);
+      expect(result[1].playbackPositionTicks, 600 * jellyfinTicksPerSecond);
+      expect(result[2].lastPlayedDate, DateTime.utc(2024, 1, 16, 20, 0));
+    });
+
+    test('空列表与单条列表行为不变', () {
+      expect(
+        aggregateJellyfinResumeItems(const <JellyfinMediaItem>[]),
+        isEmpty,
+      );
+
+      const single = JellyfinMediaItem(
+        id: 'ep-only',
+        name: '唯一集',
+        type: 'Episode',
+        seriesId: 'series-only',
+        seriesName: '单剧集',
+        playbackPositionTicks: 60 * jellyfinTicksPerSecond,
+      );
+      final singleResult = aggregateJellyfinResumeItems(
+        const <JellyfinMediaItem>[single],
+      );
+      expect(singleResult, hasLength(1));
+      expect(identical(singleResult.first, single), isTrue);
+    });
+
+    test('buildResumeCardImageUrl 剧集分集优先使用剧集海报而非单集缩略图', () async {
+      await seedConfiguredJellyfin(baseUrl: 'http://192.168.1.10:8096');
+      final service = JellyfinService();
+      addTearDown(service.dispose);
+
+      const episode = JellyfinMediaItem(
+        id: 'ep-sbr-11',
+        name: '骇人恶兽 其三',
+        type: 'Episode',
+        seriesId: 'series-sbr',
+        seriesName: '飙马野郎',
+        primaryImageTag: 'ep-thumb-tag',
+        seriesPrimaryImageTag: 'series-poster-tag',
+      );
+      const movie = JellyfinMediaItem(
+        id: 'movie-1',
+        name: '千与千寻',
+        type: 'Movie',
+        primaryImageTag: 'movie-poster-tag',
+      );
+
+      final epCardUrl = service.buildResumeCardImageUrl(episode);
+      expect(epCardUrl, contains('/Items/series-sbr/Images/Primary'));
+      expect(epCardUrl, contains('tag=series-poster-tag'));
+      expect(epCardUrl, isNot(contains('/Items/ep-sbr-11/')));
+
+      final movieCardUrl = service.buildResumeCardImageUrl(movie);
+      expect(movieCardUrl, contains('/Items/movie-1/Images/Primary'));
+      expect(movieCardUrl, contains('tag=movie-poster-tag'));
+    });
+
+    test('buildJellyfinResumePlaybackArgs 点击聚合代表集时传递最近一集的 episode id 与断点', () async {
+      await seedConfiguredJellyfin(baseUrl: 'http://192.168.1.10:8096');
+
+      final ep9 = JellyfinMediaItem(
+        id: 'ep-sbr-9',
+        name: '骇人恶兽 其一',
+        type: 'Episode',
+        seriesId: 'series-sbr',
+        seriesName: '飙马野郎',
+        seasonNumber: 1,
+        episodeNumber: 9,
+        playbackPositionTicks: 1320 * jellyfinTicksPerSecond,
+        lastPlayedDate: DateTime.utc(2026, 12, 8, 10, 0),
+      );
+      final ep11 = JellyfinMediaItem(
+        id: 'ep-sbr-11',
+        name: '骇人恶兽 其三',
+        type: 'Episode',
+        seriesId: 'series-sbr',
+        seriesName: '飙马野郎',
+        seasonNumber: 1,
+        episodeNumber: 11,
+        seriesPrimaryImageTag: 'series-poster-tag',
+        runTimeTicks: 1500 * jellyfinTicksPerSecond,
+        playbackPositionTicks: 1294 * jellyfinTicksPerSecond,
+        lastPlayedDate: DateTime.utc(2026, 12, 9, 21, 30),
+      );
+
+      final aggregated = aggregateJellyfinResumeItems(<JellyfinMediaItem>[
+        ep9,
+        ep11,
+      ]);
+      expect(aggregated, hasLength(1));
+
+      // 场景 1：完整分集拉取成功，定位到最近一集并保留其断点（即便分集列表断点为 0 也回填）
+      final serviceWithEpisodes = _FakeJellyfinService(
+        groupsProvider: () => const <JellyfinLibraryGroup>[],
+        resumeProvider: () => aggregated,
+        episodesProvider: (_) => <JellyfinMediaItem>[
+          ep9,
+          ep11.copyWith(playbackPositionTicks: 0),
+        ],
+      );
+      addTearDown(serviceWithEpisodes.dispose);
+
+      final args = await buildJellyfinResumePlaybackArgs(
+        jellyfinService: serviceWithEpisodes,
+        item: aggregated.first,
+      );
+      expect(args.seriesTitle, '飙马野郎');
+      expect(args.seriesId, 'series-sbr');
+      expect(args.initialEpisodeIndex, 1);
+      expect(args.episodes[args.initialEpisodeIndex].itemId, 'ep-sbr-11');
+      expect(
+        args.episodes[args.initialEpisodeIndex].resumePositionTicks,
+        1294 * jellyfinTicksPerSecond,
+      );
+
+      // 场景 2：分集拉取为空时安全回退单集播放，仍携带真实 episode id 与断点
+      final serviceFallback = _FakeJellyfinService(
+        groupsProvider: () => const <JellyfinLibraryGroup>[],
+        resumeProvider: () => aggregated,
+        episodesProvider: (_) => const <JellyfinMediaItem>[],
+      );
+      addTearDown(serviceFallback.dispose);
+
+      final fallbackArgs = await buildJellyfinResumePlaybackArgs(
+        jellyfinService: serviceFallback,
+        item: aggregated.first,
+      );
+      expect(fallbackArgs.episodes, hasLength(1));
+      expect(fallbackArgs.initialEpisodeIndex, 0);
+      expect(fallbackArgs.episodes.first.itemId, 'ep-sbr-11');
+      expect(
+        fallbackArgs.episodes.first.resumePositionTicks,
+        1294 * jellyfinTicksPerSecond,
+      );
     });
   });
 
@@ -822,6 +1214,243 @@ void main() {
       expect(find.textContaining('看到 02:00'), findsOneWidget);
       expect(find.text('S01E01'), findsOneWidget);
       expect(find.textContaining('看到 10:00'), findsOneWidget);
+
+      await _drainWidgetTreeAndHive(tester);
+    });
+
+    testWidgets('JellyfinContinueWatchingSection 同剧多集仅显示 1 张剧集海报卡，计数更新且点击传出最近一集', (
+      WidgetTester tester,
+    ) async {
+      tester.view.physicalSize = const Size(900, 600);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.reset);
+
+      await tester.runAsync(
+        () => seedConfiguredJellyfin(baseUrl: 'http://192.168.1.10:8096'),
+      );
+
+      final service = _FakeJellyfinService(
+        groupsProvider: () => const <JellyfinLibraryGroup>[],
+        resumeProvider: () => const <JellyfinMediaItem>[],
+      );
+      addTearDown(service.dispose);
+
+      final ep9 = JellyfinMediaItem(
+        id: 'ep-sbr-9',
+        name: '骇人恶兽 其一',
+        type: 'Episode',
+        seriesId: 'series-sbr',
+        seriesName: '飙马野郎',
+        seasonNumber: 1,
+        episodeNumber: 9,
+        primaryImageTag: 'ep-thumb-9',
+        seriesPrimaryImageTag: 'series-poster-sbr',
+        runTimeTicks: 1500 * jellyfinTicksPerSecond,
+        playbackPositionTicks: 1320 * jellyfinTicksPerSecond,
+        lastPlayedDate: DateTime.utc(2026, 12, 8, 22, 0),
+      );
+      final ep11 = JellyfinMediaItem(
+        id: 'ep-sbr-11',
+        name: '骇人恶兽 其三',
+        type: 'Episode',
+        seriesId: 'series-sbr',
+        seriesName: '飙马野郎',
+        seasonNumber: 1,
+        episodeNumber: 11,
+        primaryImageTag: 'ep-thumb-11',
+        seriesPrimaryImageTag: 'series-poster-sbr',
+        runTimeTicks: 1500 * jellyfinTicksPerSecond,
+        playbackPositionTicks: (21 * 60 + 34) * jellyfinTicksPerSecond,
+        lastPlayedDate: DateTime.utc(2026, 12, 9, 21, 34),
+      );
+      final movie = JellyfinMediaItem(
+        id: 'movie-1',
+        name: '千与千寻',
+        type: 'Movie',
+        primaryImageTag: 'movie-poster-1',
+        runTimeTicks: 7500 * jellyfinTicksPerSecond,
+        playbackPositionTicks: 45 * 60 * jellyfinTicksPerSecond,
+        lastPlayedDate: DateTime.utc(2026, 12, 9, 10, 0),
+      );
+
+      JellyfinMediaItem? tapped;
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: JellyfinContinueWatchingSection(
+              items: <JellyfinMediaItem>[ep9, ep11, movie],
+              jellyfinService: service,
+              authHeaders: const <String, String>{},
+              horizontalInset: 12,
+              isCompact: true,
+              onTapItem: (item) => tapped = item,
+            ),
+          ),
+        ),
+      );
+      await tester.pump();
+
+      // 3 条原始条目（同剧 2 集 + 1 电影）聚合后显示「2 项」
+      expect(find.text('继续观看'), findsOneWidget);
+      expect(find.text('2 项'), findsOneWidget);
+      expect(find.text('飙马野郎'), findsOneWidget);
+      expect(find.text('S01E11 骇人恶兽 其三 · 看到 21:34'), findsOneWidget);
+      expect(find.textContaining('S01E09'), findsNothing);
+      expect(find.text('千与千寻'), findsOneWidget);
+
+      // 校验封面 URL 使用剧集海报（series-sbr）而非单集缩略图（ep-sbr-11）
+      final posters = tester
+          .widgetList<JellyfinPosterImage>(find.byType(JellyfinPosterImage))
+          .toList();
+      expect(posters, hasLength(2));
+      expect(posters.first.imageUrl, contains('/Items/series-sbr/Images/Primary'));
+      expect(posters.first.imageUrl, contains('tag=series-poster-sbr'));
+      expect(posters.last.imageUrl, contains('/Items/movie-1/Images/Primary'));
+
+      // 点击聚合后的剧集卡片，必须传出最近观看的那一集（ep-sbr-11）及其断点
+      await tester.tap(find.text('飙马野郎'));
+      await tester.pump();
+      expect(tapped, isNotNull);
+      expect(tapped!.id, 'ep-sbr-11');
+      expect(
+        tapped!.playbackPositionTicks,
+        (21 * 60 + 34) * jellyfinTicksPerSecond,
+      );
+
+      await _drainWidgetTreeAndHive(tester);
+      // 触发 CachedNetworkImage 内部 CacheStore 10s 清理定时器，避免 FakeAsync 残留计时器。
+      await tester.pump(const Duration(seconds: 11));
+    });
+
+    testWidgets('LibraryJellyfinView 聚合多集继续观看时不影响媒体库原有电影/剧集分组与计数', (
+      WidgetTester tester,
+    ) async {
+      tester.view.physicalSize = const Size(900, 900);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.reset);
+
+      await tester.runAsync(
+        () => seedConfiguredJellyfin(baseUrl: 'http://192.168.1.10:8096'),
+      );
+
+      final service = _FakeJellyfinService(
+        groupsProvider: () => const <JellyfinLibraryGroup>[
+          JellyfinLibraryGroup(
+            view: JellyfinLibraryView(
+              id: 'v-tv',
+              name: '追番剧集',
+              collectionType: 'tvshows',
+            ),
+            items: <JellyfinMediaItem>[
+              JellyfinMediaItem(id: 'series-sbr', name: '飙马野郎', type: 'Series'),
+              JellyfinMediaItem(id: 'series-b', name: '剧集 B', type: 'Series'),
+            ],
+          ),
+          JellyfinLibraryGroup(
+            view: JellyfinLibraryView(
+              id: 'v-mv',
+              name: '剧场电影',
+              collectionType: 'movies',
+            ),
+            items: <JellyfinMediaItem>[
+              JellyfinMediaItem(id: 'movie-1', name: '千与千寻', type: 'Movie'),
+            ],
+          ),
+        ],
+        // 故意传入同一剧集 3 集，验证继续观看栏仅展示 1 项且下面媒体库分组不受影响
+        resumeProvider: () => <JellyfinMediaItem>[
+          JellyfinMediaItem(
+            id: 'ep-sbr-9',
+            name: '骇人恶兽 其一',
+            type: 'Episode',
+            seriesId: 'series-sbr',
+            seriesName: '飙马野郎',
+            seasonNumber: 1,
+            episodeNumber: 9,
+            runTimeTicks: 1500 * jellyfinTicksPerSecond,
+            playbackPositionTicks: 1320 * jellyfinTicksPerSecond,
+            lastPlayedDate: DateTime.utc(2026, 12, 8, 10, 0),
+          ),
+          JellyfinMediaItem(
+            id: 'ep-sbr-11',
+            name: '骇人恶兽 其三',
+            type: 'Episode',
+            seriesId: 'series-sbr',
+            seriesName: '飙马野郎',
+            seasonNumber: 1,
+            episodeNumber: 11,
+            runTimeTicks: 1500 * jellyfinTicksPerSecond,
+            playbackPositionTicks: (21 * 60 + 34) * jellyfinTicksPerSecond,
+            lastPlayedDate: DateTime.utc(2026, 12, 9, 21, 34),
+          ),
+          JellyfinMediaItem(
+            id: 'ep-sbr-10',
+            name: '骇人恶兽 其二',
+            type: 'Episode',
+            seriesId: 'series-sbr',
+            seriesName: '飙马野郎',
+            seasonNumber: 1,
+            episodeNumber: 10,
+            runTimeTicks: 1500 * jellyfinTicksPerSecond,
+            playbackPositionTicks: 600 * jellyfinTicksPerSecond,
+            lastPlayedDate: DateTime.utc(2026, 12, 9, 10, 0),
+          ),
+        ],
+      );
+      final reporter = JellyfinPlaybackReporter(service);
+      final tabState = MediaLibraryTabState();
+      addTearDown(() {
+        service.dispose();
+        reporter.dispose();
+        tabState.dispose();
+      });
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: LibraryJellyfinView(
+              jellyfinService: service,
+              playbackReporter: reporter,
+              tabState: tabState,
+              isActive: true,
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      // 继续观看聚合为 1 项且指向 S01E11
+      final continueWatchingFinder = find.byType(
+        JellyfinContinueWatchingSection,
+      );
+      expect(continueWatchingFinder, findsOneWidget);
+      expect(
+        find.descendant(
+          of: continueWatchingFinder,
+          matching: find.text('1 项'),
+        ),
+        findsOneWidget,
+      );
+      expect(
+        find.descendant(
+          of: continueWatchingFinder,
+          matching: find.text('S01E11 骇人恶兽 其三 · 看到 21:34'),
+        ),
+        findsOneWidget,
+      );
+      expect(
+        find.descendant(
+          of: continueWatchingFinder,
+          matching: find.textContaining('S01E09'),
+        ),
+        findsNothing,
+      );
+
+      // 媒体库原有分组（追番剧集 / 剧场电影）均完整保留
+      expect(find.text('追番剧集'), findsOneWidget);
+      expect(find.text('剧场电影'), findsOneWidget);
+      expect(find.text('追番剧集 (2)'), findsOneWidget);
+      expect(find.text('剧场电影 (1)'), findsOneWidget);
 
       await _drainWidgetTreeAndHive(tester);
     });

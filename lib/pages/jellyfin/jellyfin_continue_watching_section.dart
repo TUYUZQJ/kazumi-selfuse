@@ -3,15 +3,15 @@ import 'package:flutter_modular/flutter_modular.dart';
 import 'package:kazumi/modules/jellyfin/jellyfin_models.dart';
 import 'package:kazumi/pages/jellyfin/jellyfin_poster_image.dart';
 import 'package:kazumi/pages/video/video_playback_args.dart';
+import 'package:kazumi/services/jellyfin/jellyfin_resume_aggregator.dart';
 import 'package:kazumi/services/jellyfin/jellyfin_service.dart';
 import 'package:kazumi/utils/format.dart';
 
-/// 点击「继续观看」中的分集或电影条目，直接进入播放器并从该条目断点续播。
+/// 根据「继续观看」选中的代表条目构造播放器参数，确保定位到具体分集及其断点位置。
 ///
 /// 对剧集分集，会尽力先拉取同剧集完整分集列表以支持播放器内切集与自动连播；
-/// 若拉取失败则安全回退为单集播放，保证点击立即可播。
-Future<void> openJellyfinResumeItem(
-  BuildContext context, {
+/// 若拉取失败或未命中，则安全回退为该单集播放，不丢失真实 episode id 与断点进度。
+Future<JellyfinVideoPlaybackArgs> buildJellyfinResumePlaybackArgs({
   required JellyfinService jellyfinService,
   required JellyfinMediaItem item,
 }) async {
@@ -40,15 +40,24 @@ Future<void> openJellyfinResumeItem(
         if (matchedIndex >= 0) {
           allPlayable = episodes
               .map((ep) {
+                // 若分集列表返回的断点为 0 而 Resume 条目已有断点，保留最新断点避免丢失。
+                final effectiveEp =
+                    ep.id == item.id &&
+                        ep.playbackPositionTicks <= 0 &&
+                        item.playbackPositionTicks > 0
+                    ? ep.copyWith(
+                        playbackPositionTicks: item.playbackPositionTicks,
+                      )
+                    : ep;
                 final coverUrl =
                     jellyfinService.buildPrimaryImageUrl(
-                      ep,
+                      effectiveEp,
                       maxWidth: 480,
                       maxHeight: null,
                     ) ??
                     seriesCoverUrl;
                 return JellyfinPlayableItem.fromMediaItem(
-                  ep,
+                  effectiveEp,
                   coverUrl: coverUrl,
                 );
               })
@@ -60,7 +69,6 @@ Future<void> openJellyfinResumeItem(
       }
     }
 
-    if (!context.mounted) return;
     final episodesArg =
         allPlayable ??
         <JellyfinPlayableItem>[
@@ -76,16 +84,12 @@ Future<void> openJellyfinResumeItem(
           ),
         ];
 
-    await context.pushNamed(
-      '/video/',
-      arguments: JellyfinVideoPlaybackArgs(
-        seriesTitle: seriesTitle,
-        seriesId: seriesId.isNotEmpty ? seriesId : null,
-        episodes: episodesArg,
-        initialEpisodeIndex: initialIndex,
-      ),
+    return JellyfinVideoPlaybackArgs(
+      seriesTitle: seriesTitle,
+      seriesId: seriesId.isNotEmpty ? seriesId : null,
+      episodes: episodesArg,
+      initialEpisodeIndex: initialIndex,
     );
-    return;
   }
 
   final coverUrl = jellyfinService.buildPrimaryImageUrl(
@@ -96,17 +100,28 @@ Future<void> openJellyfinResumeItem(
     item,
     coverUrl: coverUrl,
   );
-  await context.pushNamed(
-    '/video/',
-    arguments: JellyfinVideoPlaybackArgs(
-      seriesTitle: item.name,
-      episodes: <JellyfinPlayableItem>[playable],
-      initialEpisodeIndex: 0,
-    ),
+  return JellyfinVideoPlaybackArgs(
+    seriesTitle: item.name,
+    episodes: <JellyfinPlayableItem>[playable],
+    initialEpisodeIndex: 0,
   );
 }
 
-/// Jellyfin 媒体库顶部的「继续观看」横向卡片栏（以服务端 `/Items/Resume` 顺序为准）。
+/// 点击「继续观看」中的分集或电影条目，直接进入播放器并从该条目断点续播。
+Future<void> openJellyfinResumeItem(
+  BuildContext context, {
+  required JellyfinService jellyfinService,
+  required JellyfinMediaItem item,
+}) async {
+  final args = await buildJellyfinResumePlaybackArgs(
+    jellyfinService: jellyfinService,
+    item: item,
+  );
+  if (!context.mounted) return;
+  await context.pushNamed('/video/', arguments: args);
+}
+
+/// Jellyfin 媒体库顶部的「继续观看」横向卡片栏（按剧集聚合，每剧仅显示最近观看的一集）。
 class JellyfinContinueWatchingSection extends StatelessWidget {
   const JellyfinContinueWatchingSection({
     super.key,
@@ -131,7 +146,9 @@ class JellyfinContinueWatchingSection extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    if (items.isEmpty) {
+    // 兜底执行一次幂等聚合，确保旧磁盘缓存或外部直接传入未聚合列表时仍按剧集展示与计数。
+    final displayItems = aggregateJellyfinResumeItems(items);
+    if (displayItems.isEmpty) {
       return const SizedBox.shrink();
     }
 
@@ -183,7 +200,7 @@ class JellyfinContinueWatchingSection extends StatelessWidget {
                   borderRadius: BorderRadius.circular(10),
                 ),
                 child: Text(
-                  '${items.length} 项',
+                  '${displayItems.length} 项',
                   style: theme.textTheme.labelSmall?.copyWith(
                     color: colors.onSurfaceVariant,
                     fontWeight: FontWeight.w600,
@@ -199,11 +216,11 @@ class JellyfinContinueWatchingSection extends StatelessWidget {
           child: ListView.separated(
             scrollDirection: Axis.horizontal,
             padding: EdgeInsets.symmetric(horizontal: horizontalInset),
-            itemCount: items.length,
+            itemCount: displayItems.length,
             separatorBuilder: (_, _) => const SizedBox(width: 10),
             itemBuilder: (context, index) => _buildCard(
               context,
-              items[index],
+              displayItems[index],
               cardWidth: cardWidth,
               thumbHeight: thumbHeight,
             ),
@@ -221,10 +238,9 @@ class JellyfinContinueWatchingSection extends StatelessWidget {
   }) {
     final theme = Theme.of(context);
     final colors = theme.colorScheme;
-    final thumbUrl = jellyfinService.buildPrimaryImageUrl(
+    final coverUrl = jellyfinService.buildResumeCardImageUrl(
       item,
-      maxWidth: 480,
-      maxHeight: null,
+      maxHeight: 450,
       config: config,
       baseUrl: baseUrl,
     );
@@ -265,7 +281,7 @@ class JellyfinContinueWatchingSection extends StatelessWidget {
                   fit: StackFit.expand,
                   children: [
                     JellyfinPosterImage(
-                      imageUrl: thumbUrl,
+                      imageUrl: coverUrl,
                       headers: authHeaders,
                       fallbackTitle: primaryTitle,
                       fallbackIcon: isEpisode
@@ -273,7 +289,6 @@ class JellyfinContinueWatchingSection extends StatelessWidget {
                           : Icons.movie_rounded,
                       compactFallback: true,
                       cacheWidth: cardWidth,
-                      cacheHeight: thumbHeight,
                       clipBehavior: Clip.none,
                     ),
                     if (isEpisode && code.isNotEmpty)
