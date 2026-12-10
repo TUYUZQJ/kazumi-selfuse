@@ -1,12 +1,12 @@
 {
     "schemaVersion": 1,
-    "versionName": "2.9.13",
-    "buildNumber": 21013,
+    "versionName": "2.9.14",
+    "buildNumber": 21014,
     "minSupportedVersion": "2.4.0+20400",
-    "apkUrl": "https://github.com/TUYUZQJ/kazumi-selfuse/releases/download/v2.9.13/Kazumi-2.9.13.21013-arm64.apk",
-    "fileSize": 32110703,
-    "sha256": "60d5b74dc83f352f50f5fcf65ccd6d25c4798b1d403a42a516df72f923702e27",
+    "apkUrl": "https://github.com/TUYUZQJ/kazumi-selfuse/releases/download/v2.9.14/Kazumi-2.9.14.21014-arm64.apk",
+    "fileSize": 32112283,
+    "sha256": "936a66ebbb65d54fd899f876f63be5d5f03b227a92e48872d3ac87d83b35fb9a",
     "publishedAt": "2026-12-10",
-    "changelog": "1. 媒体库新增「打开 Tailscale」入口（Jellyfin 分段顶栏）：Android 先拉起 Tailscale App，失败回落到管理页，再失败给提示；服务器含 ts.net 时 tooltip 提示需要 Tailscale\n2. B 站评论支持图片：主评论与二级回复都能显示配图，多图缩略格，点击进大图预览\n3. 修复 B 站首页顶部遮挡（账号卡被胶囊顶栏压住）\n4. 修复打开另一个视频时上一个仍在播（交接前先停旧后端）\n5. 修复 B 站评论翻页提前结束（按 is_end 停止）\n6. 修复 B 站搜索要点两次（进页聚焦、带词自动搜、回车提交）\n7. 修复 B 站搜索历史与番剧搜索混用（独立仓库隔离）",
+    "changelog": "1. Jellyfin 媒体库「继续观看」按剧集聚合：同一部剧只显示一张卡（最近观看的分集 + 断点时间），点击从该集续播；多剧与电影按最近观看时间倒序，N 项显示聚合后数量\n2. 发布脚本的 git 推送改为优先走 8788 直连中继，避免代理节点抖动导致推送失败",
     "downloadPageUrl": "./"
 }
