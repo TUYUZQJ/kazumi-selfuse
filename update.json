@@ -1,12 +1,12 @@
 {
     "schemaVersion": 1,
-    "versionName": "2.9.14",
-    "buildNumber": 21014,
+    "versionName": "2.9.15",
+    "buildNumber": 21015,
     "minSupportedVersion": "2.4.0+20400",
-    "apkUrl": "https://github.com/TUYUZQJ/kazumi-selfuse/releases/download/v2.9.14/Kazumi-2.9.14.21014-arm64.apk",
-    "fileSize": 32112283,
-    "sha256": "936a66ebbb65d54fd899f876f63be5d5f03b227a92e48872d3ac87d83b35fb9a",
-    "publishedAt": "2026-12-10",
-    "changelog": "1. Jellyfin 媒体库「继续观看」按剧集聚合：同一部剧只显示一张卡（最近观看的分集 + 断点时间），点击从该集续播；多剧与电影按最近观看时间倒序，N 项显示聚合后数量\n2. 发布脚本的 git 推送改为优先走 8788 直连中继，避免代理节点抖动导致推送失败",
+    "apkUrl": "https://github.com/TUYUZQJ/kazumi-selfuse/releases/download/v2.9.15/Kazumi-2.9.15.21015-arm64.apk",
+    "fileSize": 32163103,
+    "sha256": "8c5efbd7051221fe99a15d105062b9a0b95680fce8a30d956ed43a0d200c3518",
+    "publishedAt": "2026-12-11",
+    "changelog": "1. B站图片保存：动态九宫格与评论配图支持长按/角标保存到相册\n2. B站用户主页：UP主头像与昵称可点击进入个人空间（资料/粉丝数/投稿列表）\n3. B站用户动态：用户主页内可看该用户动态列表\n4. 播放启动提速：点卡片即并行预取 playurl 并预热播放器\n5. 音轨与响度修正：优先 192k 标准立体声 AAC，跳过杜比/FLAC，立体声下混并与音量增强同步",
     "downloadPageUrl": "./"
 }
