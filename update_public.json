@@ -1,12 +1,12 @@
 {
     "schemaVersion": 1,
-    "versionName": "2.9.12",
-    "buildNumber": 21012,
+    "versionName": "2.9.13",
+    "buildNumber": 21013,
     "minSupportedVersion": "2.4.0+20400",
-    "apkUrl": "https://github.com/TUYUZQJ/kazumi-selfuse/releases/download/v2.9.12/Kazumi-2.9.12.21012-arm64.apk",
-    "fileSize": 32104975,
-    "sha256": "049d25338e4dcb9bfaf8275c42c9187ea55130a32b6a5f7e2beec8bab350e16f",
+    "apkUrl": "https://github.com/TUYUZQJ/kazumi-selfuse/releases/download/v2.9.13/Kazumi-2.9.13.21013-arm64.apk",
+    "fileSize": 32110703,
+    "sha256": "60d5b74dc83f352f50f5fcf65ccd6d25c4798b1d403a42a516df72f923702e27",
     "publishedAt": "2026-12-10",
-    "changelog": "1. 包名改为 com.predidit.kazumi.selfuse，应用名「Kazumi 自用版」，可与官方版共存（本版为新应用，旧版数据需在旧版导出备份后于新版恢复）\n2. 新增 B 站观看历史：今天/昨天/更早分组、显示进度、点进去从上次位置续播、单条删除、转稍后再看\n3. 新增 B 站稍后再看：列表/加入/移除/清空，详情页与播放器与历史页三处状态共享\n4. 新增 B 站动态：时间线、九宫格配图、视频卡片、转发、上滑加载更多、未登录引导\n5. 体积优化：32.93MB → 30.62MB（去掉多余 ABI、移除平台专用 logo/图标、字体无损优化，29571 个码位全部保留）\n6. 修复：仅 BVID 的条目加入稍后再看后移除按钮失效；动态九宫格宽屏排成 4 列\n7. 包含 2.9.11 的 B 站完整接入（首页/搜索/详情/DASH播放/直播/评论/扫码登录）、导航重排、Jellyfin 续播修复、播放页设置收纳、120Hz 高刷",
+    "changelog": "1. 媒体库新增「打开 Tailscale」入口（Jellyfin 分段顶栏）：Android 先拉起 Tailscale App，失败回落到管理页，再失败给提示；服务器含 ts.net 时 tooltip 提示需要 Tailscale\n2. B 站评论支持图片：主评论与二级回复都能显示配图，多图缩略格，点击进大图预览\n3. 修复 B 站首页顶部遮挡（账号卡被胶囊顶栏压住）\n4. 修复打开另一个视频时上一个仍在播（交接前先停旧后端）\n5. 修复 B 站评论翻页提前结束（按 is_end 停止）\n6. 修复 B 站搜索要点两次（进页聚焦、带词自动搜、回车提交）\n7. 修复 B 站搜索历史与番剧搜索混用（独立仓库隔离）",
     "downloadPageUrl": "./"
 }
