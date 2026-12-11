@@ -45,6 +45,7 @@ class UpdateSourceUrlList extends StatelessWidget {
     this.enabled = true,
     this.maxEntries = defaultMaxEntries,
     this.derivedSourceUrls = const <String>[],
+    this.fallbackSourceUrls = const <String>[],
     this.onManageServiceHosts,
   });
 
@@ -65,6 +66,7 @@ class UpdateSourceUrlList extends StatelessWidget {
   final bool enabled;
   final int maxEntries;
   final List<String> derivedSourceUrls;
+  final List<String> fallbackSourceUrls;
   final VoidCallback? onManageServiceHosts;
 
   String? get _normalizedActiveSourceUrl {
@@ -126,7 +128,7 @@ class UpdateSourceUrlList extends StatelessWidget {
                 spacing: 2,
                 children: [
                   Text(
-                    '自建更新源地址（按优先级顺序探测）',
+                    '自建更新源地址（从上到下排列优先级）',
                     style: theme.textTheme.titleSmall?.copyWith(
                       fontWeight: FontWeight.w600,
                       color: colors.onSurface,
@@ -163,10 +165,33 @@ class UpdateSourceUrlList extends StatelessWidget {
                       ),
                     )
                   : const Icon(Icons.network_check_rounded, size: 18),
-              label: Text(probing ? '探测中…' : '探测更新源'),
+              label: Text(
+                probing
+                    ? '探测中…'
+                    : (probeResults.values.any((result) => !result.isReachable)
+                          ? '重试'
+                          : '探测更新源'),
+              ),
             ),
           ],
         ),
+        Text(
+          '每次探测最多 ${defaultUpdateProbeTimeout.inSeconds} 秒，超时后自动重试一次。'
+          '超时表示未在时限内完成请求；连接失败表示网络、DNS 或 TLS 等环节报错。',
+          style: theme.textTheme.bodySmall?.copyWith(
+            color: colors.onSurfaceVariant,
+          ),
+        ),
+        if (fallbackSourceUrls.isNotEmpty) ...[
+          Text('已使用内置默认更新源（${fallbackSourceUrls.length} 个），可在下方添加/调整'),
+          for (final url in fallbackSourceUrls)
+            _ReadOnlySourceUrlRow(
+              url: url,
+              isActive: url == activeUrl,
+              probeResult: probeResults[url],
+              probing: probing,
+            ),
+        ],
         for (var i = 0; i < entries.length; i++)
           _SourceUrlRow(
             key: ValueKey<String>(entries[i].id),
@@ -328,7 +353,7 @@ class _DerivedSourceSection extends StatelessWidget {
             ),
           ),
           for (final url in derivedSourceUrls)
-            _DerivedSourceUrlRow(
+            _ReadOnlySourceUrlRow(
               url: url,
               isActive: _isActive(url),
               probeResult: _probeResultFor(url),
@@ -340,8 +365,8 @@ class _DerivedSourceSection extends StatelessWidget {
   }
 }
 
-class _DerivedSourceUrlRow extends StatelessWidget {
-  const _DerivedSourceUrlRow({
+class _ReadOnlySourceUrlRow extends StatelessWidget {
+  const _ReadOnlySourceUrlRow({
     required this.url,
     required this.isActive,
     required this.probeResult,
@@ -411,18 +436,8 @@ class _DerivedSourceUrlRow extends StatelessWidget {
               color: colors.onSurface,
             ),
           ),
-          if (!probing &&
-              probeResult != null &&
-              !probeResult!.isReachable &&
-              probeResult!.reason.trim().isNotEmpty)
-            Text(
-              probeResult!.reason.trim(),
-              maxLines: 2,
-              overflow: TextOverflow.ellipsis,
-              style: theme.textTheme.bodySmall?.copyWith(
-                color: colors.error,
-              ),
-            ),
+          if (!probing && probeResult != null)
+            _ProbeDiagnostics(result: probeResult!),
         ],
       ),
     );
@@ -614,22 +629,36 @@ class _SourceUrlRow extends StatelessWidget {
                 ],
               ),
               child!,
-              if (!probing &&
-                  probeResult != null &&
-                  !probeResult.isReachable &&
-                  probeResult.reason.trim().isNotEmpty)
-                Text(
-                  probeResult.reason.trim(),
-                  maxLines: 2,
-                  overflow: TextOverflow.ellipsis,
-                  style: theme.textTheme.bodySmall?.copyWith(
-                    color: colors.error,
-                  ),
-                ),
+              if (!probing && probeResult != null)
+                _ProbeDiagnostics(result: probeResult),
             ],
           ),
         );
       },
+    );
+  }
+}
+
+class _ProbeDiagnostics extends StatelessWidget {
+  const _ProbeDiagnostics({required this.result});
+
+  final UpdateSourceProbeResult result;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final colors = theme.colorScheme;
+    final details = [
+      result.statusCode == null ? 'HTTP —' : 'HTTP ${result.statusCode}',
+      result.latency == null ? '耗时 —' : '${result.latency!.inMilliseconds} ms',
+      if (result.attempts > 1) '已重试 1 次',
+      if (!result.isReachable) result.reason.trim(),
+    ];
+    return Text(
+      details.join(' · '),
+      style: theme.textTheme.bodySmall?.copyWith(
+        color: result.isReachable ? colors.onSurfaceVariant : colors.error,
+      ),
     );
   }
 }
@@ -769,9 +798,6 @@ class _ProbeResultPill extends StatelessWidget {
     switch (result.status) {
       case UpdateSourceProbeStatus.reachable:
         final parts = <String>['可连接'];
-        if (result.latency != null) {
-          parts.add('${result.latency!.inMilliseconds}ms');
-        }
         if (result.manifest != null) {
           parts.add(result.manifest!.appVersion.displayString);
         }

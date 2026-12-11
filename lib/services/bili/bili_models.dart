@@ -564,6 +564,7 @@ class BiliHistoryEntry {
     final kid = _asInt(json['kid'], oid);
     deletionKey = '${business}_$kid';
     episodeId = _asInt(history['epid']);
+    seasonId = business == 'pgc' ? _asInt(history['oid'], kid) : 0;
     viewedAt = DateTime.fromMillisecondsSinceEpoch(_asInt(json['view_at']) * 1000);
     progress = _asInt(json['progress']);
     video = BiliVideoSummary.fromRcmdJson({
@@ -580,6 +581,7 @@ class BiliHistoryEntry {
   late final String business;
   late final String deletionKey;
   late final int episodeId;
+  late final int seasonId;
   late final DateTime viewedAt;
   late final int progress;
   late final BiliVideoSummary video;

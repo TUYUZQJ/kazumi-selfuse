@@ -480,6 +480,12 @@ class _BiliSearchScreenState extends State<BiliSearchScreen> {
   }
 
   void _handleBangumiTap(BiliBangumiSummary item) {
+    if (widget.videoService != null || widget.onBangumiTap == null) {
+      final videoService = _videoService;
+      if (videoService != null) {
+        unawaited(videoService.prefetchBangumiSummary(item));
+      }
+    }
     if (widget.onBangumiTap != null) {
       widget.onBangumiTap!(item);
       return;

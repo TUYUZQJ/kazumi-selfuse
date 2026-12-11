@@ -38,6 +38,7 @@ class _BiliSettingsPageState extends State<BiliSettingsPage> {
   bool _ownsAuthService = false;
   late int _maxQuality;
   late bool _useDanmaku;
+  late bool _syncProgress;
   late bool _showLiveEntry;
   bool _loggingOut = false;
 
@@ -62,6 +63,7 @@ class _BiliSettingsPageState extends State<BiliSettingsPage> {
     _authService.addListener(_onAuthChanged);
     _maxQuality = GStorage.tryGetSetting(SettingsKeys.biliMaxQuality);
     _useDanmaku = GStorage.tryGetSetting(SettingsKeys.biliUseDanmaku);
+    _syncProgress = GStorage.tryGetSetting(SettingsKeys.biliSyncProgress);
     _showLiveEntry = GStorage.tryGetSetting(SettingsKeys.biliShowLiveEntry);
   }
 
@@ -246,6 +248,13 @@ class _BiliSettingsPageState extends State<BiliSettingsPage> {
     }
   }
 
+  Future<void> _setSyncProgress(bool value) async {
+    setState(() => _syncProgress = value);
+    if (GStorage.isSettingReady) {
+      await GStorage.putSetting(SettingsKeys.biliSyncProgress, value);
+    }
+  }
+
   Future<void> _setShowLiveEntry(bool value) async {
     setState(() => _showLiveEntry = value);
     if (GStorage.isSettingReady) {
@@ -395,6 +404,16 @@ class _BiliSettingsPageState extends State<BiliSettingsPage> {
                 description: const Text('播放 B 站视频时优先加载 B 站 XML 弹幕并接入现有渲染层'),
                 initialValue: _useDanmaku,
                 onToggle: (value) => _setUseDanmaku(value ?? !_useDanmaku),
+              ),
+              SettingsTile.switchTile(
+                key: const ValueKey<String>(
+                  'bili_settings_sync_progress_switch',
+                ),
+                leading: Icons.history_rounded,
+                title: const Text('同步观看进度到账号'),
+                description: const Text('播放 B 站视频与番剧时自动将观看进度回写到当前登录账号'),
+                initialValue: _syncProgress,
+                onToggle: (value) => _setSyncProgress(value ?? !_syncProgress),
               ),
               SettingsTile.switchTile(
                 key: const ValueKey<String>('bili_settings_live_switch'),

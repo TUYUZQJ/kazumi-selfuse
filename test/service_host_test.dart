@@ -432,6 +432,9 @@ void main() {
         'http://192.168.2.20:8899',
         'http://100.64.1.2:8899',
         'https://github.com/owner/repo',
+        'http://192.168.1.10:8899',
+        'http://192.168.2.20:8899',
+        'https://github.com/owner/repo',
       ]);
     });
 

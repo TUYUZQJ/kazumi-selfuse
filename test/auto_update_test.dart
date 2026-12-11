@@ -78,6 +78,85 @@ Uint8List _generatePayloadBytes(int length) {
 }
 
 void main() {
+  group('内置默认更新源', () {
+    const primary = 'http://192.168.1.10:8899';
+    const mirror = 'https://mirror.test';
+
+    test('空配置或全无效时按注入顺序使用默认源并去重', () {
+      final updater = AutoUpdater.forTest(
+        sourceUrlsLoader: () => const [],
+        defaultUpdateSourcesRaw:
+            '$primary/; $mirror |无效地址|'
+            '$primary/update.json;$mirror/',
+      );
+      expect(updater.getConfiguredSourceUrls(), isEmpty);
+      expect(updater.getEffectiveSourceUrls(), [primary, mirror]);
+      expect(updater.getEffectiveSourceUrls(overrideUrls: ['无效地址']), [
+        primary,
+        mirror,
+      ]);
+    });
+
+    test('手动列表覆盖默认列表，重合地址只探测一次', () async {
+      const manual = 'https://manual.test';
+      final calls = <String>[];
+      final updater = AutoUpdater.forTest(
+        sourceUrlsLoader: () => const [manual, primary, '$primary/'],
+        defaultUpdateSourcesRaw: '$primary;$mirror',
+        prober: UpdateSourceProber(
+          probeOverride: (url, {required timeout, cancelToken}) async {
+            calls.add(url);
+            return UpdateSourceProbeResult(
+              sourceUrl: url,
+              manifestUrl: resolveManifestUri(url).toString(),
+              status: UpdateSourceProbeStatus.httpError,
+              statusCode: 403,
+              reason: '更新源拒绝访问',
+            );
+          },
+        ),
+      );
+      expect(updater.getFallbackSourceUrls(), isEmpty);
+      await updater.probeConfiguredSources();
+      expect(calls, [manual, primary]);
+    });
+
+    test('未注入默认源时空配置仍返回未配置', () async {
+      final updater = AutoUpdater.forTest(sourceUrlsLoader: () => const []);
+      final outcome = await updater.checkForUpdatesDetailed(
+        recordResult: false,
+      );
+      expect(updater.getEffectiveSourceUrls(), isEmpty);
+      expect(outcome.status, UpdateCheckStatus.unconfigured);
+    });
+
+    test('新装时启动检查实际请求内置源', () async {
+      final calls = <String>[];
+      final updater = AutoUpdater.forTest(
+        sourceUrlsLoader: () => const [],
+        defaultUpdateSourcesRaw: '$primary;$mirror',
+        currentVersionProvider: () => AppVersion.parse('2.4.8+20408'),
+        autoUpdateEnabledProvider: () => true,
+        wifiOnlyEnabledProvider: () => false,
+        prober: UpdateSourceProber(
+          probeOverride: (url, {required timeout, cancelToken}) async {
+            calls.add(url);
+            return UpdateSourceProbeResult(
+              sourceUrl: url,
+              manifestUrl: resolveManifestUri(url).toString(),
+              status: UpdateSourceProbeStatus.reachable,
+              reason: '可连接',
+              manifest: UpdateManifest.fromJson(_buildManifestJson()),
+            );
+          },
+        ),
+      );
+      await updater.autoCheckForUpdates();
+      expect(calls, [primary, mirror]);
+      expect(updater.status.status, UpdateCheckStatus.upToDate);
+    });
+  });
+
   group('1. Version Comparison (AppVersion & needUpdate)', () {
     test('higher buildNumber wins regardless of versionName', () {
       // Same versionName, higher buildNumber
@@ -648,8 +727,7 @@ void main() {
       expect(upToDateOutcome.hasUpdate, isFalse);
     });
 
-    test('P0-2: caps reachable source comparisons at 3 and picks highest buildNumber in both modes',
-        () async {
+    test('P0-2: 检查更新比较版本，诊断探测优先选中首个可用源', () async {
       const s1 = 'http://192.168.1.10:8899';
       const s2 = 'http://100.64.1.2:8899';
       const s3 = 'https://mirror1.example.com';
@@ -685,21 +763,30 @@ void main() {
       );
 
       // 默认最多核对 3 个有效可达源：在 s3 处停止，不请求 s4，取 buildNumber 最大的 s3
-      final seqReport = await prober.probeSources(
-        const <String>[s1, s2, s3, s4],
-        probeAll: false,
-      );
+      final seqReport = await prober.probeSources(const <String>[
+        s1,
+        s2,
+        s3,
+        s4,
+      ], probeAll: false);
       expect(calledSeq, const <String>[s1, s2, s3]);
       expect(seqReport.selectedResult!.sourceUrl, s3);
       expect(seqReport.selectedResult!.manifest!.buildNumber, 20908);
 
-      // probeAll 模式全量比较并取最大 buildNumber（s4）
-      final allReport = await prober.probeSources(
-        const <String>[s1, s2, s3, s4],
-        probeAll: true,
-      );
-      expect(allReport.selectedResult!.sourceUrl, s4);
-      expect(allReport.selectedResult!.manifest!.buildNumber, 20909);
+      // 诊断模式探测所有源，按配置优先级选中首个可用源。
+      final allReport = await prober.probeSources(const <String>[
+        s1,
+        s2,
+        s3,
+        s4,
+      ], probeAll: true);
+      expect(allReport.results.map((result) => result.sourceUrl), [
+        s1,
+        s2,
+        s3,
+        s4,
+      ]);
+      expect(allReport.selectedResult!.sourceUrl, s1);
 
       // 自审回归：前 3 个自建源均可达但为旧版（<= 当前版本），第 4 个兜底源（如 GitHub）有新版时，
       // AutoUpdater 不得在 3 个旧源处提前停下，必须继续核对到第 4 个源并报告可更新！
@@ -727,8 +814,9 @@ void main() {
         sourceUrlsLoader: () => const <String>[s1, s2, s3, s4],
         sourceUrlsSaver: (_) async {},
       );
-      final stale3Outcome =
-          await stale3Updater.checkForUpdatesDetailed(recordResult: false);
+      final stale3Outcome = await stale3Updater.checkForUpdatesDetailed(
+        recordResult: false,
+      );
       expect(stale3Outcome.status, UpdateCheckStatus.updateAvailable);
       expect(stale3Outcome.updateInfo!.sourceUrl, s4);
       expect(stale3Outcome.updateInfo!.manifest.buildNumber, 20908);
@@ -790,7 +878,11 @@ void main() {
 
         expect(report.hasMatch, isTrue);
         expect(report.selectedResult!.sourceUrl, source2);
-        expect(called, const <String>[source1, source2]);
+        expect(called, [
+          source1,
+          if (failure.status == UpdateSourceProbeStatus.timeout) source1,
+          source2,
+        ]);
         expect(report.results.first.status, failure.status);
       }
     });
@@ -978,6 +1070,105 @@ void main() {
           await badJsonServer.close(force: true);
           await slowServer.close(force: true);
           await okServer.close(force: true);
+        }
+      });
+    });
+  });
+
+  group('更新源弱网探测', () {
+    test('各源并行等待，超时后间隔 800ms 重试且按列表优先级选中', () async {
+      const first = 'https://first.test';
+      const second = 'https://second.test';
+      const third = 'https://third.test';
+      const shortTimeout = Duration(milliseconds: 150);
+      final stopwatch = Stopwatch()..start();
+      final attempts = <String, int>{};
+      final firstTimeouts = <String, Duration>{};
+      final prober = UpdateSourceProber(
+        probeOverride: (url, {required timeout, cancelToken}) async {
+          final attempt = attempts.update(
+            url,
+            (value) => value + 1,
+            ifAbsent: () => 1,
+          );
+          if (attempt == 2) {
+            expect(
+              stopwatch.elapsed - firstTimeouts[url]!,
+              greaterThanOrEqualTo(const Duration(milliseconds: 800)),
+            );
+          }
+          final timesOut = url == third || (url == first && attempt == 1);
+          await Future<void>.delayed(
+            timesOut ? timeout : const Duration(milliseconds: 20),
+          );
+          if (timesOut && attempt == 1) firstTimeouts[url] = stopwatch.elapsed;
+          return UpdateSourceProbeResult(
+            sourceUrl: url,
+            manifestUrl: resolveManifestUri(url).toString(),
+            status: timesOut
+                ? UpdateSourceProbeStatus.timeout
+                : UpdateSourceProbeStatus.reachable,
+            reason: timesOut ? '超时' : '可连接',
+            manifest: timesOut
+                ? null
+                : UpdateManifest.fromJson(_buildManifestJson()),
+          );
+        },
+      );
+
+      expect(defaultUpdateProbeTimeout, const Duration(seconds: 10));
+      final pending = prober.probeSources(
+        [first, second, third],
+        probeAll: true,
+        timeout: shortTimeout,
+      );
+      expect(attempts, {first: 1, second: 1, third: 1});
+      final result = await pending;
+      expect(attempts, {first: 2, second: 1, third: 2});
+      expect(
+        stopwatch.elapsed,
+        lessThan(shortTimeout * 2 + updateProbeRetryDelay + const Duration(milliseconds: 600)),
+      );
+      expect(result.results.map((item) => item.sourceUrl), [
+        first,
+        second,
+        third,
+      ]);
+      expect(result.selectedResult?.sourceUrl, first);
+      expect(result.resultFor(first)?.attempts, 2);
+      expect(result.resultFor(second)?.attempts, 1);
+      expect(result.resultFor(third)?.attempts, 2);
+      expect(result.resultFor(third)?.status, UpdateSourceProbeStatus.timeout);
+    });
+
+    test('真实 HTTP 首次超时后重试成功，手动重试复用已暖连接', () async {
+      await _runWithDirectHttp(() async {
+        final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+        final manifestJson = jsonEncode(_buildManifestJson());
+        final source = 'http://127.0.0.1:${server.port}';
+        final ports = <int>[];
+        server.listen((request) async {
+          ports.add(request.connectionInfo!.remotePort);
+          if (ports.length == 1) return; // 首次停在响应头前，等待探测主动中止。
+          request.response.write(manifestJson);
+          await request.response.close();
+        });
+        final prober = UpdateSourceProber();
+        try {
+          final warmed = await prober.probeUrl(
+            source,
+            timeout: const Duration(milliseconds: 350),
+          );
+          expect(warmed.isReachable, isTrue);
+          expect(warmed.attempts, 2);
+          expect(warmed.statusCode, 200);
+          final checkedAgain = await prober.probeUrl(source);
+          expect(checkedAgain.isReachable, isTrue);
+          expect(ports, hasLength(3));
+          expect(ports[2], ports[1]);
+        } finally {
+          prober.closeIdleConnections();
+          await server.close(force: true);
         }
       });
     });
@@ -1978,11 +2169,63 @@ void main() {
         }
       });
 
-      testWidgets('renders 软件更新 section, version, source list, and auto-check toggles',
-          (tester) async {
+      testWidgets('默认源显示逐条失败诊断并可重试', (tester) async {
         tester.view.physicalSize = const Size(900, 1400);
         tester.view.devicePixelRatio = 1.0;
         addTearDown(tester.view.reset);
+
+        const forbidden = 'https://blocked.test';
+        const invalid = 'https://invalid.test';
+        const slow = 'https://slow.test';
+        final updater = AutoUpdater.forTest(
+          sourceUrlsLoader: () => const [],
+          defaultUpdateSourcesRaw: '$forbidden;$invalid;$slow',
+          prober: UpdateSourceProber(
+            probeOverride: (url, {required timeout, cancelToken}) async {
+              final (status, code, reason) = switch (url) {
+                forbidden => (
+                  UpdateSourceProbeStatus.httpError,
+                  403,
+                  '更新源拒绝访问',
+                ),
+                invalid => (
+                  UpdateSourceProbeStatus.invalidManifest,
+                  200,
+                  '更新清单 JSON 解析失败',
+                ),
+                _ => (UpdateSourceProbeStatus.timeout, null, '超时'),
+              };
+              return UpdateSourceProbeResult(
+                sourceUrl: url,
+                manifestUrl: resolveManifestUri(url).toString(),
+                status: status,
+                statusCode: code,
+                latency: const Duration(milliseconds: 42),
+                reason: reason,
+              );
+            },
+          ),
+        );
+        await tester.pumpWidget(
+          MaterialApp(home: UpdateSettingsPage(updater: updater)),
+        );
+        expect(find.text('已使用内置默认更新源（3 个），可在下方添加/调整'), findsOneWidget);
+        expect(find.textContaining('超时表示未在时限内完成请求'), findsOneWidget);
+
+        await tester.tap(find.text('探测更新源'));
+        await tester.pumpAndSettle();
+        expect(find.text('HTTP 403 · 42 ms · 更新源拒绝访问'), findsOneWidget);
+        expect(find.text('HTTP 200 · 42 ms · 更新清单 JSON 解析失败'), findsOneWidget);
+        expect(find.textContaining('已重试 1 次 · 超时'), findsOneWidget);
+        expect(find.text('重试'), findsOneWidget);
+      });
+
+      testWidgets(
+        'renders 软件更新 section, version, source list, and auto-check toggles',
+        (tester) async {
+          tester.view.physicalSize = const Size(900, 1400);
+          tester.view.devicePixelRatio = 1.0;
+          addTearDown(tester.view.reset);
 
         var savedUrls = <String>[
           'http://192.168.1.10:8080/update.json',

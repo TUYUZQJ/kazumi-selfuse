@@ -277,25 +277,18 @@ class _UpdateSettingsPageState extends State<UpdateSettingsPage> {
   }
 
   List<String> _computeDerivedSourceUrls() {
-    final currentFormUrls = _urlEntries
-        .map((entry) => entry.text.trim())
-        .where((url) => url.isNotEmpty);
     return deriveUpdateSourceUrlsFromHosts(
-      currentFormUrls,
+      _formSourceUrls,
       registry: _hostRegistry,
     );
   }
 
+  Iterable<String> get _formSourceUrls => _urlEntries
+      .map((entry) => entry.text.trim())
+      .where((url) => url.isNotEmpty);
+
   void _handleUrlChanged() {
-    final dirty = _computeHasUnsavedChanges();
-    final nextDerived = _computeDerivedSourceUrls();
-    if (dirty != _hasUnsavedChanges ||
-        !listEquals(nextDerived, _lastDerivedSourceUrls)) {
-      setState(() {
-        _hasUnsavedChanges = dirty;
-        _lastDerivedSourceUrls = nextDerived;
-      });
-    }
+    setState(() => _hasUnsavedChanges = _computeHasUnsavedChanges());
   }
 
   Future<bool> _saveSourceUrls({bool showToast = true}) async {
@@ -308,11 +301,7 @@ class _UpdateSettingsPageState extends State<UpdateSettingsPage> {
       return false;
     }
 
-    final rawUrls = _urlEntries
-        .map((entry) => entry.text.trim())
-        .where((url) => url.isNotEmpty)
-        .toList(growable: false);
-    final normalized = normalizeUpdateSourceUrls(rawUrls);
+    final normalized = normalizeUpdateSourceUrls(_formSourceUrls);
 
     try {
       await _updater.saveConfiguredSourceUrls(normalized);
@@ -349,31 +338,14 @@ class _UpdateSettingsPageState extends State<UpdateSettingsPage> {
       return;
     }
     FocusManager.instance.primaryFocus?.unfocus();
-    if (!_validateSourceEntries()) {
+    final formUrls = _formSourceUrls.toList(growable: false);
+    final fallbackUrls = _updater.getFallbackSourceUrls(overrideUrls: formUrls);
+    if (fallbackUrls.isEmpty && !_validateSourceEntries()) {
       _showToast('请先修正无效或重复的更新源地址');
       return;
     }
 
-    final rawNonEmpty = <String>[];
-    final normalizedUrls = <String>[];
-    final seen = <String>{};
-    for (final entry in _urlEntries) {
-      final trimmed = entry.text.trim();
-      if (trimmed.isEmpty) {
-        continue;
-      }
-      final normalized = normalizeUpdateSourceUrl(trimmed);
-      if (normalized == null) {
-        _showToast('更新源地址格式无效：$trimmed');
-        return;
-      }
-      rawNonEmpty.add(trimmed);
-      if (seen.add(normalized)) {
-        normalizedUrls.add(normalized);
-      }
-    }
-
-    if (normalizedUrls.isEmpty) {
+    if (formUrls.isEmpty && fallbackUrls.isEmpty) {
       _showToast('请先输入至少一个更新源地址');
       return;
     }
@@ -385,35 +357,12 @@ class _UpdateSettingsPageState extends State<UpdateSettingsPage> {
 
     try {
       final report = await _updater.probeConfiguredSources(
-        overrideUrls: normalizedUrls,
+        overrideUrls: formUrls,
         probeAll: true,
       );
       if (!mounted) return;
 
-      final nextResults = <String, UpdateSourceProbeResult>{};
-      for (final result in report.results) {
-        nextResults[result.sourceUrl] = result;
-        final normalized = normalizeUpdateSourceUrl(result.sourceUrl);
-        if (normalized != null) {
-          nextResults[normalized] = result;
-        }
-      }
-      for (final raw in rawNonEmpty) {
-        final matched = report.resultFor(raw);
-        if (matched != null) {
-          nextResults[raw] = matched;
-          final normalized = normalizeUpdateSourceUrl(raw);
-          if (normalized != null) {
-            nextResults[normalized] = matched;
-          }
-        }
-      }
-
-      setState(() {
-        _probeResults = nextResults;
-        _hasProbeActiveOverride = true;
-        _probeActiveUrl = report.selectedResult?.sourceUrl;
-      });
+      _showProbeReport(report);
 
       final selected = report.selectedResult;
       if (selected != null) {
@@ -438,6 +387,16 @@ class _UpdateSettingsPageState extends State<UpdateSettingsPage> {
     }
   }
 
+  void _showProbeReport(UpdateSourceProbeReport report) {
+    setState(() {
+      _probeResults = {
+        for (final result in report.results) result.sourceUrl: result,
+      };
+      _hasProbeActiveOverride = true;
+      _probeActiveUrl = report.selectedResult?.sourceUrl;
+    });
+  }
+
   Future<void> _checkForUpdates() async {
     if (_checking || _probing || _updater.status.isChecking) {
       return;
@@ -457,7 +416,11 @@ class _UpdateSettingsPageState extends State<UpdateSettingsPage> {
       _probeActiveUrl = null;
     });
     try {
-      await _updater.manualCheckForUpdates();
+      final outcome = await _updater.manualCheckForUpdates();
+      final report = outcome.probeReport;
+      if (mounted && report != null) {
+        _showProbeReport(report);
+      }
     } finally {
       if (mounted) {
         setState(() => _checking = false);
@@ -546,6 +509,9 @@ class _UpdateSettingsPageState extends State<UpdateSettingsPage> {
           final resultColor = _statusColor(context, snapshot.status);
           final availableUpdate = snapshot.availableUpdate;
           final derivedUrls = _computeDerivedSourceUrls();
+          final fallbackUrls = _updater.getFallbackSourceUrls(
+            overrideUrls: _formSourceUrls,
+          );
           _lastDerivedSourceUrls = derivedUrls;
 
           return SettingsList(
@@ -596,10 +562,10 @@ class _UpdateSettingsPageState extends State<UpdateSettingsPage> {
                     title: Text(isChecking ? '正在检查更新…' : '立即检查更新'),
                     description: Text(
                       isChecking
-                          ? '正在按优先级探测更新源并获取版本清单…'
-                          : (snapshot.activeSourceUrl.isNotEmpty
-                              ? '当前可用源：${snapshot.activeSourceUrl}'
-                              : '按优先级顺序探测已配置的更新源'),
+                          ? '正在并行探测更新源并获取版本清单…'
+                          : (effectiveActiveSource != null
+                                ? '当前可用源：$effectiveActiveSource'
+                                : '并行探测可用更新源'),
                       maxLines: 1,
                       overflow: TextOverflow.ellipsis,
                     ),
@@ -650,6 +616,7 @@ class _UpdateSettingsPageState extends State<UpdateSettingsPage> {
                         hasUnsavedChanges: _hasUnsavedChanges,
                         enabled: !isChecking && !_probing,
                         derivedSourceUrls: derivedUrls,
+                        fallbackSourceUrls: fallbackUrls,
                         onManageServiceHosts: () =>
                             context.pushNamed('/settings/service-hosts'),
                       ),

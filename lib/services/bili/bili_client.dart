@@ -698,14 +698,22 @@ class BiliClient {
     Map<String, String> extraHeaders = const <String, String>{},
     CancelToken? cancelToken,
   }) async {
-    if (requireBuvid3 || signWbi) {
+    BiliWbiKeys? wbiKeys;
+    if (signWbi) {
+      // 并行预热 buvid3 与 WBI 口令，消除冷启动 playurl 首帧前的一次串行 RTT。
+      final preflight = await Future.wait<Object?>(<Future<Object?>>[
+        ensureBuvid3(cancelToken: cancelToken),
+        ensureWbiKeys(cancelToken: cancelToken),
+      ]);
+      wbiKeys = preflight[1]! as BiliWbiKeys;
+    } else if (requireBuvid3) {
       await ensureBuvid3(cancelToken: cancelToken);
     }
 
     var effectiveUrl = url;
     Map<String, dynamic>? effectiveQuery;
     if (signWbi) {
-      final keys = await ensureWbiKeys(cancelToken: cancelToken);
+      final keys = wbiKeys!;
       final signed = BiliWbiSigner.sign(
         queryParameters ?? const <String, Object?>{},
         imgKey: keys.imgKey,

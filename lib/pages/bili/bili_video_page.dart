@@ -16,6 +16,7 @@ import 'package:kazumi/pages/bili/bili_player_page.dart';
 import 'package:kazumi/pages/bili/bili_user_page.dart';
 import 'package:kazumi/pages/bili/bili_widgets/bili_comment_list.dart';
 import 'package:kazumi/pages/bili/bili_widgets/bili_formatters.dart';
+import 'package:kazumi/pages/bili/bili_widgets/bili_fullscreen_controller.dart';
 import 'package:kazumi/pages/bili/bili_widgets/bili_toview_button.dart';
 import 'package:kazumi/pages/player/controller/player_danmaku_controller.dart';
 import 'package:kazumi/request/core/network_error_mapper.dart';
@@ -23,6 +24,7 @@ import 'package:kazumi/services/bili/bili_auth.dart';
 import 'package:kazumi/services/bili/bili_comment.dart';
 import 'package:kazumi/services/bili/bili_danmaku.dart';
 import 'package:kazumi/services/bili/bili_models.dart';
+import 'package:kazumi/services/bili/bili_progress_reporter.dart';
 import 'package:kazumi/services/bili/bili_toview_store.dart';
 import 'package:kazumi/services/bili/bili_video.dart';
 import 'package:skeletonizer/skeletonizer.dart';
@@ -93,7 +95,9 @@ class BiliVideoDetailPage extends StatefulWidget {
     this.commentService,
     this.danmakuService,
     this.danmakuController,
+    this.progressReporter,
     this.backendFactory,
+    this.fullscreenController,
     this.autoPlay = true,
     this.onOpenVideo,
     this.onOpenUser,
@@ -108,7 +112,9 @@ class BiliVideoDetailPage extends StatefulWidget {
   final BiliCommentService? commentService;
   final BiliDanmakuService? danmakuService;
   final PlayerDanmakuController? danmakuController;
+  final BiliProgressReporter? progressReporter;
   final BiliMediaPlayerBackend Function()? backendFactory;
+  final BiliFullscreenController? fullscreenController;
   final bool autoPlay;
   final ValueChanged<BiliVideoSummary>? onOpenVideo;
   final void Function(int mid, String name, String face)? onOpenUser;
@@ -120,16 +126,22 @@ class BiliVideoDetailPage extends StatefulWidget {
 }
 
 class _BiliVideoDetailPageState extends State<BiliVideoDetailPage>
-    with SingleTickerProviderStateMixin {
+    with TickerProviderStateMixin {
   late final BiliAuthService _authService;
   late final BiliVideoService _videoService;
   late final BiliCommentService _commentService;
   late final BiliDanmakuService _danmakuService;
   late final TabController _tabController;
+  late final AnimationController _fullscreenTransitionController;
   bool _ownsAuthService = false;
 
   final GlobalKey<BiliPlayerViewState> _playerKey =
       GlobalKey<BiliPlayerViewState>();
+  final Object _fullscreenOwner = Object();
+  bool _isFullscreen = false;
+
+  BiliFullscreenController get _fullscreenController =>
+      widget.fullscreenController ?? BiliFullscreenController.instance;
 
   CancelToken? _detailCancelToken;
   CancelToken? _relatedCancelToken;
@@ -158,6 +170,10 @@ class _BiliVideoDetailPageState extends State<BiliVideoDetailPage>
   void initState() {
     super.initState();
     _tabController = TabController(length: 2, vsync: this);
+    _fullscreenTransitionController = AnimationController(
+      vsync: this,
+      duration: const Duration(milliseconds: 220),
+    )..addStatusListener(_onFullscreenTransitionStatus);
     final injectedAuth = widget.authService ?? _tryInject<BiliAuthService>();
     if (injectedAuth != null) {
       _authService = injectedAuth;
@@ -175,9 +191,25 @@ class _BiliVideoDetailPageState extends State<BiliVideoDetailPage>
         _tryInject<BiliDanmakuService>() ??
         BiliDanmakuService(_authService.client);
 
+    // 详情页首帧渲染完成打点（tapStart → routeReady）。
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) {
+        widget.args.startupTrace?.markRouteReady();
+      }
+    });
+
     // 详情页 onLoad 时若已有 cid/epId，立即与详情接口并行预取默认清晰度 playurl（与卡片预取同键去重）。
     _prefetchInitialPlayUrlIfKnown();
     unawaited(_loadDetail());
+  }
+
+  void _onFullscreenTransitionStatus(AnimationStatus status) {
+    if (status == AnimationStatus.dismissed && !_isFullscreen && mounted) {
+      // 退出全屏回正竖屏过渡结束后，释放方向限制交还系统自动旋转策略。
+      unawaited(
+        _fullscreenController.releaseOnDispose(owner: _fullscreenOwner),
+      );
+    }
   }
 
   void _prefetchInitialPlayUrlIfKnown() {
@@ -208,6 +240,12 @@ class _BiliVideoDetailPageState extends State<BiliVideoDetailPage>
   @override
   void dispose() {
     _cancelInFlight();
+    _fullscreenTransitionController
+      ..removeStatusListener(_onFullscreenTransitionStatus)
+      ..dispose();
+    unawaited(
+      _fullscreenController.releaseOnDispose(owner: _fullscreenOwner),
+    );
     _tabController.dispose();
     if (_ownsAuthService) {
       _authService.dispose();
@@ -224,7 +262,7 @@ class _BiliVideoDetailPageState extends State<BiliVideoDetailPage>
     }
   }
 
-  Future<void> _loadDetail() async {
+  Future<void> _loadDetail({bool forceRefresh = false}) async {
     _cancelInFlight();
     final token = CancelToken();
     _detailCancelToken = token;
@@ -236,10 +274,15 @@ class _BiliVideoDetailPageState extends State<BiliVideoDetailPage>
 
     try {
       if (widget.args.isBangumiMode) {
-        final season = await _videoService.fetchBangumiSeasonDetail(
+        final fetched = await _videoService.fetchBangumiSeasonDetailCached(
           seasonId: widget.args.seasonId!,
+          forceRefresh: forceRefresh,
           cancelToken: token,
         );
+        final season = fetched.season;
+        if (fetched.fromPrefetch) {
+          widget.args.startupTrace?.detailPrefetchHit = true;
+        }
         if (!mounted || token.isCancelled) return;
         var initialIdx = 0;
         if (widget.args.epId != null) {
@@ -266,11 +309,16 @@ class _BiliVideoDetailPageState extends State<BiliVideoDetailPage>
           _loadingDetail = false;
         });
       } else {
-        final detail = await _videoService.fetchVideoDetail(
+        final fetched = await _videoService.fetchVideoDetailCached(
           bvid: widget.args.bvid.isNotEmpty ? widget.args.bvid : null,
           aid: widget.args.aid > 0 ? widget.args.aid : null,
+          forceRefresh: forceRefresh,
           cancelToken: token,
         );
+        final detail = fetched.detail;
+        if (fetched.fromPrefetch) {
+          widget.args.startupTrace?.detailPrefetchHit = true;
+        }
         if (!mounted || token.isCancelled) return;
         var initialIdx = 0;
         if (widget.args.cid > 0) {
@@ -379,6 +427,10 @@ class _BiliVideoDetailPageState extends State<BiliVideoDetailPage>
     return widget.args.epId;
   }
 
+  int? get _activeSeasonId {
+    return _seasonDetail?.seasonId ?? widget.args.seasonId;
+  }
+
   String get _displayTitle {
     if (_seasonDetail != null) {
       if (_seasonDetail!.episodes.isNotEmpty) {
@@ -396,57 +448,52 @@ class _BiliVideoDetailPageState extends State<BiliVideoDetailPage>
         widget.args.cover;
   }
 
-  bool _openingFullscreen = false;
+  void _toggleFullscreen() {
+    if (_isFullscreen) {
+      _exitFullscreen();
+    } else {
+      _enterFullscreen();
+    }
+  }
 
-  Future<void> _openFullscreen() async {
-    if (_openingFullscreen) return;
-    _openingFullscreen = true;
-    try {
+  /// 就地进入全屏：复用同一 [BiliPlayerView] 与播放器实例，只改变布局尺寸与屏幕朝向，
+  /// 不重新创建后端、不重新 `open()` 媒体、不重新请求 playurl 或弹幕。
+  void _enterFullscreen() {
+    if (widget.onOpenFullscreen != null) {
       final playerState = _playerKey.currentState;
-      final position = playerState?.currentPosition ?? Duration.zero;
-      final qn = playerState?.currentQn;
-      await playerState?.pausePlayback();
-      if (!mounted || ModalRoute.isCurrentOf(context) == false) return;
-
       final routeArgs = BiliPlayerRouteArgs(
         bvid: _activeBvid,
         aid: _activeAid,
         cid: _activeCid,
         epId: _activeEpId,
+        seasonId: _activeSeasonId,
         isBangumi: widget.args.isBangumiMode,
         title: _displayTitle,
         cover: _displayCover,
-        initialPosition: position,
-        initialQn: qn,
+        initialPosition: playerState?.currentPosition ?? Duration.zero,
+        initialQn: playerState?.currentQn,
       );
-
-      if (widget.onOpenFullscreen != null) {
-        widget.onOpenFullscreen!(routeArgs);
-        return;
-      }
-      final result = await Navigator.of(context).push<Map<String, dynamic>>(
-        MaterialPageRoute<Map<String, dynamic>>(
-          builder: (_) => BiliPlayerPage(
-            args: routeArgs,
-            authService: _authService,
-            toview: widget.toview,
-            videoService: _videoService,
-            danmakuService: _danmakuService,
-            backendFactory: widget.backendFactory,
-            onOpenLogin: widget.onOpenLogin,
-          ),
-        ),
-      );
-      if (!mounted || result == null) return;
-      await _playerKey.currentState?.syncFromFullscreen(
-        position: result['position'] as Duration?,
-        qn: result['qn'] as int?,
-        playing: result['playing'] as bool?,
-        rate: result['rate'] as double?,
-      );
-    } finally {
-      _openingFullscreen = false;
+      widget.onOpenFullscreen!(routeArgs);
+      return;
     }
+    if (_isFullscreen || !mounted) return;
+    setState(() => _isFullscreen = true);
+    _fullscreenTransitionController.forward(from: 0.0);
+    unawaited(
+      _fullscreenController.enterFullscreen(
+        owner: _fullscreenOwner,
+        currentOrientation: MediaQuery.orientationOf(context),
+      ),
+    );
+  }
+
+  /// 就地退出全屏：保持同一播放器会话连续播放，立即回正竖屏并显示系统栏，
+  /// 待短过渡结束后再将方向策略交还系统自动旋转。
+  void _exitFullscreen() {
+    if (!_isFullscreen || !mounted) return;
+    setState(() => _isFullscreen = false);
+    unawaited(_fullscreenController.exitFullscreen(owner: _fullscreenOwner));
+    _fullscreenTransitionController.reverse(from: 1.0);
   }
 
   void _openRelatedVideo(BiliVideoSummary video) {
@@ -503,64 +550,99 @@ class _BiliVideoDetailPageState extends State<BiliVideoDetailPage>
       screenSize.height * 0.42,
     );
 
-    return Scaffold(
-      body: SafeArea(
-        child: Column(
-          children: [
-            SizedBox(
-              width: double.infinity,
-              height: playerHeight,
-              child: BiliPlayerView(
-                key: _playerKey,
-                bvid: _activeBvid,
-                aid: _activeAid,
-                cid: _activeCid,
-                epId: _activeEpId,
-                isBangumi: widget.args.isBangumiMode,
-                title: _displayTitle,
-                cover: _displayCover,
-                initialPosition: _resumeInitialPart &&
-                        (widget.args.cid <= 0 || widget.args.cid == _activeCid)
-                    ? widget.args.initialPosition
-                    : Duration.zero,
-                autoPlay: widget.autoPlay,
-                startupTrace: widget.args.startupTrace,
-                authService: _authService,
-                videoService: _videoService,
-                danmakuService: _danmakuService,
-                danmakuController: widget.danmakuController,
-                backendFactory: widget.backendFactory,
-                onBack: () => Navigator.of(context).maybePop(),
-                onToggleFullscreen: () => unawaited(_openFullscreen()),
-                onOpenLogin: _openLogin,
-              ),
-            ),
-            Material(
-              color: colors.surface,
-              child: TabBar(
-                controller: _tabController,
-                tabs: [
-                  const Tab(
-                    key: ValueKey<String>('bili_video_tab_intro'),
-                    text: '简介',
+    return PopScope(
+      canPop: !_isFullscreen,
+      onPopInvokedWithResult: (didPop, result) {
+        if (!didPop && _isFullscreen) {
+          _exitFullscreen();
+        }
+      },
+      child: Scaffold(
+        backgroundColor: _isFullscreen ? Colors.black : null,
+        body: SafeArea(
+          child: Stack(
+            fit: StackFit.expand,
+            children: [
+              // 底层简介/评论区：全屏时 Offstage + TickerMode 暂停动画并保留滚动与加载状态。
+              TickerMode(
+                enabled: !_isFullscreen,
+                child: Offstage(
+                  offstage: _isFullscreen,
+                  child: Column(
+                    children: [
+                      SizedBox(height: playerHeight),
+                      Material(
+                        color: colors.surface,
+                        child: TabBar(
+                          controller: _tabController,
+                          tabs: [
+                            const Tab(
+                              key: ValueKey<String>('bili_video_tab_intro'),
+                              text: '简介',
+                            ),
+                            Tab(
+                              key: const ValueKey<String>(
+                                'bili_video_tab_comments',
+                              ),
+                              text: commentTabLabel,
+                            ),
+                          ],
+                        ),
+                      ),
+                      Expanded(
+                        child: TabBarView(
+                          controller: _tabController,
+                          children: [
+                            _buildIntroTab(context),
+                            _buildCommentsTab(context),
+                          ],
+                        ),
+                      ),
+                    ],
                   ),
-                  Tab(
-                    key: const ValueKey<String>('bili_video_tab_comments'),
-                    text: commentTabLabel,
-                  ),
-                ],
+                ),
               ),
-            ),
-            Expanded(
-              child: TabBarView(
-                controller: _tabController,
-                children: [
-                  _buildIntroTab(context),
-                  _buildCommentsTab(context),
-                ],
+              // 播放器锚定在同一 Stack 槽位与 GlobalKey，进出全屏不重建 Widget、不重新 open 媒体。
+              Positioned(
+                top: 0,
+                left: 0,
+                right: 0,
+                bottom: _isFullscreen ? 0 : null,
+                height: _isFullscreen ? null : playerHeight,
+                child: BiliPlayerView(
+                  key: _playerKey,
+                  bvid: _activeBvid,
+                  aid: _activeAid,
+                  cid: _activeCid,
+                  epId: _activeEpId,
+                  seasonId: _activeSeasonId,
+                  isBangumi: widget.args.isBangumiMode,
+                  title: _displayTitle,
+                  cover: _displayCover,
+                  initialPosition: _resumeInitialPart &&
+                          (widget.args.cid <= 0 ||
+                              widget.args.cid == _activeCid)
+                      ? widget.args.initialPosition
+                      : Duration.zero,
+                  isFullscreen: _isFullscreen,
+                  autoPlay: widget.autoPlay,
+                  startupTrace: widget.args.startupTrace,
+                  authService: _authService,
+                  toview: _isFullscreen ? widget.toview : null,
+                  videoService: _videoService,
+                  danmakuService: _danmakuService,
+                  danmakuController: widget.danmakuController,
+                  progressReporter: widget.progressReporter,
+                  backendFactory: widget.backendFactory,
+                  onBack: _isFullscreen
+                      ? _exitFullscreen
+                      : () => Navigator.of(context).maybePop(),
+                  onToggleFullscreen: _toggleFullscreen,
+                  onOpenLogin: _openLogin,
+                ),
               ),
-            ),
-          ],
+            ],
+          ),
         ),
       ),
     );
@@ -577,7 +659,7 @@ class _BiliVideoDetailPageState extends State<BiliVideoDetailPage>
           key: const ValueKey<String>('bili_video_comments_error'),
           failure: _detailError!,
           scope: NetworkFailureScope.bili,
-          onRetry: _loadDetail,
+          onRetry: () => _loadDetail(forceRefresh: true),
         );
       }
       return NetworkEmptyState(
@@ -587,7 +669,7 @@ class _BiliVideoDetailPageState extends State<BiliVideoDetailPage>
         hint: '当前稿件暂无可用评论区。',
         actions: [
           StateActionButton(
-            onPressed: _loadDetail,
+            onPressed: () => _loadDetail(forceRefresh: true),
             text: '刷新',
             icon: Icons.refresh_rounded,
           ),
@@ -757,7 +839,7 @@ class _BiliVideoDetailPageState extends State<BiliVideoDetailPage>
         hint: '未能获取到视频详情，请点击刷新重试。',
         actions: [
           StateActionButton(
-            onPressed: _loadDetail,
+            onPressed: () => _loadDetail(forceRefresh: true),
             text: '刷新',
             icon: Icons.refresh_rounded,
           ),

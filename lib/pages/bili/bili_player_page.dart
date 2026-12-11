@@ -6,15 +6,16 @@ import 'dart:async';
 
 import 'package:canvas_danmaku/canvas_danmaku.dart' as canvas;
 import 'package:dio/dio.dart';
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
-import 'package:flutter/services.dart';
 import 'package:flutter_mobx/flutter_mobx.dart';
 import 'package:flutter_modular/flutter_modular.dart';
 import 'package:kazumi/bean/card/network_img_layer.dart';
-import 'package:kazumi/bean/dialog/dialog_helper.dart';
 import 'package:kazumi/modules/danmaku/danmaku_module.dart';
 import 'package:kazumi/pages/bili/bili_playback_adapter.dart';
 import 'package:kazumi/pages/bili/bili_widgets/bili_formatters.dart';
+import 'package:kazumi/pages/bili/bili_widgets/bili_fullscreen_controller.dart';
+import 'package:kazumi/pages/bili/bili_widgets/bili_player_toast.dart';
 import 'package:kazumi/pages/bili/bili_widgets/bili_quality_sheet.dart';
 import 'package:kazumi/pages/bili/bili_widgets/bili_toview_button.dart';
 import 'package:kazumi/pages/download/download_controller.dart';
@@ -23,6 +24,7 @@ import 'package:kazumi/services/bili/bili_auth.dart';
 import 'package:kazumi/services/bili/bili_client.dart';
 import 'package:kazumi/services/bili/bili_danmaku.dart';
 import 'package:kazumi/services/bili/bili_models.dart';
+import 'package:kazumi/services/bili/bili_progress_reporter.dart';
 import 'package:kazumi/services/bili/bili_toview_store.dart';
 import 'package:kazumi/services/bili/bili_video.dart';
 import 'package:kazumi/services/logging/logger.dart';
@@ -40,6 +42,7 @@ class BiliPlayerRouteArgs {
     this.aid = 0,
     required this.cid,
     this.epId,
+    this.seasonId,
     this.title = '',
     this.cover = '',
     this.initialPosition = Duration.zero,
@@ -52,6 +55,7 @@ class BiliPlayerRouteArgs {
   final int aid;
   final int cid;
   final int? epId;
+  final int? seasonId;
   final String title;
   final String cover;
   final Duration initialPosition;
@@ -70,7 +74,9 @@ class BiliPlayerPage extends StatefulWidget {
     this.videoService,
     this.danmakuService,
     this.danmakuController,
+    this.progressReporter,
     this.backendFactory,
+    this.fullscreenController,
     this.onOpenLogin,
   });
 
@@ -80,7 +86,9 @@ class BiliPlayerPage extends StatefulWidget {
   final BiliVideoService? videoService;
   final BiliDanmakuService? danmakuService;
   final PlayerDanmakuController? danmakuController;
+  final BiliProgressReporter? progressReporter;
   final BiliMediaPlayerBackend Function()? backendFactory;
+  final BiliFullscreenController? fullscreenController;
   final VoidCallback? onOpenLogin;
 
   @override
@@ -90,8 +98,13 @@ class BiliPlayerPage extends StatefulWidget {
 class _BiliPlayerPageState extends State<BiliPlayerPage> {
   final GlobalKey<BiliPlayerViewState> _playerViewKey =
       GlobalKey<BiliPlayerViewState>();
+  final Object _fullscreenOwner = Object();
+  bool _didEnterFullscreen = false;
   Duration _latestPosition = Duration.zero;
   int? _latestQn;
+
+  BiliFullscreenController get _fullscreenController =>
+      widget.fullscreenController ?? BiliFullscreenController.instance;
 
   @override
   void initState() {
@@ -100,10 +113,31 @@ class _BiliPlayerPageState extends State<BiliPlayerPage> {
     _latestQn = widget.args.initialQn;
   }
 
-  void _popWithProgress() {
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    if (_didEnterFullscreen) return;
+    _didEnterFullscreen = true;
+    // 移动端进入全屏时强制横屏（若已在横屏则不重复请求），桌面端保持原行为。
     unawaited(
-      SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge),
+      _fullscreenController.enterFullscreen(
+        owner: _fullscreenOwner,
+        currentOrientation: MediaQuery.orientationOf(context),
+      ),
     );
+  }
+
+  @override
+  void dispose() {
+    // 路由销毁时兜底恢复系统栏并将方向交回系统自动旋转策略，避免锁死横屏或竖屏。
+    unawaited(
+      _fullscreenController.releaseOnDispose(owner: _fullscreenOwner),
+    );
+    super.dispose();
+  }
+
+  void _popWithProgress() {
+    unawaited(_fullscreenController.exitFullscreen(owner: _fullscreenOwner));
     if (Navigator.of(context).canPop()) {
       final viewState = _playerViewKey.currentState;
       Navigator.of(context).pop(<String, dynamic>{
@@ -133,6 +167,7 @@ class _BiliPlayerPageState extends State<BiliPlayerPage> {
             aid: widget.args.aid,
             cid: widget.args.cid,
             epId: widget.args.epId,
+            seasonId: widget.args.seasonId,
             isBangumi: widget.args.isBangumi,
             title: widget.args.title,
             cover: widget.args.cover,
@@ -145,6 +180,7 @@ class _BiliPlayerPageState extends State<BiliPlayerPage> {
             videoService: widget.videoService,
             danmakuService: widget.danmakuService,
             danmakuController: widget.danmakuController,
+            progressReporter: widget.progressReporter,
             backendFactory: widget.backendFactory,
             onBack: _popWithProgress,
             onToggleFullscreen: _popWithProgress,
@@ -168,6 +204,7 @@ class BiliPlayerView extends StatefulWidget {
     this.aid = 0,
     required this.cid,
     this.epId,
+    this.seasonId,
     this.isBangumi = false,
     this.title = '',
     this.cover = '',
@@ -182,6 +219,7 @@ class BiliPlayerView extends StatefulWidget {
     this.videoService,
     this.danmakuService,
     this.danmakuController,
+    this.progressReporter,
     this.backendFactory,
     this.onBack,
     this.onToggleFullscreen,
@@ -194,6 +232,7 @@ class BiliPlayerView extends StatefulWidget {
   final int aid;
   final int cid;
   final int? epId;
+  final int? seasonId;
   final bool isBangumi;
   final String title;
   final String cover;
@@ -208,6 +247,7 @@ class BiliPlayerView extends StatefulWidget {
   final BiliVideoService? videoService;
   final BiliDanmakuService? danmakuService;
   final PlayerDanmakuController? danmakuController;
+  final BiliProgressReporter? progressReporter;
   final BiliMediaPlayerBackend Function()? backendFactory;
   final VoidCallback? onBack;
   final VoidCallback? onToggleFullscreen;
@@ -219,9 +259,11 @@ class BiliPlayerView extends StatefulWidget {
   State<BiliPlayerView> createState() => BiliPlayerViewState();
 }
 
-class BiliPlayerViewState extends State<BiliPlayerView> {
+class BiliPlayerViewState extends State<BiliPlayerView>
+    with WidgetsBindingObserver {
   static BiliPlayerViewState? _playbackOwner;
   static Future<void>? _pendingRelease;
+  static int _nextBackendInstanceId = 0;
 
   static const List<double> _speedPresets = <double>[
     0.5,
@@ -236,12 +278,16 @@ class BiliPlayerViewState extends State<BiliPlayerView> {
   late final BiliVideoService _videoService;
   late final BiliDanmakuService _danmakuService;
   late final PlayerDanmakuController _danmakuController;
+  late final BiliProgressReporter _progressReporter;
   BiliMediaPlayerBackend? _activeBackend;
   ModalRoute<dynamic>? _route;
   bool _didInitializePlayback = false;
   final Set<Timer> _danmakuTimers = {};
+  final BiliPlayerToastController _toastController =
+      BiliPlayerToastController();
 
   bool _ownsAuthService = false;
+  bool _ownsProgressReporter = false;
   final List<StreamSubscription<dynamic>> _subs =
       <StreamSubscription<dynamic>>[];
   StreamSubscription<void>? _biliSettingsSub;
@@ -273,6 +319,14 @@ class BiliPlayerViewState extends State<BiliPlayerView> {
   Duration _duration = Duration.zero;
   Duration _buffer = Duration.zero;
   double _rate = 1.0;
+  bool _longPressSpeedActive = false;
+  double? _preLongPressRate;
+  int _activeTouchPointers = 0;
+  bool _multiTouchInGesture = false;
+  int _backendInstanceId = 0;
+  int _openMediaCount = 0;
+  int _playUrlRequestCount = 0;
+  int _fullscreenToggleCount = 0;
   int? _selectedQn;
   int _lastEmittedDanmakuSecond = -1;
   int _loadGeneration = 0;
@@ -292,7 +346,13 @@ class BiliPlayerViewState extends State<BiliPlayerView> {
   int? get currentQn => _resolvedSource?.effectiveQn ?? _selectedQn;
   bool get isPlaying => _playing;
   double get currentRate => _rate;
+  bool get isLongPressSpeedActive => _longPressSpeedActive;
+  int get backendInstanceId => _backendInstanceId;
+  int get openMediaCount => _openMediaCount;
+  int get playUrlRequestCount => _playUrlRequestCount;
+  int get fullscreenToggleCount => _fullscreenToggleCount;
   PlayerDanmakuController get danmakuController => _danmakuController;
+  BiliPlayerToastController get toastController => _toastController;
   BiliPlaybackStartupTrace? get startupTrace => _startupTrace;
   BiliPlayUrlCacheSource? get lastPlayUrlSource => _lastPlayUrlSource;
   BiliResolvedPlaybackSource? get resolvedSource => _resolvedSource;
@@ -308,6 +368,10 @@ class BiliPlayerViewState extends State<BiliPlayerView> {
     final boostDb = GStorage.isSettingReady ? resolveAudioBoostDb() : 0.0;
     return <String, Object?>{
       'videoKey': _traceVideoKey,
+      'backendInstanceId': _backendInstanceId,
+      'openMediaCount': _openMediaCount,
+      'playUrlRequestCount': _playUrlRequestCount,
+      'fullscreenToggleCount': _fullscreenToggleCount,
       'playUrlSource': _lastPlayUrlSource?.name ?? 'none',
       'effectiveQn': _resolvedSource?.effectiveQn,
       'audioId': _resolvedSource?.audioId,
@@ -320,8 +384,11 @@ class BiliPlayerViewState extends State<BiliPlayerView> {
       'audioBoostMode': boostMode.value,
       'audioBoostDb': boostDb,
       'warmedUp': _startupTrace?.playerWarmedUp ?? false,
+      'routeReadyMs': _startupTrace?.routeReadyMs,
+      'playerOpenStartMs': _startupTrace?.playerOpenStartMs,
       'firstFrameMs': _startupTrace?.firstFrameMs,
       'startupLog': _startupTrace?.formatLogLine() ?? '',
+      'stageBreakdown': _startupTrace?.formatStageBreakdown() ?? '',
     };
   }
 
@@ -336,6 +403,27 @@ class BiliPlayerViewState extends State<BiliPlayerView> {
   bool get _hasPlayback => _activeBackend != null;
   BiliMediaPlayerBackend get _backend => _activeBackend!;
 
+  Duration get _effectiveDuration {
+    if (_duration > Duration.zero) {
+      return _duration;
+    }
+    final ms = _playUrlResult?.timelengthMs ?? 0;
+    return ms > 0 ? Duration(milliseconds: ms) : Duration.zero;
+  }
+
+  BiliProgressContext _buildProgressContext() {
+    return BiliProgressContext(
+      aid: widget.aid,
+      bvid: widget.bvid,
+      cid: widget.cid,
+      epId: widget.epId,
+      seasonId: widget.seasonId,
+      isBangumi: widget.isBangumi,
+      isLive: false,
+      duration: _effectiveDuration,
+    );
+  }
+
   static T? _tryInject<T extends Object>() {
     try {
       return inject<T>();
@@ -347,6 +435,7 @@ class BiliPlayerViewState extends State<BiliPlayerView> {
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     final injectedAuth = widget.authService ?? _tryInject<BiliAuthService>();
     if (injectedAuth != null) {
       _authService = injectedAuth;
@@ -365,6 +454,21 @@ class BiliPlayerViewState extends State<BiliPlayerView> {
           isLocalPlayback: () => false,
           downloadController: _tryInject<DownloadController>(),
         );
+    if (widget.progressReporter != null) {
+      _progressReporter = widget.progressReporter!;
+    } else {
+      _progressReporter = BiliProgressReporter(
+        client: _authService.client,
+        authService: _authService,
+      );
+      _ownsProgressReporter = true;
+    }
+    if (_hasVideo) {
+      _progressReporter.startSession(
+        _buildProgressContext(),
+        initialPosition: widget.initialPosition,
+      );
+    }
     _selectedQn = widget.initialQn;
     _position = widget.initialPosition;
     _startupTrace =
@@ -392,6 +496,32 @@ class BiliPlayerViewState extends State<BiliPlayerView> {
       SettingsKeys.audioBoostMode,
       SettingsKeys.audioBoostDb,
     ]).listen((_) => _onBiliSettingsChanged());
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) {
+        _startupTrace?.markRouteReady();
+      }
+    });
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (!_hasPlayback) return;
+    if (state == AppLifecycleState.inactive ||
+        state == AppLifecycleState.hidden ||
+        state == AppLifecycleState.paused ||
+        state == AppLifecycleState.detached) {
+      unawaited(
+        _progressReporter.onAppBackground(
+          position: currentPosition,
+          duration: _effectiveDuration,
+        ),
+      );
+    } else if (state == AppLifecycleState.resumed && _playing) {
+      _progressReporter.onResumed(
+        position: currentPosition,
+        duration: _effectiveDuration,
+      );
+    }
   }
 
   @override
@@ -425,6 +555,7 @@ class BiliPlayerViewState extends State<BiliPlayerView> {
     _playbackOwner?._releasePlayback();
     final backend = (widget.backendFactory ?? MediaKitBiliPlayerBackend.new)();
     _activeBackend = backend;
+    _backendInstanceId = ++_nextBackendInstanceId;
     _playbackOwner = this;
     _startupTrace?.markPageInit();
     _loadingStream = _hasVideo;
@@ -453,6 +584,9 @@ class BiliPlayerViewState extends State<BiliPlayerView> {
         _backend.durationStream.listen((value) {
           if (!mounted) return;
           setState(() => _duration = value);
+          if (value > Duration.zero) {
+            _progressReporter.updateDuration(value);
+          }
         }),
       )
       ..add(
@@ -464,9 +598,23 @@ class BiliPlayerViewState extends State<BiliPlayerView> {
       ..add(
         _backend.playingStream.listen((value) {
           if (!mounted) return;
+          final wasPlaying = _playing;
           setState(() => _playing = value);
           if (value && !_buffering && !_loadingStream) {
             _recordFirstFrameIfReady();
+          }
+          if (value && !wasPlaying) {
+            _progressReporter.onResumed(
+              position: currentPosition,
+              duration: _effectiveDuration,
+            );
+          } else if (!value && wasPlaying) {
+            unawaited(
+              _progressReporter.onPaused(
+                position: currentPosition,
+                duration: _effectiveDuration,
+              ),
+            );
           }
           if (_danmakuController.hasCanvasController) {
             if (value) {
@@ -489,6 +637,19 @@ class BiliPlayerViewState extends State<BiliPlayerView> {
           }
         }),
       )
+      ..add(
+        _backend.completedStream.listen((completed) {
+          if (!mounted || !completed) return;
+          unawaited(
+            _progressReporter.onCompleted(
+              position: _effectiveDuration > Duration.zero
+                  ? _effectiveDuration
+                  : currentPosition,
+              duration: _effectiveDuration,
+            ),
+          );
+        }),
+      )
       ..add(_backend.errorStream.listen(_onBackendError));
 
     return true;
@@ -502,6 +663,24 @@ class BiliPlayerViewState extends State<BiliPlayerView> {
         widget.useDanmakuOverride ??
             GStorage.tryGetSetting<bool>(SettingsKeys.biliUseDanmaku),
       );
+    }
+    if (oldWidget.isFullscreen != widget.isFullscreen) {
+      if (_longPressSpeedActive) {
+        _endLongPressSpeed();
+      }
+      if (_showControls) {
+        _scheduleAutoHideControls();
+      }
+      _fullscreenToggleCount++;
+      _startupTrace?.recordFullscreenToggle();
+      if (kDebugMode) {
+        KazumiLogger().d(
+          'BiliPlayer[fullscreen]: isFullscreen=${widget.isFullscreen} '
+          'backendId=$_backendInstanceId openCount=$_openMediaCount '
+          'playUrlRequests=$_playUrlRequestCount '
+          'posMs=${currentPosition.inMilliseconds} rate=$_rate',
+        );
+      }
     }
     final oldHasVideo = oldWidget.cid > 0 ||
         (oldWidget.isBangumi && (oldWidget.epId ?? 0) > 0);
@@ -523,22 +702,42 @@ class BiliPlayerViewState extends State<BiliPlayerView> {
         oldWidget.cid <= 0 &&
         widget.cid > 0;
     if (sameBangumiCidEnriched) {
+      _progressReporter.updateContext(_buildProgressContext());
       if (_hasPlayback) {
         unawaited(_loadDanmaku());
       }
       return;
     }
+    final sameBangumiMetadataEnriched = widget.isBangumi &&
+        oldWidget.isBangumi &&
+        (oldWidget.epId ?? 0) > 0 &&
+        oldWidget.epId == widget.epId &&
+        oldWidget.cid == widget.cid &&
+        ((oldWidget.aid <= 0 && widget.aid > 0) ||
+            ((oldWidget.seasonId ?? 0) <= 0 && (widget.seasonId ?? 0) > 0));
+    if (sameUgcIdentityEnriched || sameBangumiMetadataEnriched) {
+      _progressReporter.updateContext(_buildProgressContext());
+    }
     final videoChanged = !sameUgcIdentityEnriched &&
+        !sameBangumiMetadataEnriched &&
         (oldWidget.cid != widget.cid ||
             oldWidget.bvid != widget.bvid ||
             oldWidget.aid != widget.aid ||
             oldWidget.epId != widget.epId ||
             oldWidget.isBangumi != widget.isBangumi);
     if (videoChanged && _hasVideo) {
-      // 详情首次补全 cid/epId 时沿用点击卡片传入的 startupTrace；切分P或换视频时新建打点。
+      // 详情首次补全 cid/epId 时沿用点击卡片传入的 startupTrace；切分P或换视频时先补报旧集最终进度再新建打点并复位倍速。
       if (oldHasVideo) {
+        unawaited(
+          _progressReporter.flushOnSwitch(
+            position: currentPosition,
+            duration: _effectiveDuration,
+          ),
+        );
+        _endLongPressSpeed(applyBackend: _hasPlayback, resetToNormal: true);
         _startupTrace = BiliPlaybackStartupTrace(videoKey: _traceVideoKey)
-          ..markPageInit();
+          ..markPageInit()
+          ..markRouteReady();
       }
       _degradeBannerDismissed = false;
       _resolvedSource = null;
@@ -549,6 +748,10 @@ class BiliPlayerViewState extends State<BiliPlayerView> {
       _position = widget.initialPosition;
       _duration = Duration.zero;
       _pendingStartPosition = _position > Duration.zero ? _position : null;
+      _progressReporter.startSession(
+        _buildProgressContext(),
+        initialPosition: widget.initialPosition,
+      );
       if (_hasPlayback) {
         unawaited(_loadVideoAndDanmaku(startAt: widget.initialPosition));
       }
@@ -558,6 +761,20 @@ class BiliPlayerViewState extends State<BiliPlayerView> {
   void _releasePlayback({bool rebuild = true}) {
     final backend = _activeBackend;
     if (backend == null) return;
+    unawaited(
+      _progressReporter.flushOnExit(
+        position: currentPosition,
+        duration: _effectiveDuration,
+      ),
+    );
+    if (_longPressSpeedActive) {
+      final restoreRate = _preLongPressRate ?? 1.0;
+      _longPressSpeedActive = false;
+      _preLongPressRate = null;
+      _rate = restoreRate;
+    }
+    _activeTouchPointers = 0;
+    _multiTouchInGesture = false;
     _activeBackend = null;
     _playbackOwner = null;
     _loadGeneration++;
@@ -566,6 +783,7 @@ class BiliPlayerViewState extends State<BiliPlayerView> {
     _playing = false;
     _hideControlsTimer?.cancel();
     _failoverCooldownTimer?.cancel();
+    _toastController.dismiss();
     _cancelInFlight();
     for (final sub in _subs) {
       unawaited(sub.cancel());
@@ -608,7 +826,12 @@ class BiliPlayerViewState extends State<BiliPlayerView> {
 
   @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
     _releasePlayback(rebuild: false);
+    if (_ownsProgressReporter) {
+      _progressReporter.dispose();
+    }
+    _toastController.dispose();
     unawaited(_biliSettingsSub?.cancel());
     _authService.removeListener(_onAuthChanged);
     if (_ownsAuthService) {
@@ -634,6 +857,10 @@ class BiliPlayerViewState extends State<BiliPlayerView> {
     final backend = _backend;
     if (needsNewBackend) {
       // 全屏页已接管并释放旧后端，从返回进度用新后端续播同一个视频。
+      _progressReporter.startSession(
+        _buildProgressContext(),
+        initialPosition: position ?? currentPosition,
+      );
       _rate = rate ?? _rate;
       _selectedQn = qn ?? _selectedQn;
       await backend.setRate(_rate);
@@ -776,6 +1003,7 @@ class BiliPlayerViewState extends State<BiliPlayerView> {
     Duration startAt = Duration.zero,
     bool? autoPlay,
     bool forceRefresh = false,
+    int? expectedQualityToastQn,
   }) async {
     if (!_hasPlayback) return;
     final generation = ++_loadGeneration;
@@ -839,6 +1067,10 @@ class BiliPlayerViewState extends State<BiliPlayerView> {
 
       _lastPlayUrlSource = fetched.source;
       _currentSourceFromCache = fetched.fromCache;
+      if (fetched.source == BiliPlayUrlCacheSource.network) {
+        _playUrlRequestCount++;
+        _startupTrace?.recordPlayUrlRequest();
+      }
       if (!fetched.fromCache) {
         _didRetryStaleCache = false;
       }
@@ -863,6 +1095,22 @@ class BiliPlayerViewState extends State<BiliPlayerView> {
         _selectedQn = resolved.effectiveQn;
         _diagnostic = null;
       });
+      if (result.timelengthMs > 0) {
+        _progressReporter.updateDuration(
+          Duration(milliseconds: result.timelengthMs),
+        );
+      }
+      // 若用户手动切清晰度但接口实际返回了降级档位，原地更新同一清晰度胶囊文案而不叠加。
+      if (expectedQualityToastQn != null &&
+          resolved.effectiveQn != expectedQualityToastQn) {
+        _toastController.show(
+          category: BiliPlayerToastCategory.quality,
+          message: formatBiliShortQualityLabel(
+            resolved.effectiveQn,
+            description: resolved.effectiveQualityLabel,
+          ),
+        );
+      }
       widget.onQualityChanged?.call(resolved.effectiveQn);
 
       await _openResolvedSource(
@@ -882,6 +1130,7 @@ class BiliPlayerViewState extends State<BiliPlayerView> {
         isVip: isVip,
         extraSecrets: _authService.client.currentCredentials.secretValues,
       );
+      _toastController.dismiss();
       setState(() {
         _loadingStream = false;
         _diagnostic = diagnostic;
@@ -925,7 +1174,15 @@ class BiliPlayerViewState extends State<BiliPlayerView> {
     final trace = _startupTrace;
     if (trace != null && trace.markFirstFrame()) {
       KazumiLogger().i(trace.formatLogLine());
+      trace.logDebugStagesIfEnabled();
     }
+    unawaited(
+      _progressReporter.onFirstFrame(
+        position: currentPosition,
+        duration: _effectiveDuration,
+        isPlaying: _playing,
+      ),
+    );
   }
 
   Future<void> _openResolvedSource(
@@ -950,6 +1207,9 @@ class BiliPlayerViewState extends State<BiliPlayerView> {
       _deferredOpeningErrorGeneration = -1;
       _pendingStartPosition = startAt > Duration.zero ? startAt : null;
       try {
+        _startupTrace?.markPlayerOpenStart();
+        _openMediaCount++;
+        _startupTrace?.recordOpenMedia();
         // 先静默开流，等待过程中若已被接管或退出，旧视频不会开始播放。
         await backend.openMedia(
           source.toOpenRequest(start: startAt, autoPlay: false),
@@ -1003,6 +1263,7 @@ class BiliPlayerViewState extends State<BiliPlayerView> {
           _retryAfterStaleCache(diagnostic);
           return;
         }
+        _toastController.dismiss();
         setState(() {
           _loadingStream = false;
           _diagnostic = diagnostic;
@@ -1075,17 +1336,27 @@ class BiliPlayerViewState extends State<BiliPlayerView> {
     }
 
     _lastHandledErrorGeneration = _loadGeneration;
+    if (_longPressSpeedActive) {
+      _endLongPressSpeed(applyBackend: false);
+    }
+    _toastController.dismiss();
     setState(() {
       _loadingStream = false;
       _diagnostic = diagnostic;
     });
   }
 
-  Future<void> _switchBackupLine() async {
+  Future<void> _switchBackupLine({bool showFeedback = false}) async {
     if (!_hasPlayback) return;
     final resumeAt = currentPosition;
     final current = _resolvedSource;
     if (current == null) {
+      if (showFeedback) {
+        _toastController.show(
+          category: BiliPlayerToastCategory.line,
+          message: '刷新线路',
+        );
+      }
       await _loadPlayUrl(
         preferredQn: _selectedQn,
         startAt: resumeAt,
@@ -1095,6 +1366,12 @@ class BiliPlayerViewState extends State<BiliPlayerView> {
     }
     final next = current.nextBackupLine();
     if (next == null) {
+      if (showFeedback) {
+        _toastController.show(
+          category: BiliPlayerToastCategory.line,
+          message: '刷新线路',
+        );
+      }
       // 无更多备用节点时重新拉取 playurl 刷新签名链接（绕过旧缓存）。
       await _loadPlayUrl(
         preferredQn: _selectedQn,
@@ -1102,6 +1379,12 @@ class BiliPlayerViewState extends State<BiliPlayerView> {
         forceRefresh: true,
       );
       return;
+    }
+    if (showFeedback) {
+      _toastController.show(
+        category: BiliPlayerToastCategory.line,
+        message: '切换线路',
+      );
     }
     final nextGeneration = ++_loadGeneration;
     if (_playUrlCancelToken != null && !_playUrlCancelToken!.isCancelled) {
@@ -1191,6 +1474,13 @@ class BiliPlayerViewState extends State<BiliPlayerView> {
     }
     widget.onPositionChanged?.call(value);
     _emitDanmakusForPosition(value);
+    unawaited(
+      _progressReporter.onPositionChanged(
+        value,
+        duration: _effectiveDuration,
+        isPlaying: _playing,
+      ),
+    );
   }
 
   void _emitDanmakusForPosition(Duration position) {
@@ -1267,6 +1557,11 @@ class BiliPlayerViewState extends State<BiliPlayerView> {
       _lastEmittedDanmakuSecond = -1;
     }
     setState(() {});
+    _scheduleAutoHideControls();
+    _toastController.show(
+      category: BiliPlayerToastCategory.danmaku,
+      message: formatBiliDanmakuToggleLabel(next),
+    );
   }
 
   Future<void> _seekTo(Duration target) async {
@@ -1308,11 +1603,106 @@ class BiliPlayerViewState extends State<BiliPlayerView> {
     if (picked == null || !mounted || picked == currentQn) return;
     _selectedQn = picked;
     _degradeBannerDismissed = false;
-    await _loadPlayUrl(preferredQn: picked, startAt: currentPosition);
+    final pickedOption = options.firstWhere(
+      (item) => item.qn == picked,
+      orElse: () => BiliQualityOption.forQn(picked),
+    );
+    _toastController.show(
+      category: BiliPlayerToastCategory.quality,
+      message: formatBiliShortQualityLabel(
+        picked,
+        description: pickedOption.description,
+      ),
+    );
+    await _loadPlayUrl(
+      preferredQn: picked,
+      startAt: currentPosition,
+      expectedQualityToastQn: picked,
+    );
+  }
+
+  /// 读取用户「长按倍速」设置（默认 2.0×，非法值安全回退）。
+  double _resolveLongPressSpeed() {
+    final configured = GStorage.tryGetSetting<double>(
+      SettingsKeys.defaultShortcutForwardPlaySpeed,
+    );
+    if (configured.isNaN || configured.isInfinite || configured <= 1.0) {
+      return 2.0;
+    }
+    return double.parse(configured.clamp(1.25, 4.0).toStringAsFixed(2));
+  }
+
+  /// 长按画面开始：切到临时倍速并弹出顶部常驻胶囊「2.0× 倍速播放中」。
+  void _startLongPressSpeed() {
+    if (!_hasPlayback ||
+        _loadingStream ||
+        _diagnostic != null ||
+        _longPressSpeedActive ||
+        _multiTouchInGesture ||
+        _activeTouchPointers >= 2) {
+      return;
+    }
+    final targetRate = _resolveLongPressSpeed();
+    final backend = _backend;
+    _preLongPressRate = _rate;
+    setState(() {
+      _longPressSpeedActive = true;
+      _rate = targetRate;
+    });
+    unawaited(backend.setRate(targetRate));
+    if (_biliDanmakuEnabled && _danmakuController.hasCanvasController) {
+      _danmakuController.updateDanmakuSpeed(targetRate);
+    }
+    _toastController.show(
+      category: BiliPlayerToastCategory.speed,
+      message: formatBiliLongPressSpeedLabel(targetRate),
+      persistent: true,
+    );
+  }
+
+  /// 长按松手 / 取消 / 滑出画面 / 切集：立即恢复长按前倍速（或复位至 1.0×）并收起常驻胶囊。
+  void _endLongPressSpeed({
+    bool applyBackend = true,
+    bool resetToNormal = false,
+  }) {
+    if (!_longPressSpeedActive) {
+      if (resetToNormal && (_rate - 1.0).abs() > 0.01) {
+        if (mounted) {
+          setState(() => _rate = 1.0);
+        } else {
+          _rate = 1.0;
+        }
+        if (applyBackend && _hasPlayback) {
+          unawaited(_backend.setRate(1.0));
+          if (_biliDanmakuEnabled && _danmakuController.hasCanvasController) {
+            _danmakuController.updateDanmakuSpeed(1.0);
+          }
+        }
+      }
+      return;
+    }
+    final restoreRate = resetToNormal ? 1.0 : (_preLongPressRate ?? 1.0);
+    _preLongPressRate = null;
+    _longPressSpeedActive = false;
+    _toastController.dismissPersistent(category: BiliPlayerToastCategory.speed);
+    if (mounted) {
+      setState(() => _rate = restoreRate);
+    } else {
+      _rate = restoreRate;
+    }
+    if (applyBackend && _hasPlayback) {
+      unawaited(_backend.setRate(restoreRate));
+      if (_biliDanmakuEnabled && _danmakuController.hasCanvasController) {
+        _danmakuController.updateDanmakuSpeed(restoreRate);
+      }
+    }
   }
 
   Future<void> _cycleSpeed() async {
     if (!_hasPlayback) return;
+    if (_longPressSpeedActive) {
+      _endLongPressSpeed(applyBackend: false);
+    }
     final backend = _backend;
     final currentIdx = _speedPresets.indexWhere(
       (s) => (s - _rate).abs() < 0.01,
@@ -1325,9 +1715,10 @@ class BiliPlayerViewState extends State<BiliPlayerView> {
       _danmakuController.updateDanmakuSpeed(nextRate);
     }
     if (mounted) {
-      KazumiDialog.showToast(
-        context: context,
-        message: '播放倍速 ${nextRate}x',
+      _scheduleAutoHideControls();
+      _toastController.show(
+        category: BiliPlayerToastCategory.speed,
+        message: formatBiliShortSpeedLabel(nextRate),
       );
     }
   }
@@ -1452,13 +1843,65 @@ class BiliPlayerViewState extends State<BiliPlayerView> {
               ),
             ),
 
-          // 3. 点击交互层（单击显隐控制条，双击播放/暂停）。
+          // 3. 点击与长按交互层（单击显隐控制条、双击播放/暂停、长按临时倍速）。
+          // 优先级：双击 > 滑动(超过 kTouchSlop 自动淘汰长按) > 长按临时倍速；
+          // 顶部/底部控制栏在 Stack 上层优先接收点击与滑动，互不冲突。
           if (_hasPlayback)
             Positioned.fill(
-              child: GestureDetector(
-                behavior: HitTestBehavior.translucent,
-                onTap: _toggleControls,
-                onDoubleTap: _togglePlayback,
+              child: LayoutBuilder(
+                builder: (context, constraints) {
+                  return Listener(
+                    behavior: HitTestBehavior.translucent,
+                    onPointerDown: (_) {
+                      if (_activeTouchPointers == 0) {
+                        _multiTouchInGesture = false;
+                      }
+                      _activeTouchPointers++;
+                      if (_activeTouchPointers >= 2) {
+                        _multiTouchInGesture = true;
+                        if (_longPressSpeedActive) {
+                          _endLongPressSpeed();
+                        }
+                      }
+                    },
+                    onPointerUp: (_) {
+                      if (_activeTouchPointers > 0) {
+                        _activeTouchPointers--;
+                      }
+                      if (_activeTouchPointers == 0 && _longPressSpeedActive) {
+                        _endLongPressSpeed();
+                      }
+                    },
+                    onPointerCancel: (_) {
+                      if (_activeTouchPointers > 0) {
+                        _activeTouchPointers--;
+                      }
+                      if (_longPressSpeedActive) {
+                        _endLongPressSpeed();
+                      }
+                    },
+                    child: GestureDetector(
+                      key: const ValueKey<String>('bili_player_gesture_layer'),
+                      behavior: HitTestBehavior.translucent,
+                      onTap: _toggleControls,
+                      onDoubleTap: _togglePlayback,
+                      onLongPressStart: (_) => _startLongPressSpeed(),
+                      onLongPressMoveUpdate: (details) {
+                        if (!_longPressSpeedActive) return;
+                        final pos = details.localPosition;
+                        if (pos.dx < 0 ||
+                            pos.dy < 0 ||
+                            pos.dx > constraints.maxWidth ||
+                            pos.dy > constraints.maxHeight) {
+                          // 长按中途滑出画面/屏幕边缘时立即恢复原倍速，避免松手事件丢失导致卡倍速。
+                          _endLongPressSpeed();
+                        }
+                      },
+                      onLongPressEnd: (_) => _endLongPressSpeed(),
+                      onLongPressCancel: _endLongPressSpeed,
+                    ),
+                  );
+                },
               ),
             )
           else if (_hasVideo)
@@ -1480,65 +1923,98 @@ class BiliPlayerViewState extends State<BiliPlayerView> {
               _diagnostic == null)
             const Center(child: CircularProgressIndicator(color: Colors.white)),
 
-          // 5. 清晰度降级轻提示条（未登录 480P / 非大会员降级时明确告知原因）。
-          if (showDegradeBanner)
+          // 5. 清晰度降级轻提示条（仅在控制栏显示且无轻量胶囊提示时展示，避免遮挡画面或重叠）。
+          if (showDegradeBanner && _showControls)
             Positioned(
               left: 10,
               right: 10,
-              top: _showControls ? 44 : 10,
-              child: Material(
-                key: const ValueKey<String>('bili_player_degrade_banner'),
-                color: Colors.black.withValues(alpha: 0.72),
-                borderRadius: BorderRadius.circular(10),
-                child: Padding(
-                  padding: const EdgeInsets.symmetric(
-                    horizontal: 10,
-                    vertical: 6,
-                  ),
-                  child: Row(
-                    children: [
-                      const Icon(
-                        Icons.info_outline_rounded,
-                        size: 16,
-                        color: Colors.amberAccent,
-                      ),
-                      const SizedBox(width: 6),
-                      Expanded(
-                        child: Text(
-                          degradeReason,
-                          maxLines: 2,
-                          overflow: TextOverflow.ellipsis,
-                          style: theme.textTheme.labelSmall?.copyWith(
-                            color: Colors.white,
-                          ),
-                        ),
-                      ),
-                      if (!_authService.isLoggedIn)
-                        TextButton(
-                          onPressed: _openLogin,
-                          style: TextButton.styleFrom(
-                            foregroundColor: Colors.amberAccent,
-                            visualDensity: VisualDensity.compact,
-                            padding: const EdgeInsets.symmetric(horizontal: 6),
-                          ),
-                          child: const Text('去登录'),
-                        ),
-                      IconButton(
-                        tooltip: '关闭提示',
-                        visualDensity: VisualDensity.compact,
-                        onPressed: () =>
-                            setState(() => _degradeBannerDismissed = true),
-                        icon: const Icon(
-                          Icons.close_rounded,
+              top: 44,
+              child: ListenableBuilder(
+                listenable: _toastController,
+                builder: (context, child) {
+                  if (_toastController.current != null) {
+                    return const SizedBox.shrink();
+                  }
+                  return child!;
+                },
+                child: Material(
+                  key: const ValueKey<String>('bili_player_degrade_banner'),
+                  color: Colors.black.withValues(alpha: 0.72),
+                  borderRadius: BorderRadius.circular(10),
+                  child: Padding(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 10,
+                      vertical: 6,
+                    ),
+                    child: Row(
+                      children: [
+                        const Icon(
+                          Icons.info_outline_rounded,
                           size: 16,
-                          color: Colors.white70,
+                          color: Colors.amberAccent,
                         ),
-                      ),
-                    ],
+                        const SizedBox(width: 6),
+                        Expanded(
+                          child: Text(
+                            degradeReason,
+                            maxLines: 2,
+                            overflow: TextOverflow.ellipsis,
+                            style: theme.textTheme.labelSmall?.copyWith(
+                              color: Colors.white,
+                            ),
+                          ),
+                        ),
+                        if (!_authService.isLoggedIn)
+                          TextButton(
+                            onPressed: _openLogin,
+                            style: TextButton.styleFrom(
+                              foregroundColor: Colors.amberAccent,
+                              visualDensity: VisualDensity.compact,
+                              padding: const EdgeInsets.symmetric(horizontal: 6),
+                            ),
+                            child: const Text('去登录'),
+                          ),
+                        IconButton(
+                          tooltip: '关闭提示',
+                          visualDensity: VisualDensity.compact,
+                          onPressed: () =>
+                              setState(() => _degradeBannerDismissed = true),
+                          icon: const Icon(
+                            Icons.close_rounded,
+                            size: 16,
+                            color: Colors.white70,
+                          ),
+                        ),
+                      ],
+                    ),
                   ),
                 ),
               ),
             ),
+
+          // 5.5 轻量设置切换胶囊提示（顶部靠边、单行短文本、不遮挡中心与底部字幕安全区）。
+          Positioned(
+            top: BiliPlayerLightToast.resolveTopInset(
+              isFullscreen: widget.isFullscreen,
+              showControls: _showControls,
+            ),
+            left: 16,
+            right: 16,
+            child: ListenableBuilder(
+              listenable: _toastController,
+              builder: (context, _) {
+                final entry = _toastController.current;
+                if (entry == null || !_hasPlayback || _diagnostic != null) {
+                  return const SizedBox.shrink();
+                }
+                return BiliPlayerLightToast(
+                  entry: entry,
+                  isFullscreen: widget.isFullscreen,
+                  showControls: _showControls,
+                );
+              },
+            ),
+          ),
 
           // 6. 可诊断错误遮罩（403 / 404 / 需要登录 / 需要大会员 / 线路不可用）。
           if (_hasPlayback && _diagnostic != null)
@@ -1637,7 +2113,9 @@ class BiliPlayerViewState extends State<BiliPlayerView> {
                 IconButton(
                   key: const ValueKey<String>('bili_player_switch_line'),
                   tooltip: '切换线路 / 刷新流',
-                  onPressed: () => unawaited(_switchBackupLine()),
+                  onPressed: () => unawaited(
+                    _switchBackupLine(showFeedback: true),
+                  ),
                   icon: const Icon(
                     Icons.swap_horiz_rounded,
                     color: Colors.white,
@@ -1791,16 +2269,7 @@ class BiliPlayerViewState extends State<BiliPlayerView> {
                       key: const ValueKey<String>('bili_player_fullscreen_btn'),
                       tooltip: widget.isFullscreen ? '退出全屏' : '全屏播放',
                       visualDensity: VisualDensity.compact,
-                      onPressed: () {
-                        if (widget.isFullscreen) {
-                          unawaited(
-                            SystemChrome.setEnabledSystemUIMode(
-                              SystemUiMode.edgeToEdge,
-                            ),
-                          );
-                        }
-                        widget.onToggleFullscreen!();
-                      },
+                      onPressed: widget.onToggleFullscreen,
                       icon: Icon(
                         widget.isFullscreen
                             ? Icons.fullscreen_exit_rounded

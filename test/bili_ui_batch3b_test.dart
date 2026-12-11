@@ -826,13 +826,11 @@ void main() {
       );
     });
 
-    testWidgets('全屏退出先释放后端，详情页恢复同一视频的进度、倍速和暂停状态', (tester) async {
+    testWidgets('全屏进出复用同一后端且不重新 open，保持进度、倍速和暂停状态连续', (tester) async {
       final auth = BiliAuthService(store: _InMemoryStore());
       addTearDown(auth.dispose);
-      final inline = _FakePlayerBackend();
-      final fullscreen = _FakePlayerBackend();
-      final resumed = _FakePlayerBackend();
-      final backends = [inline, fullscreen, resumed].iterator;
+      final sharedBackend = _FakePlayerBackend();
+      var createCount = 0;
       await tester.pumpWidget(
         _wrapMaterial(
           BiliVideoDetailPage(
@@ -845,33 +843,40 @@ void main() {
             videoService: _playableVideoService(auth),
             danmakuService: _FakeDanmakuService(auth.client),
             backendFactory: () {
-              expect(backends.moveNext(), isTrue);
-              return backends.current;
+              createCount++;
+              return sharedBackend;
             },
           ),
         ),
       );
       await tester.pumpAndSettle();
-      inline.emitPosition(const Duration(seconds: 12));
+      expect(createCount, 1);
+      sharedBackend.emitPosition(const Duration(seconds: 12));
       await tester.pump();
       await tester.tap(find.byTooltip('全屏播放'));
       await tester.pumpAndSettle();
-      expect(inline.calls, ['open', 'play', 'stop', 'dispose']);
-      expect(fullscreen.playing, isTrue);
-      expect(fullscreen.openRequests.single.start, const Duration(seconds: 12));
+      // 进入全屏不销毁/重建后端，不重新 open 媒体。
+      expect(createCount, 1);
+      expect(sharedBackend.calls, ['open', 'play']);
+      expect(sharedBackend.openRequests.length, 1);
+      expect(sharedBackend.playing, isTrue);
+      expect(sharedBackend.position, const Duration(seconds: 12));
 
       await tester.tap(find.byKey(const ValueKey('bili_player_speed_btn')));
       await tester.tap(find.byTooltip('暂停'));
-      fullscreen.emitPosition(const Duration(seconds: 34));
+      sharedBackend.emitPosition(const Duration(seconds: 34));
       await tester.pump();
       await tester.binding.handlePopRoute();
       await tester.pumpAndSettle();
 
-      expect(fullscreen.calls, ['open', 'play', 'stop', 'dispose']);
-      expect(resumed.calls, ['open']);
-      expect(resumed.playing, isFalse);
-      expect(resumed.rate, 1.25);
-      expect(resumed.openRequests.single.start, const Duration(seconds: 34));
+      // 退出全屏仍复用同一后端，无 stop/dispose/重新 open，倍速/暂停/进度完全连续。
+      expect(createCount, 1);
+      expect(sharedBackend.calls, ['open', 'play']);
+      expect(sharedBackend.openRequests.length, 1);
+      expect(sharedBackend.disposed, isFalse);
+      expect(sharedBackend.playing, isFalse);
+      expect(sharedBackend.rate, 1.25);
+      expect(sharedBackend.position, const Duration(seconds: 34));
     });
   });
 

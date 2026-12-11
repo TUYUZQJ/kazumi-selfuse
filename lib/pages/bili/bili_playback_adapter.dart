@@ -10,6 +10,7 @@ import 'dart:async';
 import 'dart:io';
 
 import 'package:dio/dio.dart';
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:kazumi/services/bili/bili_client.dart';
 import 'package:kazumi/services/bili/bili_models.dart';
@@ -24,7 +25,7 @@ import 'package:media_kit/media_kit.dart';
 import 'package:media_kit_video/media_kit_video.dart';
 
 // ============================================================================
-// 播放启动耗时打点（点卡片 → playurl → openMedia → 首帧）
+// 播放启动耗时打点（tapStart → routeReady → playUrlReady → playerOpenStart → firstFrame）
 // ============================================================================
 
 /// B 站播放启动阶段打点器（基于单调 [Stopwatch] 量化各阶段耗时与预取/预热命中率）。
@@ -37,20 +38,67 @@ class BiliPlaybackStartupTrace {
   final String videoKey;
   final Stopwatch _stopwatch;
 
+  /// 卡片点击时刻（固定为单调计时起点 `0ms`）。
+  final int tapStartMs = 0;
+
+  /// 详情页/播放页首帧渲染完成时刻（`tapStart → routeReady`）。
+  int? routeReadyMs;
+
   int? pageInitMs;
   int? warmUpStartedMs;
   int? playUrlReadyMs;
+
+  /// 开始调用 `backend.openMedia()` 的时刻（`playUrlReady → playerOpenStart`）。
+  int? playerOpenStartMs;
+
   int? openDoneMs;
   int? firstFrameMs;
 
   bool playUrlCacheHit = false;
   bool playUrlInFlightJoined = false;
+  bool detailPrefetchHit = false;
   bool playerWarmedUp = false;
   int? selectedAudioId;
   String selectedAudioCodecs = '';
   int selectedAudioBandwidth = 0;
 
+  /// 全屏切换零重载自检计数器。
+  int playUrlRequestCount = 0;
+  int openMediaCount = 0;
+  int fullscreenToggleCount = 0;
+
   int get elapsedMs => _stopwatch.elapsedMilliseconds;
+
+  /// 段 1：`tapStart → routeReady`（路由跳转与首帧构建耗时）。
+  int? get tapToRouteReadyMs => routeReadyMs;
+
+  /// 段 2：`routeReady → playUrlReady`（页面首帧后等待 playurl 的耗时；预取提前完成时可为 `<= 0`）。
+  int? get routeReadyToPlayUrlReadyMs {
+    final route = routeReadyMs;
+    final playUrl = playUrlReadyMs;
+    if (route == null || playUrl == null) return null;
+    return playUrl - route;
+  }
+
+  /// 段 3：`playUrlReady → playerOpenStart`（解析源与进入 `openMedia` 之前的调度耗时）。
+  int? get playUrlReadyToPlayerOpenStartMs {
+    final playUrl = playUrlReadyMs;
+    final openStart = playerOpenStartMs;
+    if (playUrl == null || openStart == null) return null;
+    return openStart - playUrl;
+  }
+
+  /// 段 4：`playerOpenStart → firstFrame`（`Player.open()`、音轨挂载与首帧出画耗时）。
+  int? get playerOpenStartToFirstFrameMs {
+    final openStart = playerOpenStartMs;
+    final first = firstFrameMs;
+    if (openStart == null || first == null) return null;
+    return first - openStart;
+  }
+
+  void markRouteReady() {
+    routeReadyMs ??= _stopwatch.elapsedMilliseconds;
+  }
 
   void markPageInit() {
     pageInitMs ??= _stopwatch.elapsedMilliseconds;
@@ -68,6 +116,22 @@ class BiliPlaybackStartupTrace {
     playUrlReadyMs ??= _stopwatch.elapsedMilliseconds;
     playUrlCacheHit = cacheHit;
     playUrlInFlightJoined = inFlightJoined;
+  }
+
+  void markPlayerOpenStart() {
+    playerOpenStartMs ??= _stopwatch.elapsedMilliseconds;
+  }
+
+  void recordPlayUrlRequest() {
+    playUrlRequestCount++;
+  }
+
+  void recordOpenMedia() {
+    openMediaCount++;
+  }
+
+  void recordFullscreenToggle() {
+    fullscreenToggleCount++;
   }
 
   void recordSelectedAudio({
@@ -96,14 +160,34 @@ class BiliPlaybackStartupTrace {
     return true;
   }
 
+  /// 输出四段拆分耗时，仅用于在 debug 模式下定位真实启动瓶颈。
+  String formatStageBreakdown() {
+    return 'BiliPlayer[startup-stages]: key=$videoKey '
+        'tap->route=${tapToRouteReadyMs ?? -1}ms '
+        'route->playUrl=${routeReadyToPlayUrlReadyMs ?? -1}ms '
+        'playUrl->openStart=${playUrlReadyToPlayerOpenStartMs ?? -1}ms '
+        'openStart->firstFrame=${playerOpenStartToFirstFrameMs ?? -1}ms '
+        'total=${firstFrameMs ?? -1}ms '
+        'cacheHit=$playUrlCacheHit inFlightJoined=$playUrlInFlightJoined '
+        'detailPrefetchHit=$detailPrefetchHit warmedUp=$playerWarmedUp';
+  }
+
+  /// 仅在 debug 模式下输出各段耗时日志（绝不包含 Cookie 或敏感字段）。
+  void logDebugStagesIfEnabled() {
+    if (!kDebugMode) return;
+    KazumiLogger().d(formatStageBreakdown());
+  }
+
   String formatLogLine() {
     final codecLabel =
         selectedAudioCodecs.isEmpty ? 'unknown' : selectedAudioCodecs;
     return 'BiliPlayer[startup]: key=$videoKey '
         'cacheHit=$playUrlCacheHit inFlightJoined=$playUrlInFlightJoined '
         'warmedUp=$playerWarmedUp '
+        'routeReady=${routeReadyMs ?? -1}ms '
         'pageInit=${pageInitMs ?? -1}ms '
         'playUrlReady=${playUrlReadyMs ?? -1}ms '
+        'playerOpenStart=${playerOpenStartMs ?? -1}ms '
         'openDone=${openDoneMs ?? -1}ms '
         'firstFrame=${firstFrameMs ?? -1}ms '
         'audioId=${selectedAudioId ?? -1} '
@@ -828,6 +912,9 @@ class BiliDashMpvCommandPlan {
       'user-agent': userAgent,
       'cache': 'yes',
       'cache-secs': request.isLive ? '10' : '90',
+      // 关闭自动扫描外部字幕/音轨，避免 libmpv 首帧前做无意义的远程路径探测。
+      'sub-auto': 'no',
+      'audio-file-auto': 'no',
       // 统一做立体声下混并归一化，避免 5.1/空间音轨导致背景音/人声比例异常。
       'audio-channels': 'stereo',
       'audio-normalize-downmix': 'yes',
@@ -920,12 +1007,27 @@ class MediaKitBiliPlayerBackend
         BiliAudioBoostBackend {
   MediaKitBiliPlayerBackend();
 
+  /// 进程级缓存播放器临时目录，避免每次新建播放器都跨 MethodChannel 重复查询。
+  static Future<String?>? _cachedTempPathFuture;
+
+  static Future<String?> _resolveTempPath() {
+    return _cachedTempPathFuture ??= () async {
+      try {
+        final path = await getPlayerTempPath();
+        return path.isNotEmpty ? path : null;
+      } catch (_) {
+        return null;
+      }
+    }();
+  }
+
   Player? _player;
   VideoController? _videoController;
   final ValueNotifier<VideoController?> _videoControllerNotifier =
       ValueNotifier<VideoController?>(null);
   Future<Player>? _initFuture;
   final AsyncSerialQueue _openQueue = AsyncSerialQueue();
+  final Map<String, String> _appliedProperties = <String, String>{};
   int _openEpoch = 0;
   bool _disposed = false;
   bool _initialized = false;
@@ -1111,71 +1213,40 @@ class MediaKitBiliPlayerBackend
 
     final platform = player.platform;
     if (platform is NativePlayer) {
-      String? tempPath;
-      try {
-        tempPath = await getPlayerTempPath();
-      } catch (_) {}
-      if (_disposed) {
-        throw StateError('MediaKitBiliPlayerBackend has been disposed');
-      }
-      if (tempPath != null && tempPath.isNotEmpty) {
-        try {
-          await platform.setProperty('demuxer-cache-dir', tempPath);
-        } catch (_) {}
-      }
+      final tempPath = await _resolveTempPath();
       if (_disposed) {
         throw StateError('MediaKitBiliPlayerBackend has been disposed');
       }
       final initProps = <String, String>{
+        if (tempPath != null && tempPath.isNotEmpty)
+          'demuxer-cache-dir': tempPath,
+        'sub-auto': 'no',
+        'audio-file-auto': 'no',
         'audio-channels': 'stereo',
         'audio-normalize-downmix': 'yes',
         'volume-max': kAudioBoostVolumeMaxPercent.toString(),
         'af': BiliDashMpvCommandPlan.buildAudioFilter(),
+        if (Platform.isAndroid)
+          'ao': androidOpenSLES ? 'opensles' : 'audiotrack',
       };
-      for (final entry in initProps.entries) {
-        if (_disposed) {
-          throw StateError('MediaKitBiliPlayerBackend has been disposed');
-        }
-        try {
-          await platform.setProperty(entry.key, entry.value);
-        } catch (_) {}
+      final proxyUrl = _resolveConfiguredProxyUrl();
+      if (proxyUrl != null) {
+        initProps['http-proxy'] = proxyUrl;
       }
-      if (_disposed) {
-        throw StateError('MediaKitBiliPlayerBackend has been disposed');
-      }
-      if (Platform.isAndroid) {
-        try {
-          await platform.setProperty(
-            'ao',
-            androidOpenSLES ? 'opensles' : 'audiotrack',
-          );
-        } catch (_) {}
-      }
-      if (_disposed) {
-        throw StateError('MediaKitBiliPlayerBackend has been disposed');
-      }
-      await _applyProxyIfConfigured(platform);
+      // 并发下发独立 mpv 初始属性，消除 8+ 次串行 FFI/IPC 往返阻塞预热。
+      await _setNativePropertiesBatch(platform, initProps);
     }
 
     if (_disposed) {
       throw StateError('MediaKitBiliPlayerBackend has been disposed');
     }
-    await player.setPlaylistMode(PlaylistMode.none);
-    if (_disposed) {
-      throw StateError('MediaKitBiliPlayerBackend has been disposed');
-    }
-    if ((_rate - 1.0).abs() > 0.001) {
-      try {
-        await player.setRate(_rate);
-      } catch (_) {}
-      if (_disposed) {
-        throw StateError('MediaKitBiliPlayerBackend has been disposed');
-      }
-    }
-    // 明确确保初始播放音量为 100.0（即 1.0 原生响度，不被压低）。
-    try {
-      await player.setVolume(_volume);
-    } catch (_) {}
+    await Future.wait<void>(<Future<void>>[
+      player.setPlaylistMode(PlaylistMode.none),
+      if ((_rate - 1.0).abs() > 0.001)
+        player.setRate(_rate).catchError((Object _) {}),
+      // 明确确保初始播放音量为 100.0（即 1.0 原生响度，不被压低）。
+      player.setVolume(_volume).catchError((Object _) {}),
+    ]);
     if (_disposed) {
       throw StateError('MediaKitBiliPlayerBackend has been disposed');
     }
@@ -1183,23 +1254,16 @@ class MediaKitBiliPlayerBackend
     return player;
   }
 
-  Future<void> _applyProxyIfConfigured(NativePlayer platform) async {
+  String? _resolveConfiguredProxyUrl() {
     try {
       final proxyEnable = GStorage.tryGetSetting(SettingsKeys.proxyEnable);
       if (proxyEnable) {
         final proxyUrl = GStorage.tryGetSetting(SettingsKeys.proxyUrl);
-        final formatted = ProxyUtils.getFormattedProxyUrl(proxyUrl);
-        if (formatted != null) {
-          await platform.setProperty('http-proxy', formatted);
-          return;
-        }
+        return ProxyUtils.getFormattedProxyUrl(proxyUrl);
       } else if (SystemProxyService.isActive) {
         final proxy = SystemProxyService.proxyFor('https');
         if (proxy != null) {
-          await platform.setProperty(
-            'http-proxy',
-            'http://${proxy.$1}:${proxy.$2}',
-          );
+          return 'http://${proxy.$1}:${proxy.$2}';
         }
       }
     } catch (e) {
@@ -1207,6 +1271,35 @@ class MediaKitBiliPlayerBackend
         'BiliPlayer: failed to configure http-proxy',
         error: redactBiliSecrets(e.toString()),
       );
+    }
+    return null;
+  }
+
+  Future<void> _setNativePropertiesBatch(
+    NativePlayer platform,
+    Map<String, String> properties, {
+    bool skipUnchanged = false,
+  }) async {
+    final futures = <Future<void>>[];
+    for (final entry in properties.entries) {
+      if (skipUnchanged && _appliedProperties[entry.key] == entry.value) {
+        continue;
+      }
+      futures.add(() async {
+        if (_disposed) return;
+        try {
+          await platform.setProperty(entry.key, entry.value);
+          _appliedProperties[entry.key] = entry.value;
+        } catch (e) {
+          KazumiLogger().w(
+            'BiliPlayer: failed to set mpv property ${entry.key}',
+            error: redactBiliSecrets(e.toString()),
+          );
+        }
+      }());
+    }
+    if (futures.isNotEmpty) {
+      await Future.wait<void>(futures);
     }
   }
 
@@ -1223,17 +1316,13 @@ class MediaKitBiliPlayerBackend
       var attachedViaAudioFiles = false;
 
       if (platform is NativePlayer) {
-        for (final entry in plan.properties.entries) {
-          if (_disposed || epoch != _openEpoch) return;
-          try {
-            await platform.setProperty(entry.key, entry.value);
-          } catch (e) {
-            KazumiLogger().w(
-              'BiliPlayer: failed to set mpv property ${entry.key}',
-              error: redactBiliSecrets(e.toString()),
-            );
-          }
-        }
+        // 跳过与初始化完全一致的静态属性，其余属性并行下发，避免首帧前串行 IPC 堆积。
+        await _setNativePropertiesBatch(
+          platform,
+          plan.properties,
+          skipUnchanged: true,
+        );
+        if (_disposed || epoch != _openEpoch) return;
         try {
           for (final cmd in plan.commands) {
             if (_disposed || epoch != _openEpoch) return;
@@ -1269,38 +1358,41 @@ class MediaKitBiliPlayerBackend
       );
 
       if (_disposed || epoch != _openEpoch) return;
-      if (platform is NativePlayer) {
-        // 与主播放器对齐：open() 后再次同步音量上限、立体声下混与全局音量增强滤镜，防止新轨加载重置滤镜链。
-        for (final key in const <String>[
-          'audio-channels',
-          'audio-normalize-downmix',
-          'volume-max',
-          'af',
-        ]) {
-          if (_disposed || epoch != _openEpoch) return;
-          final val = plan.properties[key];
-          if (val != null) {
-            try {
-              await platform.setProperty(key, val);
-            } catch (_) {}
-          }
-        }
-      }
-      if (_disposed || epoch != _openEpoch) return;
-      try {
-        await player.setVolume(_volume);
-      } catch (_) {}
-
-      if (_disposed || epoch != _openEpoch) return;
       if (plan.fallbackAudioTrackUri != null && !attachedViaAudioFiles) {
-        // 兜底：若当前 mpv 环境不支持 `change-list audio-files`，使用 `audio-add` 挂载外挂音轨。
-        await player.setAudioTrack(
-          AudioTrack.uri(
-            plan.fallbackAudioTrackUri!,
-            title: 'BiliAudio',
-            language: 'zh',
-          ),
+        // 兜底：若当前 mpv 环境不支持 `change-list audio-files`，使用 `audio-add` 挂载外挂音轨；
+        // 异步挂载不阻塞视频首帧起播。
+        unawaited(
+          player
+              .setAudioTrack(
+                AudioTrack.uri(
+                  plan.fallbackAudioTrackUri!,
+                  title: 'BiliAudio',
+                  language: 'zh',
+                ),
+              )
+              .catchError((Object _) {}),
         );
+      }
+
+      // 异步校验滤镜链与音量（不阻塞 openMedia 返回与 play() 首帧渲染）。
+      if (platform is NativePlayer) {
+        final postOpenProps = <String, String>{
+          for (final key in const <String>[
+            'audio-channels',
+            'audio-normalize-downmix',
+            'volume-max',
+            'af',
+          ])
+            if (plan.properties[key] != null) key: plan.properties[key]!,
+        };
+        unawaited(() async {
+          if (_disposed || epoch != _openEpoch) return;
+          await _setNativePropertiesBatch(platform, postOpenProps);
+          if (_disposed || epoch != _openEpoch) return;
+          try {
+            await player.setVolume(_volume);
+          } catch (_) {}
+        }());
       }
     });
   }
@@ -1338,22 +1430,15 @@ class MediaKitBiliPlayerBackend
     if (player == null) return;
     final platform = player.platform;
     if (platform is! NativePlayer) return;
-    try {
-      await platform.setProperty(
-        'volume-max',
-        kAudioBoostVolumeMaxPercent.toString(),
-      );
-      if (_disposed) return;
-      await platform.setProperty(
-        'af',
-        BiliDashMpvCommandPlan.buildAudioFilter(),
-      );
-    } catch (e) {
-      KazumiLogger().w(
-        'BiliPlayer: failed to apply audio boost at runtime',
-        error: redactBiliSecrets(e.toString()),
-      );
-    }
+    final maxVol = kAudioBoostVolumeMaxPercent.toString();
+    final filter = BiliDashMpvCommandPlan.buildAudioFilter();
+    await _setNativePropertiesBatch(
+      platform,
+      <String, String>{
+        'volume-max': maxVol,
+        'af': filter,
+      },
+    );
   }
 
   @override

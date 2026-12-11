@@ -5,12 +5,14 @@ import 'dart:typed_data';
 
 import 'package:dio/dio.dart';
 import 'package:kazumi/services/network/service_host.dart';
+import 'package:kazumi/services/storage/storage.dart';
 import 'package:kazumi/services/update/update_http_client.dart';
 import 'package:kazumi/services/update/update_manifest.dart';
 import 'package:kazumi/utils/version.dart';
 
 const String defaultUpdateManifestFileName = 'update.json';
-const Duration defaultUpdateProbeTimeout = Duration(seconds: 3);
+const Duration defaultUpdateProbeTimeout = Duration(seconds: 10);
+const Duration updateProbeRetryDelay = Duration(milliseconds: 800);
 const int defaultMaxReachableUpdateSources = 3;
 const int _maxManifestResponseBytes = 512 * 1024;
 
@@ -344,6 +346,7 @@ class UpdateSourceProbeResult {
     this.latency,
     this.manifest,
     this.invalidField,
+    this.attempts = 1,
   });
 
   final String sourceUrl;
@@ -353,12 +356,26 @@ class UpdateSourceProbeResult {
   final int? statusCode;
   final Duration? latency;
   final UpdateManifest? manifest;
+  final int attempts;
 
   /// 当 `status == invalidManifest` 时记录出错字段名（例如 `apkUrl`）。
   final String? invalidField;
 
   bool get isReachable =>
       status == UpdateSourceProbeStatus.reachable && manifest != null;
+
+  UpdateSourceProbeResult _afterRetry(Duration elapsed) =>
+      UpdateSourceProbeResult(
+        sourceUrl: sourceUrl,
+        manifestUrl: manifestUrl,
+        status: status,
+        reason: reason,
+        statusCode: statusCode,
+        latency: elapsed,
+        manifest: manifest,
+        invalidField: invalidField,
+        attempts: 2,
+      );
 
   String get statusLabel {
     switch (status) {
@@ -369,11 +386,11 @@ class UpdateSourceProbeResult {
       case UpdateSourceProbeStatus.connectionRefused:
         return '拒绝连接';
       case UpdateSourceProbeStatus.dnsError:
-        return '无法解析地址';
+        return 'DNS 解析失败';
       case UpdateSourceProbeStatus.networkError:
         return '网络不可达';
       case UpdateSourceProbeStatus.certificateError:
-        return '证书错误';
+        return 'TLS 连接失败';
       case UpdateSourceProbeStatus.httpError:
         return statusCode != null ? 'HTTP $statusCode' : '服务异常';
       case UpdateSourceProbeStatus.invalidManifest:
@@ -396,20 +413,22 @@ class UpdateSourceProbeResult {
         other.statusCode == statusCode &&
         other.latency == latency &&
         other.manifest == manifest &&
-        other.invalidField == invalidField;
+        other.invalidField == invalidField &&
+        other.attempts == attempts;
   }
 
   @override
   int get hashCode => Object.hash(
-        sourceUrl,
-        manifestUrl,
-        status,
-        reason,
-        statusCode,
-        latency,
-        manifest,
-        invalidField,
-      );
+    sourceUrl,
+    manifestUrl,
+    status,
+    reason,
+    statusCode,
+    latency,
+    manifest,
+    invalidField,
+    attempts,
+  );
 
   @override
   String toString() {
@@ -479,6 +498,35 @@ class UpdateSourceProber {
 
   final UpdateSingleSourceProbeCallback? _probeOverride;
   final HttpClient Function(Uri uri)? _httpClientFactory;
+  final _clients = <bool, HttpClient>{};
+  (bool, bool, String)? _proxySettings;
+
+  /// 网络或代理切换后放弃旧连接池，允许已经发出的请求收尾。
+  void closeIdleConnections() {
+    for (final client in _clients.values) {
+      client.close();
+    }
+    _clients.clear();
+  }
+
+  HttpClient _pooledClient(Uri uri) {
+    final proxySettings = (
+      GStorage.isSettingReady,
+      GStorage.tryGetSetting(SettingsKeys.proxyEnable),
+      GStorage.tryGetSetting(SettingsKeys.proxyUrl),
+    );
+    if (_proxySettings != proxySettings) {
+      closeIdleConnections();
+      _proxySettings = proxySettings;
+    }
+    return _clients.putIfAbsent(
+      shouldBypassUpdateProxy(uri),
+      () => createUpdateHttpClient(
+        uri,
+        connectionTimeout: defaultUpdateProbeTimeout,
+      )..idleTimeout = const Duration(seconds: 45),
+    );
+  }
 
   Future<UpdateSourceProbeResult> probeUrl(
     String rawUrl, {
@@ -496,19 +544,26 @@ class UpdateSourceProber {
       );
     }
 
-    if (_probeOverride != null) {
-      return _probeOverride(
-        normalized,
-        timeout: timeout,
-        cancelToken: cancelToken,
-      );
+    Future<UpdateSourceProbeResult> attempt() =>
+        (_probeOverride ?? _probeHttpManifest)(
+          normalized,
+          timeout: timeout,
+          cancelToken: cancelToken,
+        );
+
+    final stopwatch = Stopwatch()..start();
+    final first = await attempt();
+    if (first.status != UpdateSourceProbeStatus.timeout ||
+        cancelToken?.isCancelled == true) {
+      return first;
     }
 
-    return _probeHttpManifest(
-      normalized,
-      timeout: timeout,
-      cancelToken: cancelToken,
-    );
+    await Future<void>.delayed(updateProbeRetryDelay);
+    if (cancelToken?.isCancelled == true) {
+      return first;
+    }
+    final second = await attempt();
+    return second._afterRetry(stopwatch.elapsed);
   }
 
   /// 比较两个可达更新源的结果，返回版本更高的那一个；
@@ -539,13 +594,13 @@ class UpdateSourceProber {
     return currentBest;
   }
 
-  /// 探测候选更新源并选出版本最高的可达清单。
+  /// 探测候选更新源，结果顺序始终与源优先级一致。
   ///
-  /// - `probeAll == false`（默认）：按优先级顺序依次探测，命中有效清单后继续核对后续源
+  /// - `probeAll == false`（默认）：按优先级核对有效清单
   ///   （最多核对 [maxReachableSources] 个有效可达源，默认 3 个），取 `buildNumber` 最大者；
-  ///   若提供了 [currentVersion] 且已核对的源均不高于当前版本，则继续核对剩余源，确保「全部源都无更新才判定已是最新」。
+  ///   若提供了 [currentVersion]，并行发起探测。已核对的源均不高于当前版本时，继续核对剩余源。
   ///   仅当版本相同时按原有优先级（局域网/自建优先）取先命中的源，避免较旧但可达的源屏蔽新版。
-  /// - `probeAll == true`：并发探测全部候选源，在所有有效结果中同样按「最大版本优先、同版本按优先级」选出最佳源。
+  /// - `probeAll == true`：并行探测全部候选源，选中优先级最高的可用源。
   Future<UpdateSourceProbeReport> probeSources(
     Iterable<String> rawSources, {
     Duration timeout = defaultUpdateProbeTimeout,
@@ -562,38 +617,30 @@ class UpdateSourceProber {
       );
     }
 
+    Future<UpdateSourceProbeResult> probe(String candidate) =>
+        _probeSingleSafe(candidate, timeout: timeout, cancelToken: cancelToken);
+
     if (probeAll) {
-      final results = await Future.wait<UpdateSourceProbeResult>(
-        candidates.map(
-          (candidate) => _probeSingleSafe(
-            candidate,
-            timeout: timeout,
-            cancelToken: cancelToken,
-          ),
-        ),
-      );
-      UpdateSourceProbeResult? selected;
-      for (final result in results) {
-        selected = _pickBetterReachableResult(selected, result);
-      }
+      final results = await Future.wait(candidates.map(probe));
       return UpdateSourceProbeReport(
         results: List<UpdateSourceProbeResult>.unmodifiable(results),
-        selectedResult: selected,
+        selectedResult: results
+            .where((result) => result.isReachable)
+            .firstOrNull,
       );
     }
 
+    final pending = currentVersion == null || cancelToken?.isCancelled == true
+        ? null
+        : candidates.map(probe).toList(growable: false);
     final results = <UpdateSourceProbeResult>[];
     UpdateSourceProbeResult? bestReachable;
     var reachableCount = 0;
-    for (final candidate in candidates) {
+    for (var i = 0; i < candidates.length; i++) {
       if (cancelToken?.isCancelled == true) {
         break;
       }
-      final result = await _probeSingleSafe(
-        candidate,
-        timeout: timeout,
-        cancelToken: cancelToken,
-      );
+      final result = await (pending?[i] ?? probe(candidates[i]));
       results.add(result);
       if (result.isReachable) {
         reachableCount++;
@@ -656,15 +703,18 @@ class UpdateSourceProber {
       );
     }
 
-    final clientFactory = _httpClientFactory ??
-        (Uri uri) => createUpdateHttpClient(uri, connectionTimeout: timeout);
-    final client = clientFactory(manifestUri);
+    final usePool =
+        _httpClientFactory == null && timeout <= defaultUpdateProbeTimeout;
+    final client = usePool
+        ? _pooledClient(manifestUri)
+        : (_httpClientFactory?.call(manifestUri) ??
+              createUpdateHttpClient(manifestUri, connectionTimeout: timeout));
 
     var timedOut = false;
     var cancelled = false;
-    var closed = false;
     var finished = false;
     var forceClose = false;
+    int? responseStatusCode;
     HttpClientRequest? activeRequest;
     final abortCompleter = Completer<void>();
 
@@ -676,12 +726,6 @@ class UpdateSourceProber {
       try {
         activeRequest?.abort();
       } catch (_) {}
-      if (!closed) {
-        closed = true;
-        try {
-          client.close(force: true);
-        } catch (_) {}
-      }
       if (!abortCompleter.isCompleted) {
         abortCompleter.complete();
       }
@@ -708,7 +752,7 @@ class UpdateSourceProber {
 
     try {
       final request = await _raceAbort<HttpClientRequest>(
-        client.getUrl(manifestUri).timeout(timeout),
+        client.getUrl(manifestUri),
         abortCompleter.future,
         onLateValue: (req) {
           try {
@@ -721,7 +765,7 @@ class UpdateSourceProber {
       request.headers.set(HttpHeaders.cacheControlHeader, 'no-cache');
 
       final response = await _raceAbort<HttpClientResponse>(
-        request.close().timeout(remainingTimeout()),
+        request.close(),
         abortCompleter.future,
         onLateValue: (res) {
           unawaited(_discardResponse(res));
@@ -729,9 +773,15 @@ class UpdateSourceProber {
       );
       activeRequest = null;
 
-      final statusCode = response.statusCode;
+      final statusCode = responseStatusCode = response.statusCode;
       if (statusCode != HttpStatus.ok) {
-        unawaited(_discardResponse(response));
+        // 限量读完错误响应，以便服务端允许时下次探测复用连接。
+        _readResponseBytesLimited(
+          response,
+          maxBytes: _maxManifestResponseBytes,
+          timeout: remainingTimeout(),
+          abortSignal: abortCompleter.future,
+        ).ignore();
         stopwatch.stop();
         final reason = switch (statusCode) {
           404 => '未找到更新清单 (HTTP 404)',
@@ -816,6 +866,7 @@ class UpdateSourceProber {
           sourceUrl: normalizedSourceUrl,
           manifestUrl: manifestUrl,
           status: UpdateSourceProbeStatus.timeout,
+          statusCode: responseStatusCode,
           latency: stopwatch.elapsed,
           reason: '超时',
         );
@@ -845,6 +896,7 @@ class UpdateSourceProber {
         sourceUrl: normalizedSourceUrl,
         manifestUrl: manifestUrl,
         status: UpdateSourceProbeStatus.timeout,
+        statusCode: responseStatusCode,
         latency: stopwatch.elapsed,
         reason: '超时',
       );
@@ -856,6 +908,7 @@ class UpdateSourceProber {
           sourceUrl: normalizedSourceUrl,
           manifestUrl: manifestUrl,
           status: UpdateSourceProbeStatus.timeout,
+          statusCode: responseStatusCode,
           latency: stopwatch.elapsed,
           reason: '超时',
         );
@@ -874,13 +927,13 @@ class UpdateSourceProber {
         manifestUrl,
         e,
         latency: stopwatch.elapsed,
+        statusCode: responseStatusCode,
       );
     } finally {
       finished = true;
       hardTimer.cancel();
       activeRequest = null;
-      if (!closed) {
-        closed = true;
+      if (!usePool) {
         try {
           client.close(force: forceClose);
         } catch (_) {}
@@ -985,7 +1038,7 @@ class UpdateSourceProber {
 
   static Future<void> _discardResponse(HttpClientResponse response) async {
     try {
-      await response.drain<void>();
+      await response.listen(null).cancel();
     } catch (_) {}
   }
 
@@ -994,12 +1047,14 @@ class UpdateSourceProber {
     String manifestUrl,
     Object error, {
     required Duration latency,
+    int? statusCode,
   }) {
     if (error is TimeoutException) {
       return UpdateSourceProbeResult(
         sourceUrl: sourceUrl,
         manifestUrl: manifestUrl,
         status: UpdateSourceProbeStatus.timeout,
+        statusCode: statusCode,
         latency: latency,
         reason: '超时',
       );
@@ -1012,7 +1067,7 @@ class UpdateSourceProber {
         manifestUrl: manifestUrl,
         status: UpdateSourceProbeStatus.certificateError,
         latency: latency,
-        reason: '证书错误',
+        reason: error is CertificateException ? 'TLS 证书校验失败' : 'TLS 握手失败',
       );
     }
     if (error is SocketException) {
@@ -1044,6 +1099,7 @@ class UpdateSourceProber {
           sourceUrl: sourceUrl,
           manifestUrl: manifestUrl,
           status: UpdateSourceProbeStatus.timeout,
+          statusCode: statusCode,
           latency: latency,
           reason: '超时',
         );
@@ -1061,7 +1117,7 @@ class UpdateSourceProber {
           manifestUrl: manifestUrl,
           status: UpdateSourceProbeStatus.dnsError,
           latency: latency,
-          reason: '无法解析地址',
+          reason: 'DNS 解析失败',
         );
       }
 
@@ -1069,8 +1125,9 @@ class UpdateSourceProber {
         sourceUrl: sourceUrl,
         manifestUrl: manifestUrl,
         status: UpdateSourceProbeStatus.networkError,
+        statusCode: statusCode,
         latency: latency,
-        reason: '网络不可达',
+        reason: statusCode == null ? '网络不可达' : '响应传输中断',
       );
     }
     if (error is HttpException) {
@@ -1078,8 +1135,9 @@ class UpdateSourceProber {
         sourceUrl: sourceUrl,
         manifestUrl: manifestUrl,
         status: UpdateSourceProbeStatus.networkError,
+        statusCode: statusCode,
         latency: latency,
-        reason: '网络传输异常',
+        reason: statusCode == null ? '连接中断' : '响应传输中断',
       );
     }
 
@@ -1094,7 +1152,7 @@ class UpdateSourceProber {
         manifestUrl: manifestUrl,
         status: UpdateSourceProbeStatus.certificateError,
         latency: latency,
-        reason: '证书错误',
+        reason: 'TLS 握手或证书校验失败',
       );
     }
     if (lower.contains('refused') || lower.contains('拒绝')) {
@@ -1125,13 +1183,14 @@ class UpdateSourceProber {
         manifestUrl: manifestUrl,
         status: UpdateSourceProbeStatus.dnsError,
         latency: latency,
-        reason: '无法解析地址',
+        reason: 'DNS 解析失败',
       );
     }
     return UpdateSourceProbeResult(
       sourceUrl: sourceUrl,
       manifestUrl: manifestUrl,
       status: UpdateSourceProbeStatus.unknownError,
+        statusCode: statusCode,
       latency: latency,
       reason: '连接失败',
     );

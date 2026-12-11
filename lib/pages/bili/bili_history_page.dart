@@ -112,6 +112,7 @@ class _HistoryTileState extends State<_HistoryTile> {
           aid: video.aid,
           cid: video.cid,
           epId: entry.episodeId,
+          seasonId: entry.seasonId > 0 ? entry.seasonId : null,
           isBangumi: true,
           title: video.title,
           cover: video.cover,

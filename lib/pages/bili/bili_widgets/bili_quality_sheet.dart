@@ -1,7 +1,6 @@
 // B 站清晰度选择弹窗（标注需要登录 / 需要大会员，点击受限档位明确提示原因）。
 
 import 'package:flutter/material.dart';
-import 'package:kazumi/bean/dialog/dialog_helper.dart';
 import 'package:kazumi/pages/bili/bili_playback_adapter.dart';
 import 'package:kazumi/services/bili/bili_models.dart';
 
@@ -234,10 +233,6 @@ class _BiliQualitySheetState extends State<BiliQualitySheet> {
                         setState(() {
                           _blockedReason = reason;
                         });
-                        KazumiDialog.showToast(
-                          context: context,
-                          message: reason,
-                        );
                         return;
                       }
                       widget.onSelected(option.qn);

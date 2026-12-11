@@ -1040,6 +1040,13 @@ class SettingsKeys {
     group: SettingGroup.bili,
   );
 
+  /// 播放 B 站视频/番剧时是否将观看进度同步回写到当前 B 站账号。
+  static const biliSyncProgress = SettingKey<bool>(
+    'biliSyncProgress',
+    true,
+    group: SettingGroup.bili,
+  );
+
   /// 是否在 B 站首页顶部分区栏显示「直播」入口。
   static const biliShowLiveEntry = SettingKey<bool>(
     'biliShowLiveEntry',
@@ -1236,6 +1243,7 @@ class SettingsKeys {
     neosekaiAsmrProgressMap,
     biliMaxQuality,
     biliUseDanmaku,
+    biliSyncProgress,
     biliShowLiveEntry,
   ];
 

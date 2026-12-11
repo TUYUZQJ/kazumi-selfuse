@@ -27,6 +27,11 @@ import 'package:url_launcher/url_launcher.dart';
 
 export 'package:kazumi/services/update/update_models.dart';
 
+const String _kDefaultUpdateSourcesRaw = String.fromEnvironment(
+  'UPDATE_SOURCES_DEFAULT',
+  defaultValue: '',
+);
+
 class AutoUpdater {
   static final AutoUpdater _instance = AutoUpdater._internal();
 
@@ -35,21 +40,24 @@ class AutoUpdater {
   factory AutoUpdater() => _instance;
 
   AutoUpdater._internal()
-      : _prober = UpdateSourceProber(),
-        _installer = AndroidApkInstaller(),
-        _currentVersionProvider = _defaultCurrentVersion,
-        _connectivityChecker = null,
-        _isAndroid = _defaultIsAndroid,
-        _isWindows = _defaultIsWindows,
-        _now = DateTime.now,
-        _sourceUrlsLoader = null,
-        _sourceUrlsSaver = null,
-        _urlLauncher = null,
-        _httpClientFactory = null,
-        _autoUpdateEnabledProvider = null,
-        _wifiOnlyEnabledProvider = null,
-        _tempDirectoryProvider = null,
-        _hostRegistry = ServiceHostRegistry.instance {
+    : _prober = UpdateSourceProber(),
+      _installer = AndroidApkInstaller(),
+      _currentVersionProvider = _defaultCurrentVersion,
+      _connectivityChecker = null,
+      _isAndroid = _defaultIsAndroid,
+      _isWindows = _defaultIsWindows,
+      _now = DateTime.now,
+      _sourceUrlsLoader = null,
+      _sourceUrlsSaver = null,
+      _defaultSourceUrls = _parseDefaultUpdateSources(
+        _kDefaultUpdateSourcesRaw,
+      ),
+      _urlLauncher = null,
+      _httpClientFactory = null,
+      _autoUpdateEnabledProvider = null,
+      _wifiOnlyEnabledProvider = null,
+      _tempDirectoryProvider = null,
+      _hostRegistry = ServiceHostRegistry.instance {
     // 生产单例监听网络切换与服务主机变更事件，及时清理活跃源缓存
     NetworkConnectivityMonitor.instance.registerInvalidationHook(
       invalidateProbeCache,
@@ -67,30 +75,33 @@ class AutoUpdater {
     DateTime Function()? nowProvider,
     List<String> Function()? sourceUrlsLoader,
     Future<void> Function(List<String>)? sourceUrlsSaver,
+    String defaultUpdateSourcesRaw = '',
     Future<bool> Function(Uri)? urlLauncherOverride,
     HttpClient Function(Uri)? httpClientFactory,
     bool Function()? autoUpdateEnabledProvider,
     bool Function()? wifiOnlyEnabledProvider,
     Future<Directory> Function()? tempDirectoryProvider,
     ServiceHostRegistry? hostRegistry,
-  })  : _prober = prober ??
-            UpdateSourceProber(httpClientFactory: httpClientFactory),
-        _installer = installer ??
-            AndroidApkInstaller(isAndroidOverride: isAndroidOverride),
-        _currentVersionProvider =
-            currentVersionProvider ?? _defaultCurrentVersion,
-        _connectivityChecker = connectivityChecker,
-        _isAndroid = isAndroidOverride ?? _defaultIsAndroid,
-        _isWindows = isWindowsOverride ?? _defaultIsWindows,
-        _now = nowProvider ?? DateTime.now,
-        _sourceUrlsLoader = sourceUrlsLoader,
-        _sourceUrlsSaver = sourceUrlsSaver,
-        _urlLauncher = urlLauncherOverride,
-        _httpClientFactory = httpClientFactory,
-        _autoUpdateEnabledProvider = autoUpdateEnabledProvider,
-        _wifiOnlyEnabledProvider = wifiOnlyEnabledProvider,
-        _tempDirectoryProvider = tempDirectoryProvider,
-        _hostRegistry = hostRegistry ?? ServiceHostRegistry.instance;
+  }) : _prober =
+           prober ?? UpdateSourceProber(httpClientFactory: httpClientFactory),
+       _installer =
+           installer ??
+           AndroidApkInstaller(isAndroidOverride: isAndroidOverride),
+       _currentVersionProvider =
+           currentVersionProvider ?? _defaultCurrentVersion,
+       _connectivityChecker = connectivityChecker,
+       _isAndroid = isAndroidOverride ?? _defaultIsAndroid,
+       _isWindows = isWindowsOverride ?? _defaultIsWindows,
+       _now = nowProvider ?? DateTime.now,
+       _sourceUrlsLoader = sourceUrlsLoader,
+       _sourceUrlsSaver = sourceUrlsSaver,
+       _defaultSourceUrls = _parseDefaultUpdateSources(defaultUpdateSourcesRaw),
+       _urlLauncher = urlLauncherOverride,
+       _httpClientFactory = httpClientFactory,
+       _autoUpdateEnabledProvider = autoUpdateEnabledProvider,
+       _wifiOnlyEnabledProvider = wifiOnlyEnabledProvider,
+       _tempDirectoryProvider = tempDirectoryProvider,
+       _hostRegistry = hostRegistry ?? ServiceHostRegistry.instance;
 
   final UpdateSourceProber _prober;
   final AndroidApkInstaller _installer;
@@ -101,6 +112,7 @@ class AutoUpdater {
   final DateTime Function() _now;
   final List<String> Function()? _sourceUrlsLoader;
   final Future<void> Function(List<String>)? _sourceUrlsSaver;
+  final List<String> _defaultSourceUrls;
   final Future<bool> Function(Uri)? _urlLauncher;
   final HttpClient Function(Uri)? _httpClientFactory;
   final bool Function()? _autoUpdateEnabledProvider;
@@ -132,6 +144,15 @@ class AutoUpdater {
   static bool _defaultIsAndroid() => Platform.isAndroid;
 
   static bool _defaultIsWindows() => Platform.isWindows;
+
+  static List<String> _parseDefaultUpdateSources(String raw) {
+    final seenManifests = <Uri>{};
+    return List<String>.unmodifiable(
+      normalizeUpdateSourceUrls(
+        raw.split(RegExp(r'[;|]')),
+      ).where((url) => seenManifests.add(resolveManifestUri(url))),
+    );
+  }
 
   bool _isDesktopPlatform() {
     if (_isAndroid()) {
@@ -185,6 +206,7 @@ class AutoUpdater {
 
   /// 网络状态变化或服务主机变更时清理内存中的活跃更新源缓存，确保下次按局域网优先重新探测。
   void invalidateProbeCache() {
+    _prober.closeIdleConnections();
     _invalidationGeneration++;
     _activeSourceInvalidated = true;
     if (GStorage.isSettingReady) {
@@ -218,13 +240,22 @@ class AutoUpdater {
     return parseStoredUpdateSourceUrls(raw);
   }
 
-  /// 获取结合共享服务主机派生后的完整有序更新源列表。
+  /// 仅在没有有效手动源时公开内置候选，保留编译期配置顺序。
+  List<String> getFallbackSourceUrls({Iterable<String>? overrideUrls}) {
+    final configured = overrideUrls ?? getConfiguredSourceUrls();
+    return configured.any((url) => normalizeUpdateSourceUrl(url) != null)
+        ? const <String>[]
+        : _defaultSourceUrls;
+  }
+
+  /// 有效手动源及其共享主机派生项优先。没有有效手动源时才使用内置源。
   List<String> getEffectiveSourceUrls({Iterable<String>? overrideUrls}) {
     final raw = overrideUrls ?? getConfiguredSourceUrls();
-    return resolveUpdateSourceCandidatesWithHosts(
-      raw,
-      registry: _hostRegistry,
-    );
+    final fallback = getFallbackSourceUrls(overrideUrls: raw);
+    if (fallback.isNotEmpty) {
+      return fallback;
+    }
+    return resolveUpdateSourceCandidatesWithHosts(raw, registry: _hostRegistry);
   }
 
   Future<void> saveConfiguredSourceUrls(Iterable<String> urls) async {
@@ -298,7 +329,7 @@ class AutoUpdater {
         return outcome;
       }
 
-      // 按优先级依次核对最多 3 个有效可达源，取 buildNumber 最大者（同等版本时局域网/自建优先）；
+      // 并行探测并按优先级核对前 3 个可达源，取 buildNumber 最大者（同等版本时局域网/自建优先）；
       // 若前 3 个源均无高于当前版本的清单，则继续核对后续兜底源（如 GitHub），全部源无更新才判「已是最新」。
       final report = await _prober.probeSources(
         sources,
@@ -497,7 +528,7 @@ class AutoUpdater {
       if (!_isAutoUpdateEnabled()) {
         return;
       }
-      final sources = getConfiguredSourceUrls();
+      final sources = getEffectiveSourceUrls();
       if (sources.isEmpty) {
         return;
       }
